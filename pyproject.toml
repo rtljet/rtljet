@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rtljet"
+version = "0.1.0b2"
+description = "GPU-Accelerated Batch RTL Simulation & Python-Native Parallel Verification Engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+    {name = "RTLJet Contributors"},
+]
+keywords = [
+    "rtl",
+    "verilog",
+    "systemverilog",
+    "gpu",
+    "cuda",
+    "simulation",
+    "verification",
+    "eda",
+    "llvm",
+    "yosys",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/rtljet/rtljet"
+Repository = "https://github.com/rtljet/rtljet"
+Issues = "https://github.com/rtljet/rtljet/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+rtljet = "rtljet.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rtljet = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "smoke: fast host, parser, toolchain, and contract tests (run with '-m smoke')",
+    "full: full end-to-end GPU/CPU parity, waveform replay, and heavy batch tests (run with '-m full')",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]

@@ -1,0 +1,35 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+uv.lock
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Compiled GPU / EDA artifacts
+*.ptx
+*.cubin
+*.ll
+!tests/fixtures/**/*.ll
+*.bc
+*.o
+*.so
+*.vcd
+*.fst
+obj_dir/
+.rtljet_cache/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+
+# Docs site build artifacts
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
