@@ -57,7 +57,9 @@ def _make_template_zip(
     return out_path, compute_file_sha256(out_path)
 
 
-def test_cpu_detection_and_info_output(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cpu_detection_and_info_output(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     cpu = detect_cpu()
     assert isinstance(cpu, CpuInfo)
     assert cpu.name and cpu.logical_cores >= 1
@@ -96,9 +98,23 @@ def test_cpu_detection_and_info_output(capsys: pytest.CaptureFixture[str]) -> No
     fmt_no_ht = CpuInfo(name="Test CPU", logical_cores=20, physical_cores=None, base_mhz=2300.0).format_summary()
     assert fmt_no_ht == "Test CPU (20T, 2.30 GHz)"
 
+    # Live info check: assert stable CPU name & core/thread topology (instantaneous /proc/cpuinfo
+    # MHz can drift between calls on virtualized Linux runners without cpufreq sysfs).
+    expected_cores = (
+        f"{cpu.physical_cores}C/{cpu.logical_cores}T"
+        if cpu.physical_cores is not None and cpu.physical_cores > 0 and cpu.physical_cores != cpu.logical_cores
+        else f"{cpu.logical_cores}T"
+    )
     assert cli_main(["info"]) == 0
     out = capsys.readouterr().out
-    assert f"cpu          {cpu.format_summary()}" in out
+    assert f"  cpu          {cpu.name} ({expected_cores}" in out
+
+    # Exact format_summary rendering check with deterministic CPU probe
+    fixed_cpu = CpuInfo(name="Mock EPYC", logical_cores=8, physical_cores=4, base_mhz=3650.0)
+    monkeypatch.setattr("rtljet.cli.detect_cpu", lambda: fixed_cpu)
+    assert cli_main(["info"]) == 0
+    out_fixed = capsys.readouterr().out
+    assert f"  cpu          {fixed_cpu.format_summary()}" in out_fixed
 
 
 def test_parse_template_spec_and_identifier_sanitization(tmp_path: Path) -> None:
