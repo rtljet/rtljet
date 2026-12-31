@@ -408,7 +408,9 @@ def test_unified_tool_lookup_priority_yosys_and_verilator(
     real_sub.mkdir(parents=True)
     real_tool = _write_mock_exec(real_parent / f"yosys{ext}")
     _write_mock_exec(tmp_path / f"yosys{ext}", exit_code=1)
-    if _can_create_symlinks(tmp_path):
+    # POSIX resolves symlinks before `..` (`sym_sub/../yosys` -> `real_parent/yosys`), whereas
+    # Windows Win32/NTFS collapses `..` lexically before symlink traversal (`sym_sub\..\yosys` -> `tmp_path\yosys`).
+    if os.name != "nt" and _can_create_symlinks(tmp_path):
         sym_sub = tmp_path / "sym_sub"
         os.symlink(real_sub, sym_sub, target_is_directory=True)
         monkeypatch.setenv("RTLJET_YOSYS", f"sym_sub/../yosys{ext}")
@@ -552,7 +554,15 @@ def test_chained_symlink_and_post_promotion_escape_rejected(
             from_archive=valid_deep_arch, version="v_valid_deep", sha256=valid_deep_sha, root=tc_home
         )
         assert res_valid_deep.version == "v_valid_deep"
-        assert (res_valid_deep.install_dir / "a" / "ok").read_text(encoding="utf-8") == "deep-ok"
+        ok_link = res_valid_deep.install_dir / "a" / "ok"
+        assert ok_link.is_symlink()
+        if os.name != "nt":
+            assert ok_link.read_text(encoding="utf-8") == "deep-ok"
+        else:
+            # Windows NTFS cannot dereference POSIX symlink-before-`..` links (`deep/../../../target.txt`)
+            # materialized by tarfile; verify the validated link and target file were preserved intact.
+            assert os.readlink(ok_link).replace("\\", "/") == "deep/../../../target.txt"
+            assert (res_valid_deep.install_dir / "a" / "target.txt").read_text(encoding="utf-8") == "deep-ok"
     else:
         # Unprivileged Windows cannot materialize NTFS symlinks on disk; validate the exact
         # pre-extraction tar validator directly so valid deep internal links pass without error.

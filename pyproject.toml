@@ -61,10 +61,6 @@ rtljet = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "smoke: fast host, parser, toolchain, and contract tests (run with '-m smoke')",
-    "full: full end-to-end GPU/CPU parity, waveform replay, and heavy batch tests (run with '-m full')",
-]
 
 [tool.ruff]
 line-length = 120

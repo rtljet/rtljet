@@ -140,14 +140,8 @@ if not res.passed:
 
 ```bash
 pip install -e ".[dev]"
-ruff check src tests
-pytest -q -m "not full"
-```
-
-Run the heavy end-to-end suite explicitly when GPU/Verilator fixtures are available:
-
-```bash
-pytest -q -m full
+ruff check src tests benchmarks
+pytest -q
 ```
 
 ## License
