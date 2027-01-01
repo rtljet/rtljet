@@ -12,7 +12,7 @@
 
 | Frontend | Entry | Compiled Artifact | Typical Role |
 | :--- | :--- | :--- | :--- |
-| **Golden Model** | `@ref_model` / `RefModel.from_c` / `.from_llvm` | `reset(ptr)` + `step(ptr, inputs..., [out_ptrs...])` | Stateless or stateful cycle-accurate reference model (`tb.compare()`) |
+| **Reference Model** | `@ref_model` / `RefModel.from_c` / `.from_llvm` | `reset(ptr)` + `step(ptr, inputs..., [out_ptrs...])` | Stateless or stateful cycle-accurate reference model (`tb.compare()`) |
 | **Reactive BFM** | `@bfm` | 3-entry Actor ABI (`init` / `drive` / `step`) | Strict Moore slave / responder / scoreboard |
 | **Coroutine Sequencer** | `@sequencer` + `@seq_helper` | 3-entry Actor ABI (stackless `switch(pc)` FSM) | Multi-cycle master transactions (`await tick()` / `await await_until()`) |
 | **Expression DSL** | `assert_always` / `cover` / `when` / `step_on` | Arbitrary-width LLVM IR (GPU) or 64-bit C++ (CPU) | Combinational / 1-cycle history assertions, gating & binned coverage |

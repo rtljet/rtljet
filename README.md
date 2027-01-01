@@ -20,11 +20,11 @@
   <a href="https://github.com/rtljet/rtljet/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-green"></a>
 </p>
 
-`rtljet` compiles Python testbenches (golden models, reactive bus slaves, coroutines, assertions, and coverage) together with unmodified Verilog / SystemVerilog IP into a single fused CUDA kernel—while sharing a bit-exact Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
+`rtljet` compiles Python testbenches (reference models, reactive bus slaves, coroutines, assertions, and coverage) together with unmodified Verilog / SystemVerilog IP into a single fused CUDA kernel—while sharing a bit-exact Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
 
 ## Highlights
 
-- **Python testbenches, compiled to native code (`rtljet.verify`)**: Write golden models (`@ref_model`), slave BFMs (`@bfm`), and coroutines (`@sequencer`) in Python; RTLJet compiles them into LLVM IR with no runtime callbacks, and bundles APB3/4, AXI4-Lite, AXI4-Stream, SRAM, and FIFO scoreboard components in `rtljet.stdlib`.
+- **Python testbenches, compiled to native code (`rtljet.verify`)**: Write reference models (`@ref_model`), slave BFMs (`@bfm`), and coroutines (`@sequencer`) in Python; RTLJet compiles them into LLVM IR with no runtime callbacks, and bundles APB3/4, AXI4-Lite, AXI4-Stream, SRAM, and FIFO scoreboard components in `rtljet.stdlib`.
 - **Zero Python dependencies & managed EDA toolchain**: Pure Python + `ctypes` CUDA Driver API (`dependencies = []`). `rtljet toolchain install` caches SHA-256-verified Yosys (`read_slang`), Verilator, and LLVM 21 (+ MSYS2 UCRT64 on Windows) in user space without sudo or `PATH` edits.
 - **Bit-exact waveform debug (`rtljet.repro`)**: 0-Diff GPU-vs-Verilator parity, `.tape` v2 pin captures, VCD/FST replay (`repro`), cross-RTL diffing (`diff`), and Delta Debugging trace minimization (`minimize`).
 - **Extensible pipeline (`rtljet.plugins`)**: Compile once with `Bench.compile()`, sweep `runtime_params` with `record_metric` counters, or attach plugins via `RTLJetPlugin` and `rtljet.toml`.
@@ -69,13 +69,13 @@ rtljet inspect -F rtl/design.f --top dut_top --frontend slang
 
 ## Python API (`rtljet.verify`)
 
-`@ref_model` compiles a statically typed Python function (`State` + fixed-width `u1`..`u64`) at **build time** into bare-metal LLVM IR fused directly into the GPU kernel and Verilator CPU binary—zero runtime Python or VPI overhead. `Bench` binds your RTL, streams, `@ref_model` golden models, and assertions into one runnable plan:
+`@ref_model` compiles a statically typed Python function (`State` + fixed-width `u1`..`u64`) at **build time** into bare-metal LLVM IR fused directly into the GPU kernel and Verilator CPU binary—zero runtime Python or VPI overhead. `Bench` binds your RTL, streams, `@ref_model` reference models, and assertions into one runnable plan:
 
 ```python
 from rtljet import Bench, RandomWords, State, ref_model, u1, u64
 
 
-# 1. Define persistent golden-model state (auto-reset to 0 before each run)
+# 1. Define persistent reference-model state (auto-reset to 0 before each run)
 class CrcState(State):
     acc: u64 = 0
 
@@ -108,7 +108,7 @@ tb.drive_stream(
 )
 tb.drive_ready("out_ready", prob=0.7)   # 30% downstream backpressure
 
-# 4. Fuse golden model comparison (ordered FIFO queue for variable latency)
+# 4. Fuse reference model comparison (ordered FIFO queue for variable latency)
 tb.compare(
     crc64_ref,
     step_on="in_valid && in_ready",     # advance model on each accepted beat
