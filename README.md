@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/rtljet-stacked-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/rtljet-stacked-light.svg">
-    <img alt="RTLJet" src="docs/assets/rtljet-stacked-light.svg" width="150">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-stacked-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-stacked-light.svg">
+    <img alt="RTLJet" src="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-stacked-light.svg" width="150">
   </picture>
 </p>
 
@@ -15,7 +15,7 @@
   <a href="https://github.com/rtljet/rtljet/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rtljet/rtljet/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://pypi.org/project/rtljet/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"></a>
   <a href="#platform--scope"><img alt="Platforms" src="https://img.shields.io/badge/platform-linux--x64%20%7C%20win--x64-lightgrey"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-green"></a>
+  <a href="https://github.com/rtljet/rtljet/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-green"></a>
 </p>
 
 `rtljet` compiles Python testbenches (`Bench`, `@kernel`, `@bfm`, `@sequencer`, `RefModel`) and unmodified Verilog / SystemVerilog IP into a single fused NVPTX64 GPU kernel—while sharing a bit-exact Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
@@ -44,7 +44,15 @@ When run outside a project directory, `rtljet benchmark` automatically provision
 | **`dma-ctrl`** *(word, APB3+SRAM)* | `26.6 kcyc/s` | `104.84 Mcyc/s` *(3,938×)* | `7.72 Gcyc/s` *(74×)* | **`29.06 Gcyc/s`** *(277×)* |
 | **`cipher`** *(bitsliced, 64b ARX)* | `42.1 kcyc/s` | `131.16 Mcyc/s` *(3,116×)* | `34.78 Gcyc/s` *(265×)* | **`111.83 Gcyc/s`** *(853×)* |
 
-*Pure simulation throughput (compile excluded) on `rtljet 0.1.0b3` (Verilator 5.055): `Xeon Platinum 8470Q` (25T) & `RTX 5090` (`sm_120`, 524k/262k/1M inst); `RTX 4060 Ti` (`sm_89`, 131k/65k/262k inst) & `cocotb 2.1.0` (Ryzen 5 2600X). Also verified on `A100 40GB` (`30.80` / `9.23` / `74.85 Gcyc/s`), `L4` (`23.18` / `10.28` / `35.47 Gcyc/s`), `RTX 3070 Laptop` (`12.58` / `5.61` / `26.93 Gcyc/s`), `T4` (`6.41` / `1.50` / `12.05 Gcyc/s`), and `GTX 1060 6GB` (`3.43` / `0.65` / `10.62 Gcyc/s`). GPU speedups are relative to 25T `Xeon 8470Q`; `RTLJet CPU` speedups are relative to `cocotb`.*
+*Aggregate batch throughput (pure simulation, compile excluded) on `rtljet 0.1.0b3` (Verilator 5.055): `Xeon Platinum 8470Q` (25T) & `RTX 5090` (`sm_120`, 524k/262k/1M inst); `RTX 4060 Ti` (`sm_89`, 131k/65k/262k inst) & `cocotb 2.1.0` (Ryzen 5 2600X). Also verified on `A100 40GB` (`30.80` / `9.23` / `74.85 Gcyc/s`), `L4` (`23.18` / `10.28` / `35.47 Gcyc/s`), `RTX 3070 Laptop` (`12.58` / `5.61` / `26.93 Gcyc/s`), `T4` (`6.41` / `1.50` / `12.05 Gcyc/s`), and `GTX 1060 6GB` (`3.43` / `0.65` / `10.62 Gcyc/s`). GPU speedups are relative to 25T `Xeon 8470Q`; `RTLJet CPU` speedups are relative to `cocotb`.*
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-summary-grid-linear-dark_1440w.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-summary-grid-linear-light_1440w.png">
+    <img alt="RTLJet 7-GPU Cross-Hardware Benchmark Matrix (GTX 1060 to RTX 5090)" src="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-summary-grid-linear-light_1440w.png" width="100%">
+  </picture>
+</p>
 
 > **Backends & fair comparison**: `word` runs 1 full-featured RTL + `@bfm`/`@sequencer` instance per GPU thread; `bitsliced` packs 32 independent 1-bit instances per 32-bit register via `lop3.b32` for pure datapath/crypto cores. `cocotb` and `Verilator` optimize for different architectural trade-offs—`cocotb` offers full dynamic Python + VPI flexibility across simulators (incurring per-cycle VPI/GIL boundary overhead), and `Verilator` excels at general-purpose CPU simulation (RTLJet uses Verilator as its own bit-exact CPU and waveform backend). RTLJet trades dynamic Python, 4-state, and multi-clock generality for static compilation and massive SIMT batch parallelism.
 
@@ -107,8 +115,8 @@ if not res.passed:
 
 ## Specifications & Development
 
-- **[Stability & Compatibility Contract](docs/stability-contract.md)** — Tiered compatibility guarantees for CLI, `rtljet.toml`, Python APIs, `rtljet.plugins`, Actor C-ABI, and `.tape v2` (enforced in CI).
-- **[RTLJet Verify Language & Semantics Spec](docs/verify-spec.md)** — Authoritative specification of types, `@kernel`/`@bfm`/`@sequencer` syntax, expression DSL, Moore semantics, and `RTLJ_*` diagnostic codes.
+- **[Stability & Compatibility Contract](https://github.com/rtljet/rtljet/blob/main/docs/stability-contract.md)** — Tiered compatibility guarantees for CLI, `rtljet.toml`, Python APIs, `rtljet.plugins`, Actor C-ABI, and `.tape v2` (enforced in CI).
+- **[RTLJet Verify Language & Semantics Spec](https://github.com/rtljet/rtljet/blob/main/docs/verify-spec.md)** — Authoritative specification of types, `@kernel`/`@bfm`/`@sequencer` syntax, expression DSL, Moore semantics, and `RTLJ_*` diagnostic codes.
 
 ```bash
 pip install -e ".[dev]"
@@ -118,4 +126,4 @@ pytest -q
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/rtljet/rtljet/blob/main/LICENSE).
