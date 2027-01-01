@@ -1097,3 +1097,48 @@ def test_probe_version_line_and_windows_verilator_python3_pinning(
     env_custom, mk_flags_custom = verilator_mod._verilator_build_env_and_makeflags()
     assert env_custom is not None and env_custom["PYTHON3"] == "D:/custom/python.exe"
     assert mk_flags_custom == []
+
+
+def test_urlopen_http_sends_custom_user_agent_across_redirects() -> None:
+    import rtljet
+    import rtljet.toolchain as tc_mod
+
+    seen_user_agents: list[str] = []
+
+    class _UaCheckHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            ua = self.headers.get("User-Agent", "")
+            seen_user_agents.append(ua)
+            if not ua or "Python-urllib" in ua:
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b"error code: 1010")
+                return
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/payload")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.end_headers()
+            self.wfile.write(b"ok-payload")
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UaCheckHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with tc_mod._urlopen_http(f"http://127.0.0.1:{port}/redirect", timeout=5.0) as resp:
+            body = resp.read()
+        assert body == b"ok-payload"
+        expected_ua = tc_mod._http_user_agent()
+        assert expected_ua.startswith(f"rtljet/{rtljet.__version__} ")
+        assert "Python-urllib" not in expected_ua
+        assert seen_user_agents == [expected_ua, expected_ua]
+    finally:
+        server.shutdown()
+        server.server_close()

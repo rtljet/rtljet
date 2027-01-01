@@ -851,6 +851,7 @@ def export_gpu_tape(
     expected_cov_bin: int | None = None,
     expected_cov_cycle: int | None = None,
     expected_artifact_hash: str | None = None,
+    runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
     device_id: int = 0,
 ) -> TapeHeader:
     """Single-workgroup GPU replay reusing the compiled .ptx/.cubin, self-checking failure, and writing .tape."""
@@ -983,7 +984,13 @@ def export_gpu_tape(
                 has_tape_tail = tape_tail_ver >= 1
                 d_tape_alloc = (total_cycles * words_per_cycle + 1) if has_tape_tail else tape_u32_count
                 d_tape = ctx.alloc_u32(d_tape_alloc)
-                d_thresh = ctx.alloc_u32(1)
+                from rtljet.verify.ir import pack_runtime_params
+
+                rp_layout = manifest.get("runtime_param_layout") or ()
+                total_rp = int(manifest.get("total_runtime_params_u32", 0))
+                flat_rp, _ = pack_runtime_params(rp_layout, runtime_params, total_u32=total_rp)
+                n_thresh = max(1, total_rp)
+                d_thresh = ctx.alloc_u32(n_thresh)
                 n_metrics = max(1, int(manifest.get("total_metric_u32", 0)))
                 d_metrics = ctx.alloc_u64(n_metrics)
                 ctx.zero_u32(d_sig, d_sig_count)
@@ -997,7 +1004,9 @@ def export_gpu_tape(
                 else:
                     ctx.zero_u32(d_cov, n_cov)
                 ctx.zero_u32(d_tape, d_tape_alloc)
-                ctx.zero_u32(d_thresh, 1)
+                ctx.zero_u32(d_thresh, n_thresh)
+                if flat_rp:
+                    ctx.htod_u32(d_thresh, flat_rp)
                 ctx.zero_u64(d_metrics, n_metrics)
 
                 a0 = ctypes.c_uint32(instance_id + 1)
@@ -1683,6 +1692,7 @@ def reproduce_from_tape(
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
+    runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
     device_id: int = 0,
 ) -> TapeReproResult:
     """End-to-end GPU single-workgroup .tape export (with mandatory self-check) -> Verilator dumb waveform replay."""
@@ -1720,6 +1730,7 @@ def reproduce_from_tape(
         cycles=cycles,
         tape_out=tpath,
         expected_fail=expected_fail,
+        runtime_params=runtime_params,
         device_id=device_id,
     )
     vsig, out_wf = replay_tape_verilator(

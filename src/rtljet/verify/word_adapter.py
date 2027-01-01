@@ -182,6 +182,8 @@ class WordVerifyAdapter:
         self.prev_port_widths: dict[str, int] = {}
         self.tape_schema: list[dict[str, int | str]] = []
         self.tape_words_per_cycle: int = 0
+        self.runtime_param_layout: list[dict[str, int | str]] = []
+        self.total_runtime_params_u32: int = 0
         self.metric_layout: MetricLayout = MetricLayout.from_vir(vir, num_rtl_asserts=0)
 
         # Internal state populated during emission
@@ -213,6 +215,7 @@ class WordVerifyAdapter:
         self._actor_done_next: list[str] = []
         self._actor_epoch_next: list[str] = []
         self._actor_chk_hits_next: list[list[str]] = []
+        self._actor_metric_next: list[list[str]] = []
         self._lane_frozen_next: str = "false"
         self._act_cnt_next: str = "0"
         self._ref_sym_map: dict[int, tuple[str, str | None]] = {}
@@ -300,7 +303,7 @@ class WordVerifyAdapter:
                     f"max_actor_state_bytes={self.max_actor_state_bytes} B"
                 )
             total_state_bytes += am.meta.state_bytes
-        if total_state_bytes > self.max_total_actor_bytes and (self.vir.actors or total_state_bytes > self.max_total_actor_bytes):
+        if total_state_bytes > self.max_total_actor_bytes:
             raise ValueError(
                 f"RTLJ_MEM_TOTAL_BUDGET: Total Actor + RefModel state ({total_state_bytes} B) exceeds "
                 f"max_total_actor_bytes={self.max_total_actor_bytes} B"
@@ -308,6 +311,8 @@ class WordVerifyAdapter:
 
         # Validate attached Actors & claim their driven DUT input ports
         self._actor_rt.clear()
+        self.runtime_param_layout.clear()
+        rt_param_cursor = 0
         for ai, att in enumerate(self.vir.actors):
             am = att.model  # type: ignore[assignment]
             meta: ActorMeta = am.meta
@@ -338,6 +343,15 @@ class WordVerifyAdapter:
                         f"RTLJ_PORT_WIDTH_MISMATCH: actor '{att.name}' port '{pf.name}' width={pf.width} < "
                         f"DUT port '{dut_p}' width={w_dut}"
                     )
+            rt_cnt = int(getattr(meta, "runtime_param_count", 0))
+            rt_off = rt_param_cursor
+            if rt_cnt > 0:
+                self.runtime_param_layout.append({
+                    "actor": att.name,
+                    "offset": rt_off,
+                    "count": rt_cnt,
+                })
+                rt_param_cursor += rt_cnt
             self._actor_rt.append({
                 "idx": ai,
                 "att": att,
@@ -349,7 +363,10 @@ class WordVerifyAdapter:
                 "init_sym": meta.init_symbol,
                 "drive_sym": meta.drive_symbol,
                 "step_sym": meta.step_symbol,
+                "rt_param_offset": rt_off,
+                "rt_param_count": rt_cnt,
             })
+        self.total_runtime_params_u32 = rt_param_cursor
 
         for drv in self.vir.stream_drivers:
             _claim_input(drv.port, f"StreamDriver '{drv.name}'")
@@ -705,7 +722,28 @@ class WordVerifyAdapter:
         for art in self._actor_rt:
             am: ActorModel = art["model"]
             meta: ActorMeta = art["meta"]
-            ir_txt = am.resolve_ir("gpu")
+            split_ir = am.resolve_gpu_split_ir()
+            if split_ir is not None:
+                ir_txt = split_ir
+                arr_bytes = am.gpu_array_bytes
+                ctx_bytes = am.gpu_scalar_state_bytes if am.gpu_scalar_state_bytes > 0 else meta.state_bytes
+                chk_off = (
+                    am.gpu_scalar_check_hits_offset
+                    if am.gpu_scalar_state_bytes > 0
+                    else meta.check_hits_offset
+                )
+                met_off = (
+                    am.gpu_scalar_metric_deltas_offset
+                    if am.gpu_scalar_state_bytes > 0
+                    else meta.metric_deltas_offset
+                )
+            else:
+                ir_txt = am.resolve_ir("gpu")
+                arr_bytes = 0
+                ctx_bytes = meta.state_bytes
+                chk_off = meta.check_hits_offset
+                met_off = meta.metric_deltas_offset
+            has_rt = int(art.get("rt_param_count", 0)) > 0
             mhash = hashlib.sha256(ir_txt.encode("utf-8")).hexdigest()[:10]
             mod_ir_by_hash.setdefault(mhash, ir_txt)
             exp = mod_exports.setdefault(mhash, {})
@@ -713,12 +751,22 @@ class WordVerifyAdapter:
             new_init = exp.setdefault(meta.init_symbol, f"__rtljet_m{mhash}_{meta.init_symbol}")
             new_drive = exp.setdefault(meta.drive_symbol, f"__rtljet_m{mhash}_{meta.drive_symbol}")
             new_step = exp.setdefault(meta.step_symbol, f"__rtljet_m{mhash}_{meta.step_symbol}")
-            dmap.setdefault(new_init, f"declare void @{new_init}(ptr, i64)")
+            init_sig = "(ptr, i64, ptr)" if arr_bytes > 0 else "(ptr, i64)"
+            step_sig_parts = ["ptr", "ptr", "ptr"]
+            if arr_bytes > 0:
+                step_sig_parts.append("ptr")
+            if has_rt:
+                step_sig_parts.append("ptr")
+            dmap.setdefault(new_init, f"declare void @{new_init}{init_sig}")
             dmap.setdefault(new_drive, f"declare void @{new_drive}(ptr, ptr)")
-            dmap.setdefault(new_step, f"declare i32 @{new_step}(ptr, ptr, ptr)")
+            dmap.setdefault(new_step, f"declare i32 @{new_step}({', '.join(step_sig_parts)})")
             art["init_sym"] = new_init
             art["drive_sym"] = new_drive
             art["step_sym"] = new_step
+            art["ctx_bytes"] = ctx_bytes
+            art["arr_bytes"] = arr_bytes
+            art["check_hits_offset"] = chk_off
+            art["metric_deltas_offset"] = met_off
 
         # Pass 2: namespace each unique module once with its complete export map
         decls: list[str] = []
@@ -834,7 +882,11 @@ class WordVerifyAdapter:
         for art in self._actor_rt:
             ai = art["idx"]
             meta: ActorMeta = art["meta"]
-            lines.append(f"  %act_ctx_{ai} = alloca [{meta.state_bytes} x i8], align 16")
+            ctx_bytes = int(art.get("ctx_bytes", meta.state_bytes))
+            lines.append(f"  %act_ctx_{ai} = alloca [{ctx_bytes} x i8], align 16")
+            arr_bytes = int(art.get("arr_bytes", 0))
+            if arr_bytes > 0:
+                lines.append(f"  %act_arr_{ai} = alloca [{arr_bytes} x i8], align 16")
             in_sz = max(8, meta.in_struct_bytes)
             out_sz = max(8, meta.out_struct_bytes)
             lines.append(f"  %act_in_{ai} = alloca [{in_sz} x i8], align 8")
@@ -864,9 +916,10 @@ class WordVerifyAdapter:
             att = art["att"]
             meta: ActorMeta = art["meta"]
             s_mix = ((att.stream_id + 1) * 0x9E3779B9) & 0xFFFFFFFF
+            ctx_bytes = int(art.get("ctx_bytes", meta.state_bytes))
             in_sz = max(8, meta.in_struct_bytes)
             out_sz = max(8, meta.out_struct_bytes)
-            lines.append(f"  call void @llvm.memset.p0.i32(ptr align 16 %act_ctx_{ai}, i8 0, i32 {meta.state_bytes}, i1 false)")
+            lines.append(f"  call void @llvm.memset.p0.i32(ptr align 16 %act_ctx_{ai}, i8 0, i32 {ctx_bytes}, i1 false)")
             lines.append(f"  call void @llvm.memset.p0.i32(ptr align 8 %act_in_{ai}, i8 0, i32 {in_sz}, i1 false)")
             lines.append(f"  call void @llvm.memset.p0.i32(ptr align 8 %act_out_{ai}, i8 0, i32 {out_sz}, i1 false)")
             lines.append(f"  %act_k0_{ai} = xor i32 %base_seed, {s_mix}")
@@ -874,7 +927,10 @@ class WordVerifyAdapter:
             lines.append(f"  %act_gid64_{ai} = zext i32 %gid to i64")
             lines.append(f"  %act_gidsh_{ai} = shl i64 %act_gid64_{ai}, 32")
             lines.append(f"  %act_seed_{ai} = or i64 %act_k0_64_{ai}, %act_gidsh_{ai}")
-            lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 %act_seed_{ai})")
+            if int(art.get("arr_bytes", 0)) > 0:
+                lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 %act_seed_{ai}, ptr %act_arr_{ai})")
+            else:
+                lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 %act_seed_{ai})")
         return lines
 
     def _emit_unpack_port_from_struct(
@@ -1383,6 +1439,7 @@ class WordVerifyAdapter:
         self._actor_done_next.clear()
         self._actor_epoch_next.clear()
         self._actor_chk_hits_next.clear()
+        self._actor_metric_next.clear()
         port_signed = {p.name: p.signed for p in netlist.ports.values()}
         if self._actor_rt:
             not_act_p = next_ssa("apnact")
@@ -1413,90 +1470,128 @@ class WordVerifyAdapter:
                     if (att.reset_policy == "effective" and eff_reset_val is not None)
                     else not_act_p
                 )
-                if self.vir.stop_on_all_done:
-                    not_frz_r = next_ssa("anfrz")
-                    step_rst = next_ssa("asrst")
-                    lines.append(f"  {not_frz_r} = xor i1 %v_lane_frozen, 1")
-                    lines.append(f"  {step_rst} = and i1 {raw_step_rst}, {not_frz_r}")
-                else:
-                    step_rst = raw_step_rst
+                # P0-A: Standard-header actors are already cleanly initialized in %init and have
+                # strictly read-only Moore drive(). Unless mid-simulation reset is enabled for this
+                # actor, re-running memset+init inside %loop during initial reset cycles is redundant
+                # and injects large memset/memcpy blocks into the hot loop.
+                needs_inloop_rst = (
+                    (self.vir.mid_reset_prob > 0.0 and att.reset_policy == "effective")
+                    or (not meta.has_std_header)
+                )
+                pre_lbl = self._cur_label
                 rst_lbl = self._new_label(f"act_rst_{ai}")
                 chk_done_lbl = self._new_label(f"act_chkd_{ai}")
                 step_lbl = self._new_label(f"act_step_{ai}")
                 cont_lbl = self._new_label(f"act_cont_{ai}")
 
-                lines.append(f"  br i1 {step_rst}, label %{rst_lbl}, label %{chk_done_lbl}")
-
-                # --- Reset branch ---
-                lines.append(f"{rst_lbl}:")
-                if meta.has_std_header:
-                    if self.vir.mid_reset_prob > 0.0 and att.reset_policy == "effective":
-                        # Mid-reset preserves rng_ctr (offset 8); initial reset zeroes it
-                        p_ctr = next_ssa("arctr")
-                        old_ctr = next_ssa("aoctr")
-                        lines.append(f"  {p_ctr} = getelementptr inbounds i8, ptr %act_ctx_{ai}, i64 8")
-                        lines.append(f"  {old_ctr} = load i32, ptr {p_ctr}, align 4")
-                        lines.append(
-                            f"  call void @llvm.memset.p0.i32(ptr align 16 %act_ctx_{ai}, i8 0, i32 {meta.state_bytes}, i1 false)"
-                        )
-                        lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 %act_seed_{ai})")
-                        new_ctr = next_ssa("anctr")
-                        lines.append(f"  {new_ctr} = select i1 %is_active, i32 {old_ctr}, i32 0")
-                        lines.append(f"  store i32 {new_ctr}, ptr {p_ctr}, align 4")
+                if needs_inloop_rst:
+                    if self.vir.stop_on_all_done:
+                        not_frz_r = next_ssa("anfrz")
+                        step_rst = next_ssa("asrst")
+                        lines.append(f"  {not_frz_r} = xor i1 %v_lane_frozen, 1")
+                        lines.append(f"  {step_rst} = and i1 {raw_step_rst}, {not_frz_r}")
                     else:
+                        step_rst = raw_step_rst
+
+                    lines.append(f"  br i1 {step_rst}, label %{rst_lbl}, label %{chk_done_lbl}")
+
+                    # --- Reset branch ---
+                    ctx_bytes = int(art.get("ctx_bytes", meta.state_bytes))
+                    arr_arg = f", ptr %act_arr_{ai}" if int(art.get("arr_bytes", 0)) > 0 else ""
+                    lines.append(f"{rst_lbl}:")
+                    if meta.has_std_header:
+                        if self.vir.mid_reset_prob > 0.0 and att.reset_policy == "effective":
+                            # Mid-reset preserves rng_ctr (offset 8); initial reset zeroes it
+                            p_ctr = next_ssa("arctr")
+                            old_ctr = next_ssa("aoctr")
+                            lines.append(f"  {p_ctr} = getelementptr inbounds i8, ptr %act_ctx_{ai}, i64 8")
+                            lines.append(f"  {old_ctr} = load i32, ptr {p_ctr}, align 4")
+                            lines.append(
+                                f"  call void @llvm.memset.p0.i32(ptr align 16 %act_ctx_{ai}, i8 0, i32 {ctx_bytes}, i1 false)"
+                            )
+                            lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 %act_seed_{ai}{arr_arg})")
+                            new_ctr = next_ssa("anctr")
+                            lines.append(f"  {new_ctr} = select i1 %is_active, i32 {old_ctr}, i32 0")
+                            lines.append(f"  store i32 {new_ctr}, ptr {p_ctr}, align 4")
+                        else:
+                            lines.append(
+                                f"  call void @llvm.memset.p0.i32(ptr align 16 %act_ctx_{ai}, i8 0, i32 {ctx_bytes}, i1 false)"
+                            )
+                            lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 %act_seed_{ai}{arr_arg})")
+                        ep_rst_val = f"%act_epoch_{ai}"
+                    else:
+                        # Custom %ctx (has_std_header=False): NEVER touch %ctx header offsets; mix reset_epoch into seed
+                        ep_inc = next_ssa("aepi")
+                        ep_rst_val = next_ssa("aepr")
+                        ep_mul = next_ssa("aepm")
+                        ep_k0 = next_ssa("aepk")
+                        ep_k64 = next_ssa("aepk64")
+                        ep_seed = next_ssa("aeps")
+                        lines.append(f"  {ep_inc} = zext i1 %is_active to i32")
+                        lines.append(f"  {ep_rst_val} = add i32 %act_epoch_{ai}, {ep_inc}")
+                        lines.append(f"  {ep_mul} = mul i32 {ep_rst_val}, {ACTOR_RESET_EPOCH_MIX}")
+                        lines.append(f"  {ep_k0} = xor i32 %act_k0_{ai}, {ep_mul}")
+                        lines.append(f"  {ep_k64} = zext i32 {ep_k0} to i64")
+                        lines.append(f"  {ep_seed} = or i64 {ep_k64}, %act_gidsh_{ai}")
                         lines.append(
                             f"  call void @llvm.memset.p0.i32(ptr align 16 %act_ctx_{ai}, i8 0, i32 {meta.state_bytes}, i1 false)"
                         )
-                        lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 %act_seed_{ai})")
-                    ep_rst_val = f"%act_epoch_{ai}"
-                else:
-                    # Custom %ctx (has_std_header=False): NEVER touch %ctx header offsets; mix reset_epoch into seed
-                    ep_inc = next_ssa("aepi")
-                    ep_rst_val = next_ssa("aepr")
-                    ep_mul = next_ssa("aepm")
-                    ep_k0 = next_ssa("aepk")
-                    ep_k64 = next_ssa("aepk64")
-                    ep_seed = next_ssa("aeps")
-                    lines.append(f"  {ep_inc} = zext i1 %is_active to i32")
-                    lines.append(f"  {ep_rst_val} = add i32 %act_epoch_{ai}, {ep_inc}")
-                    lines.append(f"  {ep_mul} = mul i32 {ep_rst_val}, {ACTOR_RESET_EPOCH_MIX}")
-                    lines.append(f"  {ep_k0} = xor i32 %act_k0_{ai}, {ep_mul}")
-                    lines.append(f"  {ep_k64} = zext i32 {ep_k0} to i64")
-                    lines.append(f"  {ep_seed} = or i64 {ep_k64}, %act_gidsh_{ai}")
-                    lines.append(
-                        f"  call void @llvm.memset.p0.i32(ptr align 16 %act_ctx_{ai}, i8 0, i32 {meta.state_bytes}, i1 false)"
-                    )
-                    lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 {ep_seed})")
-                lines.append(f"  br label %{cont_lbl}")
+                        lines.append(f"  call void @{art['init_sym']}(ptr %act_ctx_{ai}, i64 {ep_seed})")
+                    lines.append(f"  br label %{cont_lbl}")
 
-                # --- Check actor_done (or lane_frozen) branch ---
-                lines.append(f"{chk_done_lbl}:")
-                if self.vir.stop_on_all_done:
-                    skip_step_c = next_ssa("askip")
-                    lines.append(f"  {skip_step_c} = or i1 %act_done_{ai}, %v_lane_frozen")
-                    lines.append(f"  br i1 {skip_step_c}, label %{cont_lbl}, label %{step_lbl}")
+                    # --- Check actor_done (or lane_frozen) branch ---
+                    lines.append(f"{chk_done_lbl}:")
+                    if self.vir.stop_on_all_done:
+                        skip_step_c = next_ssa("askip")
+                        lines.append(f"  {skip_step_c} = or i1 %act_done_{ai}, %v_lane_frozen")
+                        lines.append(f"  br i1 {skip_step_c}, label %{cont_lbl}, label %{step_lbl}")
+                    else:
+                        lines.append(f"  br i1 %act_done_{ai}, label %{cont_lbl}, label %{step_lbl}")
                 else:
-                    lines.append(f"  br i1 %act_done_{ai}, label %{cont_lbl}, label %{step_lbl}")
+                    skip_step_0 = next_ssa("askip0")
+                    lines.append(f"  {skip_step_0} = or i1 {raw_step_rst}, %act_done_{ai}")
+                    if self.vir.stop_on_all_done:
+                        skip_step_c = next_ssa("askip")
+                        lines.append(f"  {skip_step_c} = or i1 {skip_step_0}, %v_lane_frozen")
+                    else:
+                        skip_step_c = skip_step_0
+                    lines.append(f"  br i1 {skip_step_c}, label %{cont_lbl}, label %{step_lbl}")
 
                 # --- Step branch ---
                 lines.append(f"{step_lbl}:")
                 rc = next_ssa("arc")
+                step_arr_arg = f", ptr %act_arr_{ai}" if int(art.get("arr_bytes", 0)) > 0 else ""
+                step_rt_arg = ""
+                if int(art.get("rt_param_count", 0)) > 0:
+                    rt_off = int(art["rt_param_offset"])
+                    rtp_g = next_ssa("artpg")
+                    rtp_gen = next_ssa("artp")
+                    lines.append(
+                        f"  {rtp_g} = getelementptr inbounds i32, ptr addrspace(1) %chan_thresh, i64 {rt_off}"
+                    )
+                    lines.append(f"  {rtp_gen} = addrspacecast ptr addrspace(1) {rtp_g} to ptr")
+                    step_rt_arg = f", ptr {rtp_gen}"
                 lines.append(
-                    f"  {rc} = call i32 @{art['step_sym']}(ptr %act_ctx_{ai}, ptr %act_in_{ai}, ptr %act_out_{ai})"
+                    f"  {rc} = call i32 @{art['step_sym']}(ptr %act_ctx_{ai}, ptr %act_in_{ai}, ptr %act_out_{ai}{step_arr_arg}{step_rt_arg})"
                 )
                 is_done_s = next_ssa("adn")
                 is_flt_s = next_ssa("aflt")
                 lines.append(f"  {is_done_s} = icmp eq i32 {rc}, 1")
                 lines.append(f"  {is_flt_s} = icmp slt i32 {rc}, 0")
 
-                # Harvest per-step check hits into i64 counters (gated by active_unfrozen && inst_valid)
+                # Harvest per-step check hits & custom actor metrics into i64 counters (gated by active_unfrozen && inst_valid)
                 step_hit_vals: list[str] = []
-                if meta.has_std_header and meta.check_sites:
-                    assert meta.check_hits_offset is not None
+                step_met_vals: list[str] = []
+                has_chk = bool(meta.has_std_header and meta.check_sites)
+                has_met = bool(meta.has_std_header and getattr(meta, "metric_names", ()))
+                if has_chk or has_met:
                     hit_gate = active_unfrozen_val
                     if inst_valid != "true":
                         hit_gate = next_ssa("ahg")
                         lines.append(f"  {hit_gate} = and i1 {active_unfrozen_val}, {inst_valid}")
+                if has_chk:
+                    chk_hits_off = art.get("check_hits_offset", meta.check_hits_offset)
+                    assert chk_hits_off is not None
                     for k in range(len(meta.check_sites)):
                         hp = next_ssa("ahp")
                         hv32 = next_ssa("ahv")
@@ -1504,13 +1599,28 @@ class WordVerifyAdapter:
                         hvg = next_ssa("ahvg")
                         hnext = next_ssa("ahn")
                         lines.append(
-                            f"  {hp} = getelementptr inbounds i8, ptr %act_ctx_{ai}, i64 {meta.check_hits_offset + 4 * k}"
+                            f"  {hp} = getelementptr inbounds i8, ptr %act_ctx_{ai}, i64 {chk_hits_off + 4 * k}"
                         )
                         lines.append(f"  {hv32} = load i32, ptr {hp}, align 4")
                         lines.append(f"  {hv64} = zext i32 {hv32} to i64")
                         lines.append(f"  {hvg} = select i1 {hit_gate}, i64 {hv64}, i64 0")
                         lines.append(f"  {hnext} = add i64 %act_chk_{ai}_{k}, {hvg}")
                         step_hit_vals.append(hnext)
+                if has_met:
+                    met_off = art.get("metric_deltas_offset", meta.metric_deltas_offset)
+                    assert met_off is not None
+                    for m in range(len(meta.metric_names)):
+                        mp = next_ssa("amp")
+                        mv64 = next_ssa("amv")
+                        mvg = next_ssa("amvg")
+                        mnext = next_ssa("amn")
+                        lines.append(
+                            f"  {mp} = getelementptr inbounds i8, ptr %act_ctx_{ai}, i64 {met_off + 8 * m}"
+                        )
+                        lines.append(f"  {mv64} = load i64, ptr {mp}, align 8")
+                        lines.append(f"  {mvg} = select i1 {hit_gate}, i64 {mv64}, i64 0")
+                        lines.append(f"  {mnext} = add i64 %act_met_{ai}_{m}, {mvg}")
+                        step_met_vals.append(mnext)
 
                 # Decode fault code, checker_id, subcode, actual[0..1], expected[0..1]
                 rt_cid = art["rt_cid"]
@@ -1570,7 +1680,6 @@ class WordVerifyAdapter:
                 lines.append(f"{cont_lbl}:")
                 self._cur_label = cont_lbl
                 done_n = next_ssa("adnn")
-                ep_n = next_ssa("aepn")
                 flt_n = next_ssa("afltn")
                 fcid_n = next_ssa("afcidn")
                 fsub_n = next_ssa("afsubn")
@@ -1578,45 +1687,77 @@ class WordVerifyAdapter:
                 fahi_n = next_ssa("afahin")
                 felo_n = next_ssa("afelon")
                 fehi_n = next_ssa("afehin")
-                lines.append(
-                    f"  {done_n} = phi i1 [ false, %{rst_lbl} ], [ true, %{chk_done_lbl} ], [ {is_done_s}, %{step_lbl} ]"
-                )
-                lines.append(
-                    f"  {ep_n} = phi i32 [ {ep_rst_val}, %{rst_lbl} ], [ %act_epoch_{ai}, %{chk_done_lbl} ], [ %act_epoch_{ai}, %{step_lbl} ]"
-                )
-                lines.append(
-                    f"  {flt_n} = phi i1 [ false, %{rst_lbl} ], [ false, %{chk_done_lbl} ], [ {is_flt_s}, %{step_lbl} ]"
-                )
-                lines.append(
-                    f"  {fcid_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {f_cid_s}, %{step_lbl} ]"
-                )
-                lines.append(
-                    f"  {fsub_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {f_sub_s}, %{step_lbl} ]"
-                )
-                lines.append(
-                    f"  {falo_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {fa_lo}, %{step_lbl} ]"
-                )
-                lines.append(
-                    f"  {fahi_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {fa_hi}, %{step_lbl} ]"
-                )
-                lines.append(
-                    f"  {felo_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {fe_lo}, %{step_lbl} ]"
-                )
-                lines.append(
-                    f"  {fehi_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {fe_hi}, %{step_lbl} ]"
-                )
+                if needs_inloop_rst:
+                    ep_n = next_ssa("aepn")
+                    lines.append(
+                        f"  {done_n} = phi i1 [ false, %{rst_lbl} ], [ true, %{chk_done_lbl} ], [ {is_done_s}, %{step_lbl} ]"
+                    )
+                    lines.append(
+                        f"  {ep_n} = phi i32 [ {ep_rst_val}, %{rst_lbl} ], [ %act_epoch_{ai}, %{chk_done_lbl} ], [ %act_epoch_{ai}, %{step_lbl} ]"
+                    )
+                    lines.append(
+                        f"  {flt_n} = phi i1 [ false, %{rst_lbl} ], [ false, %{chk_done_lbl} ], [ {is_flt_s}, %{step_lbl} ]"
+                    )
+                    lines.append(
+                        f"  {fcid_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {f_cid_s}, %{step_lbl} ]"
+                    )
+                    lines.append(
+                        f"  {fsub_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {f_sub_s}, %{step_lbl} ]"
+                    )
+                    lines.append(
+                        f"  {falo_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {fa_lo}, %{step_lbl} ]"
+                    )
+                    lines.append(
+                        f"  {fahi_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {fa_hi}, %{step_lbl} ]"
+                    )
+                    lines.append(
+                        f"  {felo_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {fe_lo}, %{step_lbl} ]"
+                    )
+                    lines.append(
+                        f"  {fehi_n} = phi i32 [ 0, %{rst_lbl} ], [ 0, %{chk_done_lbl} ], [ {fe_hi}, %{step_lbl} ]"
+                    )
+                else:
+                    ep_n = f"%act_epoch_{ai}"
+                    lines.append(f"  {done_n} = phi i1 [ %act_done_{ai}, %{pre_lbl} ], [ {is_done_s}, %{step_lbl} ]")
+                    lines.append(f"  {flt_n} = phi i1 [ false, %{pre_lbl} ], [ {is_flt_s}, %{step_lbl} ]")
+                    lines.append(f"  {fcid_n} = phi i32 [ 0, %{pre_lbl} ], [ {f_cid_s}, %{step_lbl} ]")
+                    lines.append(f"  {fsub_n} = phi i32 [ 0, %{pre_lbl} ], [ {f_sub_s}, %{step_lbl} ]")
+                    lines.append(f"  {falo_n} = phi i32 [ 0, %{pre_lbl} ], [ {fa_lo}, %{step_lbl} ]")
+                    lines.append(f"  {fahi_n} = phi i32 [ 0, %{pre_lbl} ], [ {fa_hi}, %{step_lbl} ]")
+                    lines.append(f"  {felo_n} = phi i32 [ 0, %{pre_lbl} ], [ {fe_lo}, %{step_lbl} ]")
+                    lines.append(f"  {fehi_n} = phi i32 [ 0, %{pre_lbl} ], [ {fe_hi}, %{step_lbl} ]")
                 self._actor_done_next.append(done_n)
                 self._actor_epoch_next.append(ep_n)
 
                 chk_merged: list[str] = []
                 for k, hv_s in enumerate(step_hit_vals):
                     cm = next_ssa("achm")
-                    lines.append(
-                        f"  {cm} = phi i64 [ %act_chk_{ai}_{k}, %{rst_lbl} ], "
-                        f"[ %act_chk_{ai}_{k}, %{chk_done_lbl} ], [ {hv_s}, %{step_lbl} ]"
-                    )
+                    if needs_inloop_rst:
+                        lines.append(
+                            f"  {cm} = phi i64 [ %act_chk_{ai}_{k}, %{rst_lbl} ], "
+                            f"[ %act_chk_{ai}_{k}, %{chk_done_lbl} ], [ {hv_s}, %{step_lbl} ]"
+                        )
+                    else:
+                        lines.append(
+                            f"  {cm} = phi i64 [ %act_chk_{ai}_{k}, %{pre_lbl} ], [ {hv_s}, %{step_lbl} ]"
+                        )
                     chk_merged.append(cm)
                 self._actor_chk_hits_next.append(chk_merged)
+
+                met_merged: list[str] = []
+                for m, mv_s in enumerate(step_met_vals):
+                    mm = next_ssa("amtm")
+                    if needs_inloop_rst:
+                        lines.append(
+                            f"  {mm} = phi i64 [ %act_met_{ai}_{m}, %{rst_lbl} ], "
+                            f"[ %act_met_{ai}_{m}, %{chk_done_lbl} ], [ {mv_s}, %{step_lbl} ]"
+                        )
+                    else:
+                        lines.append(
+                            f"  {mm} = phi i64 [ %act_met_{ai}_{m}, %{pre_lbl} ], [ {mv_s}, %{step_lbl} ]"
+                        )
+                    met_merged.append(mm)
+                self._actor_metric_next.append(met_merged)
 
                 act_flt_gated = next_ssa("aflg")
                 lines.append(f"  {act_flt_gated} = and i1 {active_unfrozen_val}, {flt_n}")
@@ -1685,29 +1826,12 @@ class WordVerifyAdapter:
             lines.append(f"  {do_step} = and i1 {active_unfrozen_val}, {step_cond}")
 
             pre_lbl = self._cur_label
-            rst_lbl = self._new_label(f"rm_rst_{ci}")
-            chk_step_lbl = self._new_label(f"rm_chks_{ci}")
             step_lbl = self._new_label(f"rm_step_{ci}")
             cont_lbl = self._new_label(f"rm_cont_{ci}")
 
-            if rm.state_bytes > 0:
-                entry_sym, reset_sym = self._ref_sym_map.get(ci, (rm.entry, rm.reset_entry))
-                lines.append(f"  br i1 %is_active, label %{chk_step_lbl}, label %{rst_lbl}")
-                lines.append(f"{rst_lbl}:")
-                if reset_sym is not None:
-                    lines.append(f"  call void @{reset_sym}(ptr %rm_state_{ci})")
-                else:
-                    lines.append(
-                        f"  call void @llvm.memset.p0.i32(ptr align 8 %rm_state_{ci}, i8 0, i32 {rm.state_bytes}, i1 false)"
-                    )
-                lines.append(f"  br label %{cont_lbl}")
-                lines.append(f"{chk_step_lbl}:")
-                lines.append(f"  br i1 {do_step}, label %{step_lbl}, label %{cont_lbl}")
-                skip_preds = [rst_lbl, chk_step_lbl]
-            else:
-                entry_sym, _ = self._ref_sym_map.get(ci, (rm.entry, rm.reset_entry))
-                lines.append(f"  br i1 {do_step}, label %{step_lbl}, label %{cont_lbl}")
-                skip_preds = [pre_lbl]
+            entry_sym, _ = self._ref_sym_map.get(ci, (rm.entry, rm.reset_entry))
+            lines.append(f"  br i1 {do_step}, label %{step_lbl}, label %{cont_lbl}")
+            skip_preds = [pre_lbl]
 
             lines.append(f"{step_lbl}:")
             step_outs: list[tuple[str, int]] = []
@@ -2332,6 +2456,9 @@ class WordVerifyAdapter:
         for ai, hits_list in enumerate(self._actor_chk_hits_next):
             for k, hn in enumerate(hits_list):
                 phis.append(f"  %act_chk_{ai}_{k} = phi i64 [ 0, %init ], [ {hn}, %{loop_back_label} ]")
+        for ai, met_list in enumerate(self._actor_metric_next):
+            for m, mn in enumerate(met_list):
+                phis.append(f"  %act_met_{ai}_{m} = phi i64 [ 0, %init ], [ {mn}, %{loop_back_label} ]")
         if self.vir.stop_on_all_done:
             phis.append(f"  %v_lane_frozen = phi i1 [ false, %init ], [ {self._lane_frozen_next}, %{loop_back_label} ]")
 
@@ -2344,7 +2471,9 @@ class WordVerifyAdapter:
         lines: list[str] = []
         fn = self._fail_next
         fa_n, fe_n = self._fail_limb_next
-        has_actor_metrics = any(bool(h) for h in self._actor_chk_hits_next)
+        has_actor_metrics = any(bool(h) for h in self._actor_chk_hits_next) or any(
+            bool(m) for m in self._actor_metric_next
+        )
         has_metrics = bool(
             self._asrt_eff_next
             or self._cmp_eff_next
@@ -2440,6 +2569,24 @@ class WordVerifyAdapter:
                     lines.append(f"  br label %mf_nxt_{tag}")
                     lines.append(f"mf_nxt_{tag}:")
                     ac_slot += 1
+
+            # Actor custom non-failing u64 metric accumulators
+            am_slot = ml.actor_metric_base_offset
+            for ai, met_list in enumerate(self._actor_metric_next):
+                for m, mval64 in enumerate(met_list):
+                    tag = f"am_{ai}_{m}"
+                    lines.append(f"  %mf_nz_{tag} = icmp ne i64 {mval64}, 0")
+                    lines.append(f"  br i1 %mf_nz_{tag}, label %mf_add_{tag}, label %mf_nxt_{tag}")
+                    lines.append(f"mf_add_{tag}:")
+                    lines.append(
+                        f"  %mf_p_{tag} = getelementptr inbounds i64, ptr addrspace(1) %metric_counts, i64 {am_slot}"
+                    )
+                    lines.append(
+                        f"  %mf_o_{tag} = atomicrmw add ptr addrspace(1) %mf_p_{tag}, i64 {mval64} monotonic"
+                    )
+                    lines.append(f"  br label %mf_nxt_{tag}")
+                    lines.append(f"mf_nxt_{tag}:")
+                    am_slot += 1
 
             lines.append(f"  br label %{next_lbl}")
 

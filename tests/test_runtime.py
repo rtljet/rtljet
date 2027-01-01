@@ -91,7 +91,7 @@ def test_python_api_bitsliced_and_word_determinism(tmp_path: Path) -> None:
     rkw = sim_kw.run(instances=45, cycles=100, seed=7)
     assert len(rkw.signatures) == 45
     with pytest.raises(ValueError):
-        rtljet.run_batch(sim_kw.manifest_path, instances=64, cycles=10, block_size=256)
+        rtljet.run(sim_kw.manifest_path, instances=64, cycles=10, block_size=256)
 
 
 def test_cuda_driver_probe_jit_error_hints_and_cli_info_gpu_display(

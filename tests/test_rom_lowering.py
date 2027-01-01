@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from rtljet import compile_design, inspect_design
+from rtljet import inspect_design
+from rtljet.compiler import compile_design
 from rtljet.frontend.netlist import load_yosys_json
 from rtljet.frontend.yosys import find_yosys, synthesize_design
 from rtljet.toolchain import find_tool

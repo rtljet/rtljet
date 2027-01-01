@@ -925,6 +925,37 @@ def emit_word_ir(
             )
         )
 
+    use_warp_early_exit = bool(vir_adapter is not None and vir_adapter.vir.stop_on_all_done)
+    if use_warp_early_exit:
+        assert vir_adapter is not None
+        warp_vote_decls = (
+            "declare i32 @llvm.nvvm.vote.ballot.sync(i32, i1) convergent nounwind\n"
+            "declare i1 @llvm.nvvm.vote.all.sync(i32, i1) convergent nounwind\n"
+        )
+        warp_mask_lines = (
+            "  %w_base = and i32 %tid, -32\n"
+            "  %w_rem = sub i32 %bdim, %w_base\n"
+            "  %w_full = icmp uge i32 %w_rem, 32\n"
+            "  %w_rem_safe = select i1 %w_full, i32 0, i32 %w_rem\n"
+            "  %w_sh = shl i32 1, %w_rem_safe\n"
+            "  %w_part = sub i32 %w_sh, 1\n"
+            "  %w_entry_mask = select i1 %w_full, i32 -1, i32 %w_part\n"
+            "  %w_loop_mask = call i32 @llvm.nvvm.vote.ballot.sync(i32 %w_entry_mask, i1 %in_bounds)\n"
+        )
+        warp_init_lines = "  %w_no_tape = icmp eq ptr addrspace(1) %tape_out, null\n"
+        loop_branch_lines = (
+            f"  %w_all_frz = call i1 @llvm.nvvm.vote.all.sync(i32 %w_loop_mask, i1 {vir_adapter._lane_frozen_next})\n"
+            "  %w_early_stop = and i1 %w_no_tape, %w_all_frz\n"
+            "  %w_not_stop = xor i1 %w_early_stop, 1\n"
+            "  %keep_go = and i1 %cont, %w_not_stop\n"
+            "  br i1 %keep_go, label %loop, label %done"
+        )
+    else:
+        warp_vote_decls = ""
+        warp_mask_lines = ""
+        warp_init_lines = ""
+        loop_branch_lines = "  br i1 %cont, label %loop, label %done"
+
     vir_tag = f" default_undriven={verification_ir.default_undriven}" if verification_ir is not None else ""
     ll = f"""; RTLJet Word-Level NVPTX64 Kernel (pack={enable_pack}, shmem={enable_shmem})
 ; Module: {netlist.module_name} | comb={len(topo_comb)} dffs={len(dff_cells)} pack_words={len(pack_words)} mems={len(mem_meta)}{vir_tag}
@@ -941,7 +972,7 @@ declare i32 @llvm.nvvm.read.ptx.sreg.tid.x() nounwind readnone
 declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x() nounwind readnone
 declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x() nounwind readnone
 declare void @llvm.nvvm.barrier0() convergent nounwind
-declare i32 @llvm.ctpop.i32(i32) nounwind readnone
+{warp_vote_decls}declare i32 @llvm.ctpop.i32(i32) nounwind readnone
 declare i64 @llvm.ctpop.i64(i64) nounwind readnone
 
 define ptx_kernel void @{kernel_name}(
@@ -959,12 +990,12 @@ entry:
 {gid_calc_lines}
   %in_bounds = icmp ult i32 %gid, %num_instances
 {entry_pre_bounds}
-  br i1 %in_bounds, label %init, label %{oob_label}
+{warp_mask_lines}  br i1 %in_bounds, label %init, label %{oob_label}
 
 init:
   %seed0 = xor i32 %gid, %base_seed
   %total_cyc = add i32 %num_cycles, {reset_cycles}
-{chr(10).join(shmem_init_lines)}
+{warp_init_lines}{chr(10).join(shmem_init_lines)}
   br label %loop
 
 loop:
@@ -985,7 +1016,7 @@ loop:
 
   %cyc_next = add i32 %cyc, 1
   %cont = icmp ult i32 %cyc_next, %total_cyc
-  br i1 %cont, label %loop, label %done
+{loop_branch_lines}
 
 done:
   %gid64 = zext i32 {out_sig_idx_var} to i64

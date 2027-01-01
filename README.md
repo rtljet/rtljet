@@ -1,30 +1,41 @@
-# RTLJet
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/rtljet-stacked-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/rtljet-stacked-light.svg">
+    <img alt="RTLJet" src="docs/assets/rtljet-stacked-light.svg" width="150">
+  </picture>
+</p>
 
-**GPU-Accelerated Batch RTL Simulation & Python-Native Parallel Verification Engine**
+<p align="center">
+  <strong>GPU-accelerated batch simulation &amp; Python-native verification for Verilog/SystemVerilog with bit-exact CPU/GPU parity.</strong>
+</p>
 
-`rtljet` centers on **`rtljet.verify`**—write verification logic in Python (`Bench`, `@kernel`, `@bfm`, `@sequencer`, `RefModel`) and statically fuse it with unmodified Verilog / SystemVerilog IP into a single GPU kernel, while keeping a same-source Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
+<p align="center">
+  <a href="https://pypi.org/project/rtljet/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rtljet?include_prereleases"></a>
+  <a href="https://github.com/rtljet/rtljet/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rtljet/rtljet/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://pypi.org/project/rtljet/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"></a>
+  <a href="#platform--scope"><img alt="Platforms" src="https://img.shields.io/badge/platform-linux--x64%20%7C%20win--x64-lightgrey"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-green"></a>
+</p>
+
+`rtljet` compiles Python testbenches (`Bench`, `@kernel`, `@bfm`, `@sequencer`, `RefModel`) and unmodified Verilog / SystemVerilog IP into a single fused NVPTX64 GPU kernel—while sharing a bit-exact Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
 
 ## Highlights
 
-- **Zero Python runtime dependencies** (`dependencies = []`): pure Python + `ctypes` CUDA Driver API + LLVM NVPTX64 codegen (`opt` / `llc`) + Yosys / `read_slang` + Verilator.
-- **Zero-install cross-platform toolchain (Linux x64 & Windows x64)**: `rtljet toolchain install` provisions a SHA-256-verified, user-space EDA + LLVM (+ Windows MinGW-w64) bundle with CDN primary and GitHub Releases fallback—no admin rights or manual `PATH` edits required.
-- **Instant project scaffolding, examples & CPU-vs-GPU benchmark (`rtljet init` / `rtljet run` / `rtljet benchmark`)**: start from built-in project templates (`starter`, `blank`, `apb3`, `axi4-lite`, `axis`, `sram`, `raw`), built-in showcase examples (`viterbi`, `cipher`, `dma-ctrl`), official remote templates (`rtljet:<name>`), or GitHub repos (`gh:<owner>/<repo>[@ref][//subdir]`), then verify or benchmark against Verilator (1-core & all-core) in one command.
-- **Python-native verification (`rtljet.verify`)**: `Bench`, `@kernel` (`State`, `Array`), `@bfm`, `@sequencer` / `@seq_helper` (`tick`, `await_until`), C99 / LLVM `RefModel`, assertions, functional coverage, effectiveness / anti-vacuity reports, and deterministic coverage witnesses.
-- **Standard protocol library (`rtljet.stdlib`)**: GPU/CPU 0-Diff BFMs, `@seq_helper` master coroutines, and protocol checks for **APB3/APB4**, **AXI4-Lite**, **AXI4-Stream**, **Synchronous SRAM**, and passive **FIFO Scoreboard**.
-- **Deterministic replay & minimization (`rtljet.repro`)**: bit-exact GPU vs Verilator parity, `.tape` v2 pin captures, VCD/FST waveform replay, cross-RTL differential replay (`diff_tape_rtl`), and Delta Debugging minimization (`minimize_tape`).
-- **CLI workflow**: `rtljet init`, `rtljet info`, `rtljet inspect`, `rtljet compile`, `rtljet run`, `rtljet benchmark`, `rtljet repro`, `rtljet diff`, `rtljet minimize`, and `rtljet toolchain`.
+- **Python-native verification (`rtljet.verify`)**: Static Python DSL with fixed-width types (`u1`..`u64`, `i8`..`i64`), `State` / `Array`, C99/LLVM `RefModel`, reactive `@bfm` slaves, stackless `@sequencer` coroutines, assertions, coverage, anti-vacuity reports, and `rtljet.stdlib` protocol BFMs (**APB3/4**, **AXI4-Lite**, **AXI4-Stream**, **SRAM**, **FIFO Scoreboard**).
+- **Zero Python dependencies & managed EDA toolchain**: `dependencies = []` (pure Python + `ctypes` CUDA Driver API); `rtljet toolchain install` provisions SHA-256-verified Yosys (`read_slang`), Verilator, LLVM 21 (+ MSYS2 UCRT64 on Windows) in user space without admin rights or `PATH` edits.
+- **Deterministic debug & triage (`rtljet.repro`)**: 0-Diff GPU-vs-Verilator parity, `.tape` v2 pin captures, VCD/FST waveform replay (`repro`), cross-RTL differential checking (`diff`), and Delta Debugging minimization (`minimize`).
+- **Declarative plugin architecture (`rtljet.plugins`)**: Extend compilation and result pipelines via `RTLJetPlugin` / `entry_points` / `rtljet.toml`, backed by reusable `Bench.compile()` handles, read-only `runtime_params`, and `record_metric` counters.
 
 ## Quick Start
 
-### 1. Install `rtljet` and Managed EDA Toolchain (Linux & Windows)
+### 1. Install
 
 ```bash
 pip install rtljet
 rtljet toolchain install
 rtljet info
 ```
-
-`rtljet toolchain install` installs a curated user-space bundle (Yosys with built-in `read_slang`, Verilator, LLVM 21 `opt`/`llc`/`llvm-link`/`clang`/`llvm-nm`, plus MSYS2 UCRT64 `g++`/`make` on Windows) into `~/.cache/rtljet/toolchain` with mandatory SHA-256 verification. `rtljet` automatically resolves managed tools without changing your global `PATH` (or run `eval "$(rtljet toolchain env)"` / `Invoke-Expression (rtljet toolchain env --shell powershell)` if you want them on your shell `PATH`).
 
 ### 2. Run a 3-Line GPU vs Verilator Benchmark
 
@@ -34,57 +45,27 @@ cd viterbi_demo
 rtljet benchmark
 ```
 
-`rtljet benchmark` checks **0-Diff bit-exact parity** against Verilator first, separates compile time from simulation time, warms up the GPU kernel, and prints a side-by-side table comparing **RTLJet CPU (`Verilator+LLVM`, 1T & all-T)** and **RTLJet GPU**.
+`rtljet benchmark` verifies **0-Diff bit-exact parity** against Verilator first, separates compile from simulation time, and reports side-by-side CPU & GPU throughput:
 
-Measured on **AMD Ryzen 5 2600X (6C/12T, 3.60 GHz) + NVIDIA RTX 4060 Ti (16 GB)** with Verilator 5.032 and `cocotb 2.1.0` (pure simulation time excluding compile/startup; reproduce locally with `python benchmarks/cocotb_vs_rtljet.py`):
+| Benchmark (0-Diff) | `Verilator + cocotb` (1T) | `RTLJet CPU` (12T) | `RTLJet GPU` (RTX 4060 Ti) |
+| :--- | ---: | ---: | ---: |
+| **`viterbi`** *(K=4 FEC, 65k inst)* | `58.0 kcyc/s` | `21.76 Mcyc/s` *(375×)* | **`16.26 Gcyc/s`** *(280,276× / 747× vs 12T)* |
+| **`dma-ctrl`** *(APB3+SRAM, 16k inst)* | `28.8 kcyc/s` | `43.71 Mcyc/s` *(1,518×)* | **`4.99 Gcyc/s`** *(173,264× / 114× vs 12T)* |
 
-| Benchmark | Engine | Throughput | vs `cocotb` (1T) | vs Native CPU (12T) |
-| :--- | :--- | ---: | ---: | ---: |
-| **`viterbi`**<br>*(K=4 FEC channel, 0-Diff)* | `Verilator + cocotb` (1T, VPI) | `58.0 kcyc/s` | `1.0x` | — |
-| | **`RTLJet CPU`** (`Verilator+LLVM`, 1T) | **`3.08 Mcyc/s`** | **`53.1x`** | `0.14x` |
-| | **`RTLJet CPU`** (`Verilator+LLVM`, 12T) | **`21.76 Mcyc/s`** | **`375x`** | `1.0x` |
-| | **`RTLJet GPU`** (`word`, 65,536 inst) | **`16.256 Gcyc/s`** | **`280,276x`** | **`747x`** |
-| **`dma-ctrl`**<br>*(APB3+SRAM mini-UVM, 0-Diff)* | `Verilator + cocotb` (1T, VPI) | `28.8 kcyc/s` | `1.0x` | — |
-| | **`RTLJet CPU`** (`Verilator+LLVM`, 1T) | **`8.31 Mcyc/s`** | **`288.5x`** | `0.19x` |
-| | **`RTLJet CPU`** (`Verilator+LLVM`, 12T) | **`43.71 Mcyc/s`** | **`1,518x`** | `1.0x` |
-| | **`RTLJet GPU`** (`word`, 16,384 inst) | **`4.990 Gcyc/s`** | **`173,264x`** | **`114x`** |
+*Measured on Ryzen 5 2600X (6C/12T) + RTX 4060 Ti 16 GB, Verilator 5.032, `cocotb` 2.1.0 (pure simulation time; reproduce via `rtljet benchmark` or `python benchmarks/cocotb_vs_rtljet.py`).*
 
-Explore more built-in showcase examples and project templates:
+### 3. Explore Templates, Profiles & RTL Inspection
 
 ```bash
-rtljet init --list
-
-# Built-in showcase examples
-rtljet init cipher_demo -e cipher            # 64-bit ARX cipher (bitsliced lop3.b32 vs word)
-rtljet init dma_demo -e dma-ctrl             # APB3 + SRAM DMA mini-UVM (@sequencer/@bfm)
-cd dma_demo && rtljet run -p bug --repro-fail build/bug.vcd   # catch stall bug & dump VCD
-
-# Project scaffolding templates (ready for your own RTL)
-rtljet init my_proj                          # default starter (@bfm + @kernel + coverage)
-rtljet init my_apb -t apb3                   # APB3/APB4 stdlib starter
-rtljet init my_axil -t rtljet:axi4-lite      # official namespace (built-in or remote)
-rtljet init my_gh -t gh:owner/repo@v1//sub   # GitHub repository template
+rtljet init --list                                             # built-in examples (viterbi, cipher, dma-ctrl) & templates
+rtljet run --profile cpu                                       # local Verilator CPU + VCD waveform (no GPU needed)
+rtljet run --profile gpu                                       # full-scale GPU verification from rtljet.toml
+rtljet inspect -F rtl/design.f --top dut_top --frontend slang  # pre-check clocks, resets & simulatability
 ```
 
-In any initialized project, run profiles from `rtljet.toml` directly:
+## Python API (`rtljet.verify`)
 
-```bash
-rtljet run                  # default profile (auto GPU, or Verilator CPU if no GPU)
-rtljet run --profile cpu    # Verilator CPU + build/cpu/wave.vcd
-rtljet run --profile gpu    # full-scale GPU verification
-```
-
-### 3. Pre-Check Existing RTL & Filelists
-
-Before writing or scaling a testbench, inspect port topology, clock/reset polarity, and simulatability:
-
-```bash
-rtljet inspect -F rtl/design.f --top dut_top --frontend slang
-```
-
-### 4. Python API: `rtljet.verify` (`Bench`)
-
-`rtljet.verify` is the main workflow for engineers coming from `cocotb`, `Verilator`, or `UVM`—avoiding per-cycle VPI callback overhead while keeping CPU/GPU 0-Diff parity:
+Write once, run bit-exact on Verilator CPU (`backend="cpu"`, `waveform="trace.vcd"`) or scale to tens of thousands of parallel GPU instances:
 
 ```python
 from rtljet.verify import Bench, RandomWords, State, kernel, u1, u64
@@ -124,19 +105,16 @@ if not res.passed:
     res.first_fail.repro("fail_crc64.vcd", extra_cycles=16)
 ```
 
-### 5. Platform & GPU Support
+## Platform & Scope
 
-- **Operating systems**: Linux x64 and Windows x64 (native `cmd` / PowerShell, no WSL or admin privileges required).
-- **NVIDIA GPUs**: Maxwell (`sm_50`) through Blackwell (`sm_121`) are supported out of the box (including automatic PTX 6.0 handling on Maxwell/Pascal and forward-compatible PTX fallback for future SM generations). Run `rtljet info` to check your detected GPU and CUDA driver version.
-- **No-GPU workflow**: Use `backend="cpu"` (or `rtljet run --profile cpu`) for bit-exact Verilator simulation and VCD/FST waveform capture on any CPU machine.
+- **Platforms**: Linux x64 and Windows x64 (native `cmd` / PowerShell, no WSL or admin privileges).
+- **NVIDIA GPUs**: Maxwell (`sm_50`) through Blackwell (`sm_121`), with automatic PTX fallback; no-GPU hosts use `backend="cpu"` (`rtljet run --profile cpu`).
+- **RTL Scope**: Single-clock, 2-state (`0`/`1`), cycle-accurate synchronous Verilog & SystemVerilog-2012/2017 (`frontend="slang"`, `-f`/`-F` filelists, explicit `clock_aliases` / `reset_aliases`). Multi-clock async CDC, latches, 4-state `X`/`Z` propagation, and `#delay` timing are rejected fail-fast at compile time.
 
-### 6. Standard Protocols & Local Bring-Up
+## Specifications & Development
 
-- **Stimulus & reactive slaves**: `@sequencer` / `@seq_helper` (`tick`, `await_until`) and `@bfm` (`State`, `Array`) replace ad-hoc VPI coroutines and rigid UVM drivers.
-- **Standard protocols**: `rtljet.stdlib` (`axi4_lite`, `apb3`, `axi4_stream`, `sram`, `scoreboard`) accelerates common bus/handshake bring-up.
-- **Local debug & triage**: Use `backend="cpu"` (Verilator) with `waveform="trace.vcd"` for no-GPU bring-up, then scale on GPU and export `.tape` captures for waveform replay (`repro`), differential RTL checking (`diff`), and counterexample shrinking (`minimize`).
-
-## Development
+- **[Stability & Compatibility Contract](docs/stability-contract.md)** — Tiered compatibility guarantees for CLI, `rtljet.toml`, Python APIs, `rtljet.plugins`, Actor C-ABI, and `.tape v2` (enforced in CI).
+- **[RTLJet Verify Language & Semantics Spec](docs/verify-spec.md)** — Authoritative specification of types, `@kernel`/`@bfm`/`@sequencer` syntax, expression DSL, Moore semantics, and `RTLJ_*` diagnostic codes.
 
 ```bash
 pip install -e ".[dev]"

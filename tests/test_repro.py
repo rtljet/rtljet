@@ -11,7 +11,7 @@ import rtljet
 from rtljet.frontend.yosys import EffectiveCompileRecipe, find_yosys
 from rtljet.repro import TapeHeader, TapePortSchema, read_tape, reproduce_seed, verify_parity, write_tape
 from rtljet.repro.tape import decode_fail_payload, verify_manifest_source_hashes
-from rtljet.repro.verilator import derive_verilator_flags
+from rtljet.repro.verilator import compute_verilator_cache_key, derive_verilator_flags
 from rtljet.toolchain import find_tool, find_verilator
 
 COUNTER_SV = """
@@ -143,3 +143,54 @@ def test_gpu_verilator_parity_and_vcd_repro(tmp_path: Path) -> None:
     sim_w = rtljet.compile(sv, top="toy_counter", mode="word", out_dir=tmp_path / "word")
     rep_w = verify_parity(sim_w.manifest_path, instances=32, cycles=100, seed=123)
     assert rep_w.passed, f"Word-level mismatches: {rep_w.mismatches[:3]}"
+
+
+def test_verilator_cache_key_invalidation(tmp_path: Path) -> None:
+    src = tmp_path / "dut.sv"
+    src.write_text("module dut(input logic a, output logic b); assign b = a; endmodule\n", encoding="utf-8")
+    inc = tmp_path / "inc"
+    inc.mkdir()
+    hdr = inc / "defs.svh"
+    hdr.write_text("`define W 1\n", encoding="utf-8")
+
+    k0 = compute_verilator_cache_key(
+        verilator_version="Verilator 5.0",
+        top="dut",
+        flags=["--cc", "--trace"],
+        cpp_src="int main(){}",
+        sources=[src],
+        include_dirs=[inc],
+    )
+    assert k0 == compute_verilator_cache_key(
+        verilator_version="Verilator 5.0",
+        top="dut",
+        flags=["--cc", "--trace"],
+        cpp_src="int main(){}",
+        sources=[src],
+        include_dirs=[inc],
+    )
+    assert k0 != compute_verilator_cache_key(
+        verilator_version="Verilator 5.1",
+        top="dut",
+        flags=["--cc", "--trace"],
+        cpp_src="int main(){}",
+        sources=[src],
+        include_dirs=[inc],
+    )
+    assert k0 != compute_verilator_cache_key(
+        verilator_version="Verilator 5.0",
+        top="dut",
+        flags=["--cc", "--trace-fst"],
+        cpp_src="int main(){}",
+        sources=[src],
+        include_dirs=[inc],
+    )
+    hdr.write_text("`define W 2\n", encoding="utf-8")
+    assert k0 != compute_verilator_cache_key(
+        verilator_version="Verilator 5.0",
+        top="dut",
+        flags=["--cc", "--trace"],
+        cpp_src="int main(){}",
+        sources=[src],
+        include_dirs=[inc],
+    )

@@ -5,6 +5,29 @@ All notable changes to `rtljet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0b3] - 2027-01-01
+
+### Added
+- **Declarative Plugin Architecture & Reusable Compile Handles (`rtljet.plugins`, `rtljet.verify`)**:
+  - Added public `rtljet.plugins` submodule (`RTLJetPlugin`, `BasePlugin`, `PluginContext`, `PLUGIN_API_VERSION = 1`, `PLUGIN_ENTRY_POINT_GROUP = "rtljet.plugins"`, `discover_plugins`) supporting deterministic `pre`/`normal`/`post` hook ordering, `importlib.metadata.entry_points` discovery, and `rtljet.toml` declarative configuration (`[project].plugins` and `[plugins.<name>]`), with Fail-Fast CPU netlist-transform guards (`RTLJ_PLUGIN_CPU_NETLIST_UNSUPPORTED`).
+  - Exposed `Bench.compile()` returning spawn-picklable `CompiledBench`, plus `CudaScratchPool` and `InspectBlockedError` (`RTLJ_INSPECT_BLOCKED`) for zero-recompilation parameter sweeps and multi-process batch pipelines.
+  - Added read-only per-actor `runtime_params` (`params[idx]` on `@bfm` / `@sequencer` with Known-Bits bounds-check elimination, GPU/CPU 0-Diff, and full `.tape` / `repro` / `minimize` propagation) and non-failing `u64` `record_metric(name, delta=1)` counters (`BenchResult.actor_metrics`), alongside `BenchResult.plugin_outputs` and `BenchResult.runtime_params`.
+- **Stability & Verification Contracts (`docs/stability-contract.md`, `docs/verify-spec.md`)**:
+  - Published Tier-1 / Tier-2 API, CLI, `rtljet.toml`, diagnostic code, and verification DSL specifications locked by automated contract tests (`test_public_contract.py`, `test_verify_spec_contract.py`).
+  - Unified machine-readable `--json` output across CLI subcommands and standardized `rtljet.toml` schema validation.
+
+### Changed
+- **Slimmed Top-Level `rtljet.__all__` Surface (Breaking)**:
+  - Reduced top-level `rtljet` exports to 35 Tier-1 symbols (`Bench`, `@kernel`, `@bfm`, `@sequencer`, `State`, `Array`, fixed-width types, `compile`, `run`, `inspect_design`, `detect_gpu`, and public submodules); low-level data structures and helpers remain available from their respective submodules (`rtljet.compiler`, `rtljet.frontend`, `rtljet.repro`, `rtljet.runtime`, `rtljet.stdlib`, `rtljet.verify`, `rtljet.plugins`).
+- **Unified AST Codegen & GPU Execution Performance**:
+  - Consolidated `@kernel`, `@bfm`, and `@sequencer` lowering into shared `_ast_codegen.py` and `_actor_emitter.py` modules with Known-Bits width/bounds analysis and compact split-array context lowering for GPU SROA.
+  - Hoisted in-loop actor reset logic and added `stop_on_all_done` warp early exit in GPU `word` kernels.
+
+### Fixed
+- Sent a custom `rtljet` `User-Agent` header in HTTP toolchain requests (`_urlopen_http`) to avoid CDN/WAF `403` blocks.
+- Fixed Python 3.10 TOML fallback parser (`_parse_toml_fallback`) to handle quoted dotted table keys such as `[plugins."domain.plugin"]`.
+- Aligned `LICENSE` with the verbatim official Apache License 2.0 text.
+
 ## [0.1.0b2] - 2026-12-31
 
 ### Added

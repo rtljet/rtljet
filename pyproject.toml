@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rtljet"
-version = "0.1.0b2"
-description = "GPU-Accelerated Batch RTL Simulation & Python-Native Parallel Verification Engine"
+version = "0.1.0b3"
+description = "GPU-accelerated batch simulation & Python-native verification for Verilog/SystemVerilog with bit-exact CPU/GPU parity."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"

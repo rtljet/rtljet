@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 186" fill="none" role="img" aria-label="RTLJet">
+  <g transform="translate(35 6) scale(2)">
+    <path d="M6 13 H14 L33 32 L14 51 H6 L25 32 Z" fill="#64748B"/>
+    <path d="M12 6 H20 L46 32 L20 58 H12 L38 32 Z" fill="#0F172A"/>
+    <path d="M25 6 H33 L59 32 L33 58 H25 L51 32 Z" fill="#2563EB"/>
+  </g>
+  <text x="100" y="168" text-anchor="middle" fill="#0F172A" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Roboto, sans-serif" font-size="40" font-weight="600" letter-spacing="-0.025em">RTLJet</text>
+</svg>

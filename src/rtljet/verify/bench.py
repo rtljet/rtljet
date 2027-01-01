@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
@@ -21,8 +21,10 @@ from rtljet.compiler.stimulus import InputConstraint
 from rtljet.compiler.warp_kway import emit_warp_kway_ir
 from rtljet.compiler.word import emit_word_ir
 from rtljet.frontend.filelist import resolve_design_inputs, validate_top_identifier
+from rtljet.frontend.inspect import inspect_netlist
 from rtljet.frontend.netlist import Netlist, load_yosys_json
 from rtljet.frontend.yosys import SynthesisResult, synthesize_design, validate_frontend_name
+from rtljet.plugins import PluginContext, implements_transform_netlist, resolve_plugins
 from rtljet.repro.tape import (
     TapeReproResult,
     decode_fail_payload,
@@ -55,6 +57,7 @@ from rtljet.verify.ir import (
     RefModel,
     StreamDriverIR,
     VerificationIR,
+    pack_runtime_params,
 )
 from rtljet.verify.kernel import KernelRef
 from rtljet.verify.word_adapter import FAIL_HEADER_U32, WordVerifyAdapter
@@ -118,6 +121,59 @@ class CoverHandle:
     name: str
 
 
+class InspectBlockedError(ValueError):
+    """Raised when `Bench.compile(..., inspect_before_compile=True)` detects a non-simulatable netlist."""
+
+    def __init__(self, report: Any) -> None:
+        self.report = report
+        issues = list(getattr(report, "issues", ()))
+        msg = "; ".join(str(x) for x in issues) if issues else "design is not simulatable"
+        super().__init__(f"RTLJ_INSPECT_BLOCKED: {msg}")
+
+
+class CudaScratchPool:
+    """Grow-only reusable device scratch buffers owned by a persistent CudaContext."""
+
+    def __init__(self, ctx: CudaContext) -> None:
+        self._ctx = ctx
+        self._bufs: dict[str, tuple[ctypes.c_uint64, int]] = {}
+
+    def ensure_u32(self, key: str, count: int) -> ctypes.c_uint64:
+        need = max(1, int(count))
+        cur = self._bufs.get(key)
+        if cur is not None and cur[1] >= need:
+            return cur[0]
+        if cur is not None:
+            self._bufs.pop(key, None)
+            if cur[0].value:
+                self._ctx.free(cur[0])
+        buf = self._ctx.alloc_u32(need)
+        self._bufs[key] = (buf, need)
+        return buf
+
+    def ensure_u64(self, key: str, count: int) -> ctypes.c_uint64:
+        need = max(1, int(count))
+        cur = self._bufs.get(key)
+        if cur is not None and cur[1] >= need:
+            return cur[0]
+        if cur is not None:
+            self._bufs.pop(key, None)
+            if cur[0].value:
+                self._ctx.free(cur[0])
+        buf = self._ctx.alloc_u64(need)
+        self._bufs[key] = (buf, need)
+        return buf
+
+    def close(self) -> None:
+        for buf, _ in list(self._bufs.values()):
+            if buf.value:
+                try:
+                    self._ctx.free(buf)
+                except Exception:
+                    pass
+        self._bufs.clear()
+
+
 @dataclass(frozen=True)
 class BenchFailRecord:
     artifact_hash: str
@@ -136,6 +192,8 @@ class BenchFailRecord:
     backend: str = "gpu"
     checker_payload_spec: tuple[bool, bool, int] | None = None
     checker_kind: str = ""
+    runtime_params: tuple[int, ...] = ()
+    _vir: VerificationIR | None = field(default=None, repr=False, compare=False)
     _cpu_bench: Any = field(default=None, repr=False, compare=False)
     _cpu_out_dir: Path | None = field(default=None, repr=False, compare=False)
 
@@ -190,6 +248,7 @@ class BenchFailRecord:
             filelists=filelists,
             filelists_rel=filelists_rel,
             ordered_filelists=ordered_filelists,
+            runtime_params=self.runtime_params if self.runtime_params else None,
             device_id=self.device_id,
         )
 
@@ -244,6 +303,8 @@ class CoverageWitness:
     device_id: int = 0
     cycles: int | None = None
     backend: str = "gpu"
+    runtime_params: tuple[int, ...] = ()
+    _vir: VerificationIR | None = field(default=None, repr=False, compare=False)
     _cpu_bench: Any = field(default=None, repr=False, compare=False)
     _cpu_out_dir: Path | None = field(default=None, repr=False, compare=False)
 
@@ -312,6 +373,7 @@ class CoverageWitness:
             expected_cov_bin=self.bin_index,
             expected_cov_cycle=self.cycle,
             expected_artifact_hash=self.artifact_hash,
+            runtime_params=self.runtime_params if self.runtime_params else None,
             device_id=self.device_id,
         )
         if header.mode != self.mode:
@@ -369,6 +431,10 @@ class BenchResult:
     output_sigs: tuple[int, ...] | None = None
     ff_bits: int | None = None
     comb_cells: int | None = None
+    actor_metrics: dict[str, dict[str, int]] = field(default_factory=dict)
+    plugin_outputs: dict[str, Any] = field(default_factory=dict)
+    runtime_params: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    _vir: VerificationIR | None = field(default=None, repr=False, compare=False)
 
     @property
     def gcycles_per_sec(self) -> float:
@@ -405,33 +471,168 @@ class BenchResult:
 
 
 
+def _resolve_cycles_for_vir(vir: VerificationIR, cycles: int | None, frames: int | None) -> int:
+    if cycles is None:
+        if frames is None:
+            cycles = 200
+        else:
+            if frames <= 0:
+                raise ValueError("frames must be > 0")
+            max_cnt = max((d.count for d in vir.stream_drivers), default=0)
+            if max_cnt == 0:
+                max_cnt = 16
+            cycles = max(frames * max_cnt + 64, frames * max_cnt * (3 if vir.stream_drivers else 1) + 32)
+    if cycles <= 0:
+        raise ValueError("cycles must be > 0")
+    return cycles
+
+
 @dataclass(frozen=True)
-class _CompiledBench:
+class CompiledBench:
+    """Reusable, spawn-picklable compiled Bench artifact (GPU or CPU).
+
+    Holds strictly data/metadata (no live `CudaContext`, `PluginContext`, or plugin instances).
+    """
+
+    top: str
+    backend: Literal["gpu", "cpu"]
     vir: VerificationIR
-    netlist: object
     chosen_mode: str
-    kname: str
-    resolved_arch: str
-    gpu_info: object
-    gpu_name: str
-    resolved_bs: int
-    kway_meta: dict[str, int]
-    ptx_path: Path
     manifest_path: Path
     artifact_hash: str
-    run_matrix: StreamMatrix
-    max_fail_limbs: int
-    total_cov_bins: int
-    witness_u32_offset: int
-    cov_u32_count: int
-    total_metric_slots: int
-    fail_u32: int
-    checkers_meta: list
+    plugin_fingerprints: tuple[tuple[str, str], ...] = ()
+    trace_fmt: Literal["vcd", "fst"] | None = None
+    runtime_param_layout: tuple[dict[str, int | str], ...] = ()
+    total_runtime_params_u32: int = 0
+    ff_bits: int | None = None
+    comb_cells: int | None = None
+    # GPU-specific fields (None/defaults when backend == "cpu")
+    kname: str = ""
+    resolved_arch: str = ""
+    gpu_info: Any = None
+    gpu_name: str = ""
+    resolved_bs: int = 128
+    kway_meta: dict[str, int] = field(default_factory=dict)
+    ptx_path: Path | None = None
+    run_matrix: StreamMatrix | None = None
+    max_fail_limbs: int = 1
+    total_cov_bins: int = 0
+    witness_u32_offset: int = 0
+    cov_u32_count: int = 0
+    total_metric_slots: int = 0
+    fail_u32: int = 0
+    checkers_meta: tuple[Any, ...] = ()
     fail_buf_layout: Literal["per_block", "single"] = "single"
     metric_layout: MetricLayout | None = None
     checker_payload_specs: dict[int, tuple[bool, bool, int]] = field(default_factory=dict)
-    ff_bits: int | None = None
-    comb_cells: int | None = None
+    rtl_assert_names: tuple[str, ...] = ()
+    rtl_cover_names: tuple[str, ...] = ()
+    rtl_print_names: tuple[str, ...] = ()
+    max_total_actor_bytes: int = DEFAULT_GPU_MAX_TOTAL_ACTOR_BYTES
+    # CPU-specific fields (None when backend == "gpu")
+    cpu_exe_path: Path | None = None
+    cpu_artifact: Any = None
+
+    def run(
+        self,
+        *,
+        instances: int = 4096,
+        cycles: int | None = None,
+        frames: int | None = None,
+        seed: int = 1,
+        max_registers: int | str | None = "auto",
+        device_id: int = 0,
+        warmup: bool = False,
+        return_sigs: bool = False,
+        waveform: str | Path | None = None,
+        waveform_instance: int = 0,
+        num_threads: int = 1,
+        runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
+        cuda_ctx: CudaContext | None = None,
+        scratch_pool: CudaScratchPool | None = None,
+        plugins: Sequence[Any] = (),
+        _orig_bench: Any = None,
+    ) -> BenchResult:
+        """Execute this precompiled Bench on GPU or CPU, collecting optional `on_run_result` plugin outputs."""
+        if instances <= 0:
+            raise ValueError("instances must be > 0")
+        if num_threads <= 0:
+            raise ValueError("num_threads must be > 0")
+        eff_cycles = _resolve_cycles_for_vir(self.vir, cycles, frames)
+        active_plugins = resolve_plugins(plugins, backend=self.backend) if plugins else ()
+
+        if self.backend == "cpu":
+            from rtljet.verify.cpu_runner import execute_compiled_cpu
+
+            res = execute_compiled_cpu(
+                self.cpu_artifact,
+                instances=instances,
+                cycles=eff_cycles,
+                seed=seed,
+                waveform=waveform,
+                waveform_instance=waveform_instance,
+                num_threads=num_threads,
+                runtime_params=runtime_params,
+                orig_bench=_orig_bench,
+            )
+            if not return_sigs:
+                res = replace(res, output_sigs=None)
+        else:
+            if waveform is not None:
+                raise ValueError(
+                    "waveform=... direct capture is supported on backend='cpu'; "
+                    "on GPU use res.first_fail.repro(waveform_out=...) or witness.repro(waveform_out=...)"
+                )
+            eff_max_regs = _validate_max_registers(max_registers)
+            if cuda_ctx is not None:
+                res = _execute_compiled_gpu_on_ctx(
+                    self,
+                    cuda_ctx,
+                    instances=instances,
+                    cycles=eff_cycles,
+                    seed=seed,
+                    max_registers=eff_max_regs,
+                    device_id=device_id,
+                    warmup=warmup,
+                    return_sigs=return_sigs,
+                    runtime_params=runtime_params,
+                    scratch_pool=scratch_pool,
+                )
+            else:
+                with CudaContext(device_id=device_id) as ctx:
+                    res = _execute_compiled_gpu_on_ctx(
+                        self,
+                        ctx,
+                        instances=instances,
+                        cycles=eff_cycles,
+                        seed=seed,
+                        max_registers=eff_max_regs,
+                        device_id=device_id,
+                        warmup=warmup,
+                        return_sigs=return_sigs,
+                        runtime_params=runtime_params,
+                        scratch_pool=None,
+                    )
+
+        if active_plugins:
+            pctx = PluginContext(
+                backend=self.backend,
+                mode="word" if self.backend == "cpu" else self.chosen_mode,
+                top=self.top,
+                out_dir=self.manifest_path.parent,
+            )
+            plugin_outputs: dict[str, Any] = {}
+            for p in active_plugins:
+                out = p.on_run_result(res, pctx)
+                if out is not None:
+                    plugin_outputs[p.name] = out
+                    pctx.shared[p.name] = out
+            if plugin_outputs:
+                res = replace(res, plugin_outputs=plugin_outputs)
+        return res
+
+
+_CompiledBench = CompiledBench
 
 
 def _parse_cover_bins(
@@ -500,6 +701,7 @@ class Bench:
         random_init: bool = False,
         stop_on_all_done: bool = False,
         default_undriven: Literal["random", "zero"] = "random",
+        plugins: Sequence[Any] = (),
     ) -> None:
         validate_top_identifier(top)
         validate_frontend_name(frontend)
@@ -564,6 +766,58 @@ class Bench:
         self._debug_msg_cursor: int = 0
         self._stop_on_all_done: bool = bool(stop_on_all_done)
         self._max_total_actor_bytes: int = DEFAULT_GPU_MAX_TOTAL_ACTOR_BYTES
+        self._plugins: tuple[Any, ...] = tuple(plugins)
+
+    @property
+    def plugins(self) -> tuple[Any, ...]:
+        """Configured RTLJetPlugin objects attached to this Bench."""
+        return self._plugins
+
+    def _clone_for_build(self) -> Bench:
+        """Create an isolated mutable clone for compile-time plugin hooks (`on_bench_build`)."""
+        cloned = Bench.__new__(Bench)
+        cloned.sources = list(self.sources)
+        cloned.include_dirs = list(self.include_dirs)
+        cloned.defines = list(self.defines)
+        cloned.filelist_paths = tuple(self.filelist_paths)
+        cloned.filelist_hashes = dict(self.filelist_hashes)
+        cloned.filelist_digest = self.filelist_digest
+        cloned.frontend = self.frontend
+        cloned.synthesis_define = self.synthesis_define
+        cloned.ignore_assertions = self.ignore_assertions
+        cloned.top = self.top
+        cloned.mode = self.mode
+        cloned.clock_port = self.clock_port
+        cloned.clock_aliases = dict(self.clock_aliases)
+        cloned.reset_port = self.reset_port
+        cloned.reset_aliases = dict(self.reset_aliases)
+        cloned.reset_active_low = self.reset_active_low
+        cloned.reset_cycles = self.reset_cycles
+        cloned.block_size = self.block_size
+        cloned.opt5a = self.opt5a
+        cloned.smem_dff_slots = self.smem_dff_slots
+        cloned.mid_reset_prob = self.mid_reset_prob
+        cloned.random_init = self.random_init
+        cloned.default_undriven = self.default_undriven
+        cloned._input_constraints = dict(self._input_constraints)
+        cloned._next_stream_id = self._next_stream_id
+        sm = StreamMatrix()
+        for e in self._stream_matrix.entries:
+            sm.register(e.role, e.name, e.stream_id, words_per_cycle=e.words_per_cycle)
+        cloned._stream_matrix = sm
+        cloned._stream_drivers = list(self._stream_drivers)
+        cloned._ready_drivers = list(self._ready_drivers)
+        cloned._const_drivers = list(self._const_drivers)
+        cloned._compares = list(self._compares)
+        cloned._assertions = list(self._assertions)
+        cloned._coverpoints = list(self._coverpoints)
+        cloned._crosses = list(self._crosses)
+        cloned._actors = list(self._actors)
+        cloned._debug_msg_cursor = self._debug_msg_cursor
+        cloned._stop_on_all_done = self._stop_on_all_done
+        cloned._max_total_actor_bytes = self._max_total_actor_bytes
+        cloned._plugins = self._plugins
+        return cloned
 
     def attach(
         self,
@@ -612,11 +866,11 @@ class Bench:
             skey = (0xC0570000 + ci_idx * 31337) & 0xFFFFFFFF
             pw = netlist.ports[pname].width if pname in netlist.ports else 32
             run_matrix.register("constrained_input", pname, skey, words_per_cycle=max(1, (pw + 31) // 32))
-        if self.mid_reset_prob > 0.0:
+        if vir.mid_reset_prob > 0.0:
             from rtljet.compiler.stimulus import MID_RESET_STREAM_KEY
 
             run_matrix.register("mid_reset", reset_port or "reset", MID_RESET_STREAM_KEY, words_per_cycle=1)
-        if self.random_init:
+        if vir.random_init:
             from rtljet.compiler.stimulus import RAND_INIT_C0
 
             run_matrix.register("random_init", "unreset_dffs", RAND_INIT_C0, words_per_cycle=1)
@@ -844,7 +1098,10 @@ class Bench:
         gpu_info: Any = None,
         fast_compile: bool = False,
         deadline: float | None = None,
-    ) -> _CompiledBench:
+        inspect_before_compile: bool = False,
+        active_plugins: Sequence[Any] = (),
+        plugin_ctx: PluginContext | None = None,
+    ) -> CompiledBench:
         if gpu_info is None:
             gpu_info = detect_gpu(device_id)
         if gpu_info is None:
@@ -868,11 +1125,31 @@ class Bench:
         synth_res: SynthesisResult | None = None
         ppa_ff_bits: int | None = None
         ppa_comb_cells: int | None = None
+
+        def _maybe_inspect(nl: Netlist, *, fe_used: str, slang_ver: str | None) -> None:
+            if not inspect_before_compile:
+                return
+            rep = inspect_netlist(
+                nl,
+                clock_port=self.clock_port,
+                reset_port=self.reset_port,
+                reset_active_low=self.reset_active_low,
+                clock_aliases=aliases_arg,
+                reset_aliases=rst_aliases_arg,
+                block_size=self.block_size,
+                frontend_used=fe_used,
+                slang_version=slang_ver,
+                filelists=tuple(str(f) for f in self.filelist_paths),
+            )
+            if not rep.simulatable:
+                raise InspectBlockedError(rep)
+
         if is_json_input:
             netlist_json = self.sources[0]
             netlist = load_yosys_json(
                 netlist_json, top=self.top, clock_aliases=aliases_arg, reset_aliases=rst_aliases_arg
             )
+            _maybe_inspect(netlist, fe_used="prebuilt_json", slang_ver=None)
             json_rec = "bitsliced" if netlist.stats().is_bitsliced_netlist else "word"
             chosen_mode = self._resolve_backend(vir, recommended_mode=json_rec, netlist=netlist)
         else:
@@ -896,6 +1173,11 @@ class Bench:
                 netlist = load_yosys_json(
                     netlist_json, top=self.top, clock_aliases=aliases_arg, reset_aliases=rst_aliases_arg
                 )
+                _maybe_inspect(
+                    netlist,
+                    fe_used=synth_res.recipe.frontend_used,
+                    slang_ver=synth_res.recipe.slang_version,
+                )
             else:
                 word_res = synthesize_design(
                     self.sources,
@@ -912,6 +1194,11 @@ class Bench:
                 )
                 word_nl = load_yosys_json(
                     word_res.netlist_path, top=self.top, clock_aliases=aliases_arg, reset_aliases=rst_aliases_arg
+                )
+                _maybe_inspect(
+                    word_nl,
+                    fe_used=word_res.recipe.frontend_used,
+                    slang_ver=word_res.recipe.slang_version,
                 )
                 word_st = word_nl.stats()
                 ppa_ff_bits = int(word_st.ff_bits)
@@ -943,6 +1230,33 @@ class Bench:
                     synth_res = word_res
                     netlist_json = word_res.netlist_path
                     netlist = word_nl
+
+        if plugin_ctx is not None:
+            plugin_ctx.mode = chosen_mode
+
+        # Tier-2 GPU-only transform_netlist hooks + post-transform re-validation
+        netlist_transformed = False
+        for p in active_plugins:
+            if implements_transform_netlist(p):
+                assert plugin_ctx is not None
+                new_nl = p.transform_netlist(netlist, plugin_ctx)
+                if not isinstance(new_nl, Netlist):
+                    raise ValueError(
+                        f"RTLJ_PLUGIN_INVALID: plugin '{p.name}'.transform_netlist() must return a Netlist, "
+                        f"got {type(new_nl).__name__}"
+                    )
+                netlist = new_nl
+                netlist_transformed = True
+        if netlist_transformed:
+            netlist.validate_synchronous_semantics(
+                clock_override=self.clock_port,
+                reset_override=self.reset_port,
+                allow_rtl_formal=True,
+            )
+            if chosen_mode == "bitsliced" and not vir.is_bitsliced_compatible(netlist):
+                raise ValueError(
+                    "Backend 'bitsliced' is incompatible with transformed Netlist; use mode='word' or mode='auto'."
+                )
 
         if is_json_input:
             fe_requested = "prebuilt_json"
@@ -984,6 +1298,8 @@ class Bench:
 
         kway_meta: dict[str, int] = {}
         resolved_bs = self.block_size
+        runtime_param_layout: tuple[dict[str, int | str], ...] = ()
+        total_runtime_params_u32 = 0
         if chosen_mode == "bitsliced":
             bs_meta = BitslicedVerifyAdapter(vir)
             bs_meta.validate(netlist, clk_name, rst_name)
@@ -992,10 +1308,10 @@ class Bench:
                 clock_port=self.clock_port,
                 reset_port=self.reset_port,
                 reset_active_low=self.reset_active_low,
-                reset_cycles=self.reset_cycles,
+                reset_cycles=vir.reset_cycles,
                 kernel_name=kname,
                 verification_ir=vir,
-                random_init=self.random_init,
+                random_init=vir.random_init,
             )
             max_fail_limbs = bs_meta.max_fail_limbs
             total_cov_bins = bs_meta.total_cov_bins
@@ -1016,7 +1332,7 @@ class Bench:
                 clock_port=self.clock_port,
                 reset_port=self.reset_port,
                 reset_active_low=self.reset_active_low,
-                reset_cycles=self.reset_cycles,
+                reset_cycles=vir.reset_cycles,
                 kernel_name=kname,
                 verification_ir=vir,
             )
@@ -1048,11 +1364,11 @@ class Bench:
                 clock_port=self.clock_port,
                 reset_port=self.reset_port,
                 reset_active_low=self.reset_active_low,
-                reset_cycles=self.reset_cycles,
+                reset_cycles=vir.reset_cycles,
                 kernel_name=kname,
                 verification_ir=vir,
-                mid_reset_prob=self.mid_reset_prob,
-                random_init=self.random_init,
+                mid_reset_prob=vir.mid_reset_prob,
+                random_init=vir.random_init,
                 deadline=deadline,
             )
             max_fail_limbs = adapter_meta.max_fail_limbs
@@ -1064,6 +1380,8 @@ class Bench:
             tape_schema = adapter_meta.tape_schema
             checkers_meta = adapter_meta.checkers
             metric_layout = adapter_meta.metric_layout
+            runtime_param_layout = tuple(adapter_meta.runtime_param_layout)
+            total_runtime_params_u32 = adapter_meta.total_runtime_params_u32
             use_opt5a = self.opt5a
 
         if chosen_mode != "word":
@@ -1113,8 +1431,9 @@ class Bench:
         run_matrix = self._build_run_stream_matrix(vir, netlist, emit.reset_port)
 
         unreset_manifest: list[dict] = []
-        if self.random_init:
+        if vir.random_init:
             unreset_manifest, _ = netlist.unreset_dff_plan()
+        plugin_fps = tuple((p.name, p.fingerprint()) for p in active_plugins)
         manifest_payload = {
             "module": self.top,
             "mode": chosen_mode,
@@ -1133,11 +1452,11 @@ class Bench:
             "reset_port": emit.reset_port,
             "reset_aliases": dict(emit.reset_aliases),
             "reset_active_low": emit.reset_active_low,
-            "reset_cycles": self.reset_cycles,
-            "mid_reset_prob": self.mid_reset_prob,
-            "default_undriven": self.default_undriven,
-            "input_constraints": {k: v.to_dict() for k, v in self._input_constraints.items()},
-            "random_init": self.random_init,
+            "reset_cycles": vir.reset_cycles,
+            "mid_reset_prob": vir.mid_reset_prob,
+            "default_undriven": vir.default_undriven,
+            "input_constraints": {k: v.to_dict() for k, v in vir.input_constraints},
+            "random_init": vir.random_init,
             "unreset_dffs": unreset_manifest,
             "max_fail_limbs": max_fail_limbs,
             "fail_buf_layout": fail_buf_layout,
@@ -1146,6 +1465,10 @@ class Bench:
             "witness_u32_offset": witness_u32_offset,
             "cov_u32_count": cov_u32_count,
             "total_metric_u32": total_metric_slots,
+            "metric_layout": metric_layout.to_dict(),
+            "runtime_param_layout": list(runtime_param_layout),
+            "total_runtime_params_u32": total_runtime_params_u32,
+            "plugins": [{"name": n, "fingerprint": fp} for n, fp in plugin_fps],
             "tape_schema": tape_schema,
             "frontend_requested": fe_requested,
             "frontend_used": fe_used,
@@ -1185,10 +1508,20 @@ class Bench:
             m_stage.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
             m_stage.replace(manifest_path)
 
-        return _CompiledBench(
+        rtl_asserts_c, _, rtl_covers_c, rtl_prints_c, _ = netlist.classified_formal_cells()
+        return CompiledBench(
+            top=self.top,
+            backend="gpu",
             vir=vir,
-            netlist=netlist,
             chosen_mode=chosen_mode,
+            manifest_path=manifest_path,
+            artifact_hash=artifact_hash,
+            plugin_fingerprints=plugin_fps,
+            trace_fmt=None,
+            runtime_param_layout=runtime_param_layout,
+            total_runtime_params_u32=total_runtime_params_u32,
+            ff_bits=ppa_ff_bits,
+            comb_cells=ppa_comb_cells,
             kname=kname,
             resolved_arch=resolved_arch,
             gpu_info=gpu_info,
@@ -1196,8 +1529,6 @@ class Bench:
             resolved_bs=resolved_bs,
             kway_meta=kway_meta,
             ptx_path=ptx_path,
-            manifest_path=manifest_path,
-            artifact_hash=artifact_hash,
             run_matrix=run_matrix,
             max_fail_limbs=max_fail_limbs,
             total_cov_bins=total_cov_bins,
@@ -1205,12 +1536,14 @@ class Bench:
             cov_u32_count=cov_u32_count,
             total_metric_slots=total_metric_slots,
             fail_u32=fail_u32,
-            checkers_meta=checkers_meta,
+            checkers_meta=tuple(checkers_meta),
             fail_buf_layout=fail_buf_layout,
             metric_layout=metric_layout,
             checker_payload_specs=checker_payload_specs,
-            ff_bits=ppa_ff_bits,
-            comb_cells=ppa_comb_cells,
+            rtl_assert_names=tuple(name for name, _ in rtl_asserts_c),
+            rtl_cover_names=tuple(name for name, _ in rtl_covers_c),
+            rtl_print_names=tuple(name for name, _ in rtl_prints_c),
+            max_total_actor_bytes=self._max_total_actor_bytes,
         )
 
     @staticmethod
@@ -1333,58 +1666,170 @@ class Bench:
         return (instances + cb.resolved_bs - 1) // cb.resolved_bs
 
 
-    def run(
-        self, *, instances: int = 4096, cycles: int | None = None, frames: int | None = None,
-        seed: int = 1, kway: int = 2, out_dir: str | Path = ".rtljet_cache/bench",
-        arch: str = "auto", max_registers: int | str | None = "auto", device_id: int = 0,
-        warmup: bool = False, return_sigs: bool = False,
+    def compile(
+        self,
+        *,
         backend: Literal["auto", "gpu", "cpu"] = "auto",
-        waveform: str | Path | None = None, waveform_instance: int = 0,
-        num_threads: int = 1, fast_compile: bool = False,
+        kway: int = 2,
+        out_dir: str | Path = ".rtljet_cache/bench",
+        arch: str = "auto",
+        device_id: int = 0,
+        gpu_info: Any = None,
+        fast_compile: bool = False,
+        deadline: float | None = None,
+        inspect_before_compile: bool = False,
+        trace_fmt: Literal["vcd", "fst"] | None = None,
+    ) -> CompiledBench:
+        """Run compile-time plugin hooks, synthesize, compile, and return a reusable `CompiledBench`."""
+        if self.block_size <= 0:
+            raise ValueError("block_size must be > 0")
+        if backend not in ("auto", "gpu", "cpu"):
+            raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'gpu', or 'cpu'")
+        eff_backend: Literal["gpu", "cpu"] = "cpu" if backend == "cpu" else "gpu"
+        if eff_backend == "gpu" and trace_fmt is not None:
+            raise ValueError("trace_fmt is only supported on backend='cpu'")
+
+        build_tb = self._clone_for_build()
+        active_plugins = resolve_plugins(self._plugins, backend=eff_backend) if self._plugins else ()
+        out_root = Path(out_dir).resolve()
+        pctx = PluginContext(backend=eff_backend, mode=build_tb.mode, top=build_tb.top, out_dir=out_root)
+        for p in active_plugins:
+            p.on_bench_build(build_tb, pctx)
+
+        vir = build_tb.lower()
+        for p in active_plugins:
+            vir = p.transform_vir(vir, pctx)
+            if not isinstance(vir, VerificationIR):
+                raise ValueError(
+                    f"RTLJ_PLUGIN_INVALID: plugin '{p.name}'.transform_vir() must return a VerificationIR, "
+                    f"got {type(vir).__name__}"
+                )
+
+        if eff_backend == "cpu":
+            from rtljet.verify.cpu_runner import compile_bench_cpu
+
+            pctx.mode = "word"
+            plugin_fps = tuple((p.name, p.fingerprint()) for p in active_plugins)
+            cpu_art = compile_bench_cpu(
+                build_tb,
+                vir,
+                out_dir=out_root,
+                trace_fmt=trace_fmt,
+                deadline=deadline,
+                inspect_before_compile=inspect_before_compile,
+                plugin_fingerprints=plugin_fps,
+            )
+            for p in active_plugins:
+                p.on_compiled(cpu_art.manifest_path, pctx)
+            return CompiledBench(
+                top=build_tb.top,
+                backend="cpu",
+                vir=vir,
+                chosen_mode="cpu",
+                manifest_path=cpu_art.manifest_path,
+                artifact_hash=cpu_art.exe_hash,
+                plugin_fingerprints=plugin_fps,
+                trace_fmt=trace_fmt,
+                runtime_param_layout=cpu_art.runtime_param_layout,
+                total_runtime_params_u32=cpu_art.total_runtime_params_u32,
+                ff_bits=cpu_art.ff_bits,
+                comb_cells=cpu_art.comb_cells,
+                cpu_exe_path=cpu_art.exe_path,
+                cpu_artifact=cpu_art,
+            )
+
+        cb = build_tb._compile_bench(
+            vir=vir,
+            kway=kway,
+            out_dir=out_root,
+            arch=arch,
+            device_id=device_id,
+            gpu_info=gpu_info,
+            fast_compile=fast_compile,
+            deadline=deadline,
+            inspect_before_compile=inspect_before_compile,
+            active_plugins=active_plugins,
+            plugin_ctx=pctx,
+        )
+        for p in active_plugins:
+            p.on_compiled(cb.manifest_path, pctx)
+        return cb
+
+    def run(
+        self,
+        *,
+        instances: int = 4096,
+        cycles: int | None = None,
+        frames: int | None = None,
+        seed: int = 1,
+        kway: int = 2,
+        out_dir: str | Path = ".rtljet_cache/bench",
+        arch: str = "auto",
+        max_registers: int | str | None = "auto",
+        device_id: int = 0,
+        warmup: bool = False,
+        return_sigs: bool = False,
+        backend: Literal["auto", "gpu", "cpu"] = "auto",
+        waveform: str | Path | None = None,
+        waveform_instance: int = 0,
+        num_threads: int = 1,
+        fast_compile: bool = False,
+        runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
     ) -> BenchResult:
         """Lower to VerificationIR, compile once, and execute on GPU ('auto'|'gpu') or CPU ('cpu')."""
         if instances <= 0:
             raise ValueError("instances must be > 0")
+        if cycles is not None and cycles <= 0:
+            raise ValueError("cycles must be > 0")
+        if frames is not None and frames <= 0:
+            raise ValueError("frames must be > 0")
         if self.block_size <= 0:
             raise ValueError("block_size must be > 0")
         if num_threads <= 0:
             raise ValueError("num_threads must be > 0")
+        if backend == "cpu" and waveform is not None and not (0 <= waveform_instance < instances):
+            raise ValueError(f"waveform_instance={waveform_instance} out of range [0, {instances})")
         if backend not in ("auto", "gpu", "cpu"):
             raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'gpu', or 'cpu'")
-        cycles = self._resolve_cycles(cycles, frames)
-        max_registers = _validate_max_registers(max_registers)
-        vir = self.lower()
-        if backend == "cpu":
-            from dataclasses import replace as _dc_replace
 
-            from rtljet.verify.cpu_runner import run_bench_cpu
-
-            res, _ = run_bench_cpu(
-                self, vir, instances=instances, cycles=cycles, seed=seed,
-                out_dir=out_dir, waveform=waveform, waveform_instance=waveform_instance,
-                num_threads=num_threads,
-            )
-            if not return_sigs:
-                res = _dc_replace(res, output_sigs=None)
-            return res
-        if waveform is not None:
+        if backend != "cpu" and waveform is not None:
             raise ValueError(
                 "waveform=... direct capture is supported on backend='cpu'; "
                 "on GPU use res.first_fail.repro(waveform_out=...) or witness.repro(waveform_out=...)"
             )
-        cb = self._compile_bench(
-            vir=vir, kway=kway, out_dir=out_dir, arch=arch, device_id=device_id, fast_compile=fast_compile,
+        trace_fmt: Literal["vcd", "fst"] | None = None
+        if backend == "cpu" and waveform is not None:
+            trace_fmt = "fst" if Path(waveform).suffix.lower() == ".fst" else "vcd"
+
+        cb = self.compile(
+            backend=backend,
+            kway=kway,
+            out_dir=out_dir,
+            arch=arch,
+            device_id=device_id,
+            fast_compile=fast_compile,
+            trace_fmt=trace_fmt,
         )
-        with CudaContext(device_id=device_id) as ctx:
-            return self._execute_compiled_on_ctx(
-                cb, ctx, instances=instances, cycles=cycles, seed=seed,
-                max_registers=max_registers, device_id=device_id, warmup=warmup,
-                return_sigs=return_sigs,
-            )
+        return cb.run(
+            instances=instances,
+            cycles=cycles,
+            frames=frames,
+            seed=seed,
+            max_registers=max_registers,
+            device_id=device_id,
+            warmup=warmup,
+            return_sigs=return_sigs,
+            waveform=waveform,
+            waveform_instance=waveform_instance,
+            num_threads=num_threads,
+            runtime_params=runtime_params,
+            plugins=self._plugins,
+            _orig_bench=self,
+        )
 
     def _execute_compiled_on_ctx(
         self,
-        cb: _CompiledBench,
+        cb: CompiledBench,
         ctx: CudaContext,
         *,
         instances: int,
@@ -1394,51 +1839,151 @@ class Bench:
         device_id: int = 0,
         warmup: bool = False,
         return_sigs: bool = False,
+        runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
+        scratch_pool: CudaScratchPool | None = None,
     ) -> BenchResult:
-        """Execute a precompiled `_CompiledBench` on an existing `CudaContext`."""
-        vir = cb.vir
-        netlist = cb.netlist
-        chosen_mode = cb.chosen_mode
-        kname = cb.kname
-        gpu_info = cb.gpu_info
-        gpu_name = cb.gpu_name
-        resolved_bs = cb.resolved_bs
-        ptx_path = cb.ptx_path
-        manifest_path = cb.manifest_path
-        artifact_hash = cb.artifact_hash
-        run_matrix = cb.run_matrix
-        total_cov_bins = cb.total_cov_bins
-        witness_u32_offset = cb.witness_u32_offset
-        cov_u32_count = cb.cov_u32_count
-        total_metric_slots = cb.total_metric_slots
-        fail_u32 = cb.fail_u32
-
-        n_cov = max(1, cov_u32_count)
-        n_metrics = max(1, total_metric_slots)
-        n_thresh = 1
-        grid_x = self._grid_x(cb, instances)
-        fail_alloc_u32 = (grid_x * fail_u32) if cb.fail_buf_layout == "per_block" else fail_u32
-
-        local_budget = (
-            max(self._max_total_actor_bytes, DEFAULT_GPU_HARD_TOTAL_ACTOR_BYTES)
-            if (vir.actors or any(c.model.state_bytes > 0 for c in vir.compares))
-            else None
+        """Execute a precompiled GPU `CompiledBench` on an existing `CudaContext`."""
+        return _execute_compiled_gpu_on_ctx(
+            cb,
+            ctx,
+            instances=instances,
+            cycles=cycles,
+            seed=seed,
+            max_registers=max_registers,
+            device_id=device_id,
+            warmup=warmup,
+            return_sigs=return_sigs,
+            runtime_params=runtime_params,
+            scratch_pool=scratch_pool,
         )
-        mod: ctypes.c_void_p | None = None
-        jit_stats: dict[str, int] = {}
-        owned_bufs: list[ctypes.c_uint64] = []
-        try:
-            mod, jit_stats = self._load_bench_module(
-                ctx,
-                gpu_info,
-                ptx_path,
-                kname,
-                resolved_bs,
-                max_registers,
-                local_mem_budget_bytes=local_budget,
-            )
-            fn = ctx.get_function(mod, kname)
 
+
+def _grid_x_for_cb(cb: CompiledBench, instances: int) -> int:
+    if cb.chosen_mode == "bitsliced":
+        total_threads = (instances + 31) // 32
+        return (total_threads + cb.resolved_bs - 1) // cb.resolved_bs
+    if cb.chosen_mode == "warp-kway":
+        inst_per_blk = cb.kway_meta["inst_per_blk"]
+        return (instances + inst_per_blk - 1) // inst_per_blk
+    return (instances + cb.resolved_bs - 1) // cb.resolved_bs
+
+
+def _decode_gpu_first_fail_record(
+    cb: CompiledBench,
+    f_host: list[int],
+    *,
+    seed: int,
+    device_id: int,
+    cycles: int | None = None,
+    flat_runtime_params: tuple[int, ...] = (),
+) -> BenchFailRecord | None:
+    if not f_host or f_host[0] <= 0:
+        return None
+    cid = f_host[4]
+    subcode = f_host[5]
+    act_limbs = f_host[FAIL_HEADER_U32 : FAIL_HEADER_U32 + cb.max_fail_limbs]
+    exp_limbs = f_host[FAIL_HEADER_U32 + cb.max_fail_limbs : FAIL_HEADER_U32 + 2 * cb.max_fail_limbs]
+    pspec = cb.checker_payload_specs.get(cid)
+    act_val, exp_val = decode_fail_payload(act_limbs, exp_limbs, pspec, subcode)
+    meta = next((m for m in cb.checkers_meta if m.checker_id == cid), None)
+    cname = meta.name if meta else f"checker_{cid}"
+    ckind = meta.kind if meta else ""
+    sub_txt = _FAIL_SUBCODES.get(subcode, f"subcode_{subcode}")
+    detail = meta.detail if meta else cname
+    reason = f"{detail} ({sub_txt})" if subcode != 0 else detail
+    return BenchFailRecord(
+        artifact_hash=cb.artifact_hash,
+        instance_id=f_host[2],
+        seed=seed,
+        fail_cycle=f_host[3],
+        checker_id=cid,
+        checker_name=cname,
+        subcode=subcode,
+        actual=act_val,
+        expected=exp_val,
+        reason=reason,
+        manifest_path=cb.manifest_path,
+        device_id=device_id,
+        cycles=cycles,
+        backend="gpu",
+        checker_payload_spec=pspec,
+        checker_kind=ckind,
+        runtime_params=flat_runtime_params,
+        _vir=cb.vir,
+    )
+
+
+def _execute_compiled_gpu_on_ctx(
+    cb: CompiledBench,
+    ctx: CudaContext,
+    *,
+    instances: int,
+    cycles: int,
+    seed: int,
+    max_registers: int | str | None = "auto",
+    device_id: int = 0,
+    warmup: bool = False,
+    return_sigs: bool = False,
+    runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
+    scratch_pool: CudaScratchPool | None = None,
+) -> BenchResult:
+    """Execute a precompiled GPU `CompiledBench` on an existing `CudaContext` (optional `CudaScratchPool`)."""
+    vir = cb.vir
+    chosen_mode = cb.chosen_mode
+    kname = cb.kname
+    gpu_info = cb.gpu_info
+    gpu_name = cb.gpu_name
+    resolved_bs = cb.resolved_bs
+    assert cb.ptx_path is not None and cb.run_matrix is not None
+    ptx_path = cb.ptx_path
+    manifest_path = cb.manifest_path
+    artifact_hash = cb.artifact_hash
+    run_matrix = cb.run_matrix
+    total_cov_bins = cb.total_cov_bins
+    witness_u32_offset = cb.witness_u32_offset
+    cov_u32_count = cb.cov_u32_count
+    total_metric_slots = cb.total_metric_slots
+    fail_u32 = cb.fail_u32
+
+    flat_rp, by_actor_rp = pack_runtime_params(
+        cb.runtime_param_layout,
+        runtime_params,
+        total_u32=cb.total_runtime_params_u32,
+    )
+
+    n_cov = max(1, cov_u32_count)
+    n_metrics = max(1, total_metric_slots)
+    n_thresh = max(1, cb.total_runtime_params_u32)
+    grid_x = _grid_x_for_cb(cb, instances)
+    fail_alloc_u32 = (grid_x * fail_u32) if cb.fail_buf_layout == "per_block" else fail_u32
+
+    local_budget = (
+        max(cb.max_total_actor_bytes, DEFAULT_GPU_HARD_TOTAL_ACTOR_BYTES)
+        if (vir.actors or any(c.model.state_bytes > 0 for c in vir.compares))
+        else None
+    )
+    mod: ctypes.c_void_p | None = None
+    jit_stats: dict[str, int] = {}
+    owned_bufs: list[ctypes.c_uint64] = []
+    try:
+        mod, jit_stats = Bench._load_bench_module(
+            ctx,
+            gpu_info,
+            ptx_path,
+            kname,
+            resolved_bs,
+            max_registers,
+            local_mem_budget_bytes=local_budget,
+        )
+        fn = ctx.get_function(mod, kname)
+
+        if scratch_pool is not None:
+            d_sig = scratch_pool.ensure_u32("sig", instances)
+            d_fail = scratch_pool.ensure_u32("fail", fail_alloc_u32)
+            d_cov = scratch_pool.ensure_u32("cov", n_cov)
+            d_thresh = scratch_pool.ensure_u32("thresh", n_thresh)
+            d_metrics = scratch_pool.ensure_u64("metrics", n_metrics)
+        else:
             d_sig = ctx.alloc_u32(instances)
             owned_bufs.append(d_sig)
             d_fail = ctx.alloc_u32(fail_alloc_u32)
@@ -1450,235 +1995,244 @@ class Bench:
             d_metrics = ctx.alloc_u64(n_metrics)
             owned_bufs.append(d_metrics)
 
-            a0 = ctypes.c_uint32(instances)
-            a1 = ctypes.c_uint32(cycles)
-            a2 = ctypes.c_uint32(seed & 0xFFFFFFFF)
-            a3 = ctypes.c_uint64(d_sig.value)
-            a4 = ctypes.c_uint64(d_fail.value)
-            a5 = ctypes.c_uint64(d_cov.value)
-            a6 = ctypes.c_uint32(0)
-            a7 = ctypes.c_uint32(0xFFFFFFFF)
-            a8 = ctypes.c_uint64(0)
-            a9 = ctypes.c_uint64(d_thresh.value)
-            a10 = ctypes.c_uint64(d_metrics.value)
-            arg_ptrs = (
-                ctypes.addressof(a0),
-                ctypes.addressof(a1),
-                ctypes.addressof(a2),
-                ctypes.addressof(a3),
-                ctypes.addressof(a4),
-                ctypes.addressof(a5),
-                ctypes.addressof(a6),
-                ctypes.addressof(a7),
-                ctypes.addressof(a8),
-                ctypes.addressof(a9),
-                ctypes.addressof(a10),
-            )
+        a0 = ctypes.c_uint32(instances)
+        a1 = ctypes.c_uint32(cycles)
+        a2 = ctypes.c_uint32(seed & 0xFFFFFFFF)
+        a3 = ctypes.c_uint64(d_sig.value)
+        a4 = ctypes.c_uint64(d_fail.value)
+        a5 = ctypes.c_uint64(d_cov.value)
+        a6 = ctypes.c_uint32(0)
+        a7 = ctypes.c_uint32(0xFFFFFFFF)
+        a8 = ctypes.c_uint64(0)
+        a9 = ctypes.c_uint64(d_thresh.value)
+        a10 = ctypes.c_uint64(d_metrics.value)
+        arg_ptrs = (
+            ctypes.addressof(a0),
+            ctypes.addressof(a1),
+            ctypes.addressof(a2),
+            ctypes.addressof(a3),
+            ctypes.addressof(a4),
+            ctypes.addressof(a5),
+            ctypes.addressof(a6),
+            ctypes.addressof(a7),
+            ctypes.addressof(a8),
+            ctypes.addressof(a9),
+            ctypes.addressof(a10),
+        )
 
-            ctx.zero_u32(d_thresh, n_thresh)
-            if warmup:
-                ctx.zero_u32(d_fail, fail_alloc_u32)
-                self._init_cov_buf(ctx, d_cov, total_cov_bins, witness_u32_offset, cov_u32_count)
-                ctx.zero_u64(d_metrics, n_metrics)
-                ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
-
+        ctx.zero_u32(d_thresh, n_thresh)
+        if flat_rp:
+            ctx.htod_u32(d_thresh, flat_rp)
+        if warmup:
             ctx.zero_u32(d_fail, fail_alloc_u32)
-            self._init_cov_buf(ctx, d_cov, total_cov_bins, witness_u32_offset, cov_u32_count)
+            Bench._init_cov_buf(ctx, d_cov, total_cov_bins, witness_u32_offset, cov_u32_count)
             ctx.zero_u64(d_metrics, n_metrics)
-            elapsed_ms = ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
+            ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
 
-            raw_fail_host = ctx.dtoh_u32(d_fail, fail_alloc_u32)
-            cov_host = ctx.dtoh_u32(d_cov, cov_u32_count) if total_cov_bins else []
-            metrics_host = ctx.dtoh_u64(d_metrics, n_metrics) if total_metric_slots > 0 else []
-            sigs_host: tuple[int, ...] | None = (
-                tuple(int(x) for x in ctx.dtoh_u32(d_sig, instances)) if return_sigs else None
-            )
-        finally:
-            for buf in reversed(owned_bufs):
-                if buf.value:
-                    try:
-                        ctx.free(buf)
-                    except Exception:
-                        pass
-            if mod is not None:
+        ctx.zero_u32(d_fail, fail_alloc_u32)
+        Bench._init_cov_buf(ctx, d_cov, total_cov_bins, witness_u32_offset, cov_u32_count)
+        ctx.zero_u64(d_metrics, n_metrics)
+        elapsed_ms = ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
+
+        raw_fail_host = ctx.dtoh_u32(d_fail, fail_alloc_u32)
+        cov_host = ctx.dtoh_u32(d_cov, cov_u32_count) if total_cov_bins else []
+        metrics_host = ctx.dtoh_u64(d_metrics, n_metrics) if total_metric_slots > 0 else []
+        sigs_host: tuple[int, ...] | None = (
+            tuple(int(x) for x in ctx.dtoh_u32(d_sig, instances)) if return_sigs else None
+        )
+    finally:
+        for buf in reversed(owned_bufs):
+            if buf.value:
                 try:
-                    ctx.unload_module(mod)
+                    ctx.free(buf)
                 except Exception:
                     pass
+        if mod is not None:
+            try:
+                ctx.unload_module(mod)
+            except Exception:
+                pass
 
-        if cb.fail_buf_layout == "per_block":
-            failed_instances, fail_host = _reduce_block_fail_recs(raw_fail_host, grid_x, fail_u32)
-        else:
-            failed_instances = int(raw_fail_host[0]) if raw_fail_host else 0
-            fail_host = raw_fail_host
-        first_fail = (
-            self._decode_first_fail_record(
-                cb,
-                fail_host,
-                seed=seed,
-                device_id=device_id,
-                cycles=cycles,
-            )
-            if fail_host is not None
-            else None
-        )
-
-
-        cov_result: dict[str, dict[str, int]] = {}
-        witnesses_result: dict[str, dict[str, CoverageWitness]] = {}
-        cov_by_name = {c.name: c for c in vir.coverpoints}
-
-        def _decode_witness(cover_name: str, bin_name: str, bidx: int) -> None:
-            w_off = witness_u32_offset + 2 * bidx
-            if w_off + 2 <= len(cov_host):
-                w_inst = int(cov_host[w_off])
-                w_cyc = int(cov_host[w_off + 1])
-                if not (w_inst == 0xFFFFFFFF and w_cyc == 0xFFFFFFFF):
-                    witnesses_result.setdefault(cover_name, {})[bin_name] = CoverageWitness(
-                        cover_name=cover_name,
-                        bin_name=bin_name,
-                        bin_index=bidx,
-                        cycle=w_cyc,
-                        instance_id=w_inst,
-                        seed=seed,
-                        artifact_hash=artifact_hash,
-                        mode=chosen_mode,
-                        manifest_path=manifest_path,
-                        device_id=device_id,
-                        cycles=cycles,
-                        backend="gpu",
-                    )
-
-        cursor = 0
-        for cov in vir.coverpoints:
-            bmap: dict[str, int] = {}
-            for b in cov.bins:
-                bmap[b.label] = cov_host[cursor]
-                _decode_witness(cov.name, b.label, cursor)
-                cursor += 1
-            cov_result[cov.name] = bmap
-        for cr in vir.crosses:
-            ca = cov_by_name[cr.cov_a]
-            cov_b_ir = cov_by_name[cr.cov_b]
-            bmap = {}
-            for ba in ca.bins:
-                for bb in cov_b_ir.bins:
-                    blabel = f"{ba.label}x{bb.label}"
-                    bmap[blabel] = cov_host[cursor]
-                    _decode_witness(cr.name, blabel, cursor)
-                    cursor += 1
-            cov_result[cr.name] = bmap
-        _, _, rtl_covers, rtl_prints, _ = netlist.classified_formal_cells()
-        for cname, _ in rtl_covers:
-            if cursor < total_cov_bins:
-                cov_result[f"rtl_cover:{cname}"] = {"hit": cov_host[cursor]}
-                _decode_witness(f"rtl_cover:{cname}", "hit", cursor)
-                cursor += 1
-        for pname, _ in rtl_prints:
-            if cursor < total_cov_bins:
-                cov_result[f"rtl_print:{pname}"] = {"hit": cov_host[cursor]}
-                _decode_witness(f"rtl_print:{pname}", "hit", cursor)
-                cursor += 1
-
-        eff_assertions: dict[str, dict[str, int | bool]] = {}
-        eff_compares: dict[str, dict[str, int | bool]] = {}
-        eff_drivers: dict[str, dict[str, int]] = {}
-        red_flags: list[str] = []
-
-
-        a_base = 0
-        for ai, asrt in enumerate(vir.assertions):
-            en_cnt = int(metrics_host[a_base + ai]) if (a_base + ai) < len(metrics_host) else 0
-            never_en = en_cnt == 0
-            eff_assertions[asrt.name] = {"enabled": en_cnt, "never_enabled": never_en}
-            if never_en:
-                red_flags.append(f"assertion '{asrt.name}' was never_enabled (EN=0 across all instances/cycles)")
-
-        c_base = a_base + len(vir.assertions)
-        for ci, cmp_ir in enumerate(vir.compares):
-            off = c_base + ci * 4
-            if off + 3 < len(metrics_host):
-                c_gen, c_acc, c_cmp, c_pend = (
-                    int(metrics_host[off]),
-                    int(metrics_host[off + 1]),
-                    int(metrics_host[off + 2]),
-                    int(metrics_host[off + 3]),
-                )
-            else:
-                c_gen = c_acc = c_cmp = c_pend = 0
-            c_vac = c_cmp == 0
-            c_leak = c_pend > 0 and (c_cmp == 0 or c_pend * 2 >= c_gen)
-            eff_compares[cmp_ir.name] = {
-                "generated": c_gen,
-                "accepted": c_acc,
-                "compared": c_cmp,
-                "pending": c_pend,
-                "vacuous": c_vac,
-                "pending_leak": c_leak,
-            }
-            if c_vac:
-                red_flags.append(f"compare '{cmp_ir.name}' compared=0 (generated={c_gen}, pending={c_pend})")
-            elif c_leak:
-                red_flags.append(f"compare '{cmp_ir.name}' pending queue stuck (pending={c_pend}, generated={c_gen})")
-
-        d_base = c_base + len(vir.compares) * 4
-        for di, drv in enumerate(vir.stream_drivers):
-            off = d_base + di * 2
-            if off + 1 < len(metrics_host):
-                d_gen, d_acc = int(metrics_host[off]), int(metrics_host[off + 1])
-            else:
-                d_gen = d_acc = 0
-            eff_drivers[drv.name] = {"generated": d_gen, "accepted": d_acc}
-
-        rtl_asserts, _, _, _, _ = netlist.classified_formal_cells()
-        ml = cb.metric_layout or MetricLayout.from_vir(vir, num_rtl_asserts=len(rtl_asserts))
-        ra_base = ml.rtl_asserts_offset
-        for ri, (aname, _) in enumerate(rtl_asserts):
-            en_cnt = int(metrics_host[ra_base + ri]) if (ra_base + ri) < len(metrics_host) else 0
-            never_en = en_cnt == 0
-            key = f"rtl_assert:{aname}"
-            eff_assertions[key] = {"enabled": en_cnt, "never_enabled": never_en}
-            if never_en:
-                red_flags.append(f"RTL assertion '{aname}' was never_enabled (EN=0 across all valid instances/cycles)")
-
-        for aname, site_name, slot_idx in ml.actor_check_offsets:
-            en_cnt = int(metrics_host[slot_idx]) if slot_idx < len(metrics_host) else 0
-            never_en = en_cnt == 0
-            key = f"{aname}.{site_name}"
-            eff_assertions[key] = {"enabled": en_cnt, "never_enabled": never_en}
-            if never_en:
-                red_flags.append(f"actor check '{key}' was never_enabled (0 hits across all valid instances/cycles)")
-
-        effectiveness = EffectivenessReport(
-            assertions=eff_assertions,
-            compares=eff_compares,
-            drivers=eff_drivers,
-            has_vacuous=(len(red_flags) > 0),
-            red_flags=tuple(red_flags),
-        )
-
-        return BenchResult(
-            module=self.top,
-            mode=chosen_mode,
-            artifact_hash=artifact_hash,
-            passed=(failed_instances == 0),
-            total_instances=instances,
-            total_cycles=instances * cycles,
+    if cb.fail_buf_layout == "per_block":
+        failed_instances, fail_host = _reduce_block_fail_recs(raw_fail_host, grid_x, fail_u32)
+    else:
+        failed_instances = int(raw_fail_host[0]) if raw_fail_host else 0
+        fail_host = raw_fail_host
+    first_fail = (
+        _decode_gpu_first_fail_record(
+            cb,
+            fail_host,
             seed=seed,
-            elapsed_ms=elapsed_ms,
-            failed_instances=failed_instances,
-            first_fail=first_fail,
-            coverage=cov_result,
-            manifest_path=manifest_path,
-            gpu_name=gpu_name,
-            jit_registers=jit_stats.get("registers", 0),
-            jit_spill_bytes=jit_stats.get("effective_spill", jit_stats.get("local_bytes", 0)),
-            valid_samples=True,
-            prng_streams=run_matrix.consumption_report(instances, cycles),
-            effectiveness=effectiveness,
-            witnesses=witnesses_result,
-            backend="gpu",
-            output_sigs=sigs_host,
-            ff_bits=cb.ff_bits,
-            comb_cells=cb.comb_cells,
+            device_id=device_id,
+            cycles=cycles,
+            flat_runtime_params=flat_rp,
         )
+        if fail_host is not None
+        else None
+    )
+
+    cov_result: dict[str, dict[str, int]] = {}
+    witnesses_result: dict[str, dict[str, CoverageWitness]] = {}
+    cov_by_name = {c.name: c for c in vir.coverpoints}
+
+    def _decode_witness(cover_name: str, bin_name: str, bidx: int) -> None:
+        w_off = witness_u32_offset + 2 * bidx
+        if w_off + 2 <= len(cov_host):
+            w_inst = int(cov_host[w_off])
+            w_cyc = int(cov_host[w_off + 1])
+            if not (w_inst == 0xFFFFFFFF and w_cyc == 0xFFFFFFFF):
+                witnesses_result.setdefault(cover_name, {})[bin_name] = CoverageWitness(
+                    cover_name=cover_name,
+                    bin_name=bin_name,
+                    bin_index=bidx,
+                    cycle=w_cyc,
+                    instance_id=w_inst,
+                    seed=seed,
+                    artifact_hash=artifact_hash,
+                    mode=chosen_mode,
+                    manifest_path=manifest_path,
+                    device_id=device_id,
+                    cycles=cycles,
+                    backend="gpu",
+                    runtime_params=flat_rp,
+                    _vir=vir,
+                )
+
+    cursor = 0
+    for cov in vir.coverpoints:
+        bmap: dict[str, int] = {}
+        for b in cov.bins:
+            bmap[b.label] = cov_host[cursor]
+            _decode_witness(cov.name, b.label, cursor)
+            cursor += 1
+        cov_result[cov.name] = bmap
+    for cr in vir.crosses:
+        ca = cov_by_name[cr.cov_a]
+        cov_b_ir = cov_by_name[cr.cov_b]
+        bmap = {}
+        for ba in ca.bins:
+            for bb in cov_b_ir.bins:
+                blabel = f"{ba.label}x{bb.label}"
+                bmap[blabel] = cov_host[cursor]
+                _decode_witness(cr.name, blabel, cursor)
+                cursor += 1
+        cov_result[cr.name] = bmap
+    for cname in cb.rtl_cover_names:
+        if cursor < total_cov_bins:
+            cov_result[f"rtl_cover:{cname}"] = {"hit": cov_host[cursor]}
+            _decode_witness(f"rtl_cover:{cname}", "hit", cursor)
+            cursor += 1
+    for pname in cb.rtl_print_names:
+        if cursor < total_cov_bins:
+            cov_result[f"rtl_print:{pname}"] = {"hit": cov_host[cursor]}
+            _decode_witness(f"rtl_print:{pname}", "hit", cursor)
+            cursor += 1
+
+    eff_assertions: dict[str, dict[str, int | bool]] = {}
+    eff_compares: dict[str, dict[str, int | bool]] = {}
+    eff_drivers: dict[str, dict[str, int]] = {}
+    red_flags: list[str] = []
+
+    a_base = 0
+    for ai, asrt in enumerate(vir.assertions):
+        en_cnt = int(metrics_host[a_base + ai]) if (a_base + ai) < len(metrics_host) else 0
+        never_en = en_cnt == 0
+        eff_assertions[asrt.name] = {"enabled": en_cnt, "never_enabled": never_en}
+        if never_en:
+            red_flags.append(f"assertion '{asrt.name}' was never_enabled (EN=0 across all instances/cycles)")
+
+    c_base = a_base + len(vir.assertions)
+    for ci, cmp_ir in enumerate(vir.compares):
+        off = c_base + ci * 4
+        if off + 3 < len(metrics_host):
+            c_gen, c_acc, c_cmp, c_pend = (
+                int(metrics_host[off]),
+                int(metrics_host[off + 1]),
+                int(metrics_host[off + 2]),
+                int(metrics_host[off + 3]),
+            )
+        else:
+            c_gen = c_acc = c_cmp = c_pend = 0
+        c_vac = c_cmp == 0
+        c_leak = c_pend > 0 and (c_cmp == 0 or c_pend * 2 >= c_gen)
+        eff_compares[cmp_ir.name] = {
+            "generated": c_gen,
+            "accepted": c_acc,
+            "compared": c_cmp,
+            "pending": c_pend,
+            "vacuous": c_vac,
+            "pending_leak": c_leak,
+        }
+        if c_vac:
+            red_flags.append(f"compare '{cmp_ir.name}' compared=0 (generated={c_gen}, pending={c_pend})")
+        elif c_leak:
+            red_flags.append(f"compare '{cmp_ir.name}' pending queue stuck (pending={c_pend}, generated={c_gen})")
+
+    d_base = c_base + len(vir.compares) * 4
+    for di, drv in enumerate(vir.stream_drivers):
+        off = d_base + di * 2
+        if off + 1 < len(metrics_host):
+            d_gen, d_acc = int(metrics_host[off]), int(metrics_host[off + 1])
+        else:
+            d_gen = d_acc = 0
+        eff_drivers[drv.name] = {"generated": d_gen, "accepted": d_acc}
+
+    ml = cb.metric_layout or MetricLayout.from_vir(vir, num_rtl_asserts=len(cb.rtl_assert_names))
+    ra_base = ml.rtl_asserts_offset
+    for ri, aname in enumerate(cb.rtl_assert_names):
+        en_cnt = int(metrics_host[ra_base + ri]) if (ra_base + ri) < len(metrics_host) else 0
+        never_en = en_cnt == 0
+        key = f"rtl_assert:{aname}"
+        eff_assertions[key] = {"enabled": en_cnt, "never_enabled": never_en}
+        if never_en:
+            red_flags.append(f"RTL assertion '{aname}' was never_enabled (EN=0 across all valid instances/cycles)")
+
+    for aname, site_name, slot_idx in ml.actor_check_offsets:
+        en_cnt = int(metrics_host[slot_idx]) if slot_idx < len(metrics_host) else 0
+        never_en = en_cnt == 0
+        key = f"{aname}.{site_name}"
+        eff_assertions[key] = {"enabled": en_cnt, "never_enabled": never_en}
+        if never_en:
+            red_flags.append(f"actor check '{key}' was never_enabled (0 hits across all valid instances/cycles)")
+
+    actor_metrics: dict[str, dict[str, int]] = {}
+    for aname, mname, slot_idx in ml.actor_metric_offsets:
+        val = int(metrics_host[slot_idx]) if slot_idx < len(metrics_host) else 0
+        actor_metrics.setdefault(aname, {})[mname] = val
+
+    effectiveness = EffectivenessReport(
+        assertions=eff_assertions,
+        compares=eff_compares,
+        drivers=eff_drivers,
+        has_vacuous=(len(red_flags) > 0),
+        red_flags=tuple(red_flags),
+    )
+
+    return BenchResult(
+        module=cb.top,
+        mode=chosen_mode,
+        artifact_hash=artifact_hash,
+        passed=(failed_instances == 0),
+        total_instances=instances,
+        total_cycles=instances * cycles,
+        seed=seed,
+        elapsed_ms=elapsed_ms,
+        failed_instances=failed_instances,
+        first_fail=first_fail,
+        coverage=cov_result,
+        manifest_path=manifest_path,
+        gpu_name=gpu_name,
+        jit_registers=jit_stats.get("registers", 0),
+        jit_spill_bytes=jit_stats.get("effective_spill", jit_stats.get("local_bytes", 0)),
+        valid_samples=True,
+        prng_streams=run_matrix.consumption_report(instances, cycles),
+        effectiveness=effectiveness,
+        witnesses=witnesses_result,
+        backend="gpu",
+        output_sigs=sigs_host,
+        ff_bits=cb.ff_bits,
+        comb_cells=cb.comb_cells,
+        actor_metrics=actor_metrics,
+        runtime_params=by_actor_rp,
+        _vir=vir,
+    )

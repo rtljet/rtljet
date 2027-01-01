@@ -71,8 +71,8 @@ def test_diff_tape_rtl_and_minimize_tape_api_and_cli(tmp_path: Path) -> None:
     gold_sv.write_text(GOLD_DUT_SV, encoding="utf-8")
     gate_sv.write_text(GATE_BUGGY_SV, encoding="utf-8")
 
-    gold_art = rtljet.compile_design([gold_sv], top="diff_dut", mode="word", arch="sm_89", out_dir=tmp_path / "gold")
-    gate_art = rtljet.compile_design([gate_sv], top="diff_dut", mode="word", arch="sm_89", out_dir=tmp_path / "gate")
+    gold_art = rtljet.compiler.compile_design([gold_sv], top="diff_dut", mode="word", arch="sm_89", out_dir=tmp_path / "gold")
+    gate_art = rtljet.compiler.compile_design([gate_sv], top="diff_dut", mode="word", arch="sm_89", out_dir=tmp_path / "gate")
 
     # Build a synthetic .tape v2 where active cycle 5 triggers a == 0x42 and unused_noise is non-zero everywhere
     reset_cycles = 2

@@ -405,6 +405,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="3-way benchmark: Verilator+cocotb vs RTLJet CPU vs RTLJet GPU")
     ap.add_argument("--only", choices=["viterbi", "dma-ctrl"], default=None, help="Run only one benchmark case")
     ap.add_argument("--cocotb-instances", type=int, default=20, help="Instances for cocotb timing loop (default: 20)")
+    ap.add_argument("--gpu-instances", type=int, default=None, help="Override GPU concurrent instances")
+    ap.add_argument("--cpu-instances", type=int, default=None, help="Override RTLJet CPU instances")
+    ap.add_argument("--cycles", type=int, default=None, help="Override RTLJet simulation cycles")
+    ap.add_argument("--mode", default=None, help="Override RTLJet GPU mode (auto|word|bitsliced)")
+    ap.add_argument("--device-id", type=int, default=0, help="CUDA device index (default: 0)")
     ap.add_argument("--cpu-threads", type=int, default=None, help="CPU threads for RTLJet multi-thread CPU row")
     ap.add_argument("--cpu-only", action="store_true", help="Skip GPU row (compare cocotb vs RTLJet CPU only)")
     ap.add_argument("--json-out", default=None, help="Optional JSON output path")
@@ -422,6 +427,11 @@ def main() -> int:
             init_project(proj_dir, template=cname)
             rtljet_res = benchmark_project(
                 proj_dir,
+                gpu_instances=args.gpu_instances,
+                cpu_instances=args.cpu_instances,
+                cycles=args.cycles,
+                mode=args.mode,
+                device_id=args.device_id,
                 cpu_threads=args.cpu_threads,
                 cpu_only=bool(args.cpu_only),
             )
@@ -515,7 +525,9 @@ def main() -> int:
                 "cocotb": cb_res,
                 "rtljet": rtljet_res.to_dict(),
                 "cpu_1t_vs_cocotb": (cpu1_rate / cb_rate) if cb_rate > 0 else None,
+                "cpu_mt_vs_cocotb": (cpum_rate / cb_rate) if (cpum_rate is not None and cb_rate > 0) else None,
                 "gpu_vs_cocotb": (gpu_rate / cb_rate) if (gpu_rate is not None and cb_rate > 0) else None,
+                "gpu_vs_cpu_mt": (gpu_rate / cpum_rate) if (gpu_rate is not None and cpum_rate) else None,
             }
 
     if args.json_out:
