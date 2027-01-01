@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rtljet"
-version = "0.1.0b3"
+version = "0.1.0"
 description = "GPU-accelerated batch simulation & Python-native verification for Verilog/SystemVerilog with bit-exact CPU/GPU parity."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -40,7 +40,8 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/rtljet/rtljet"
+Homepage = "https://rtljet.com"
+Documentation = "https://docs.rtljet.com"
 Repository = "https://github.com/rtljet/rtljet"
 Issues = "https://github.com/rtljet/rtljet/issues"
 

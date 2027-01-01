@@ -329,6 +329,77 @@ async def bench_dma_ctrl(dut):
     )
 """
 
+COCOTB_CIPHER_PY = """\
+import json
+import os
+import time
+from pathlib import Path
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge
+
+
+def _next_u64(state: int) -> int:
+    # Fast deterministic splitmix64 step (pure Python)
+    x = (state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = x
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+@cocotb.test()
+async def bench_arx_cipher(dut):
+    instances = int(os.environ.get("BENCH_INSTANCES", "20"))
+    cycles = int(os.environ.get("BENCH_CYCLES", "2000"))
+    out_json = Path(os.environ["BENCH_OUT_JSON"])
+
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+
+    dut.rst_n.value = 0
+    dut.key.value = 0
+    dut.pt.value = 0
+    await RisingEdge(dut.clk)
+    await RisingEdge(dut.clk)
+
+    t0 = time.perf_counter()
+    sig = 0x811C9DC5
+    for inst in range(instances):
+        dut.rst_n.value = 0
+        dut.key.value = 0
+        dut.pt.value = 0
+        await RisingEdge(dut.clk)
+        await RisingEdge(dut.clk)
+        dut.rst_n.value = 1
+
+        rng_k = (0x9E3779B97F4A7C15 ^ ((inst + 1) * 0xBF58476D1CE4E5B9)) & 0xFFFFFFFFFFFFFFFF
+        rng_p = (0xD1B54A32D192ED03 ^ ((inst + 1) * 0x94D049BB133111EB)) & 0xFFFFFFFFFFFFFFFF
+        for _ in range(cycles):
+            rng_k = _next_u64(rng_k)
+            rng_p = _next_u64(rng_p)
+            dut.key.value = rng_k
+            dut.pt.value = rng_p
+            await RisingEdge(dut.clk)
+            ct = int(dut.ct.value)
+            sig = ((sig ^ (ct & 0xFFFFFFFF) ^ ((ct >> 32) & 0xFFFFFFFF)) * 0x01000193) & 0xFFFFFFFF
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    out_json.write_text(
+        json.dumps(
+            {
+                "instances": instances,
+                "cycles": cycles,
+                "total_cycles": instances * cycles,
+                "elapsed_ms": elapsed_ms,
+                "signature": sig,
+                "passed": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+"""
+
 
 def _get_cocotb_runner():
     try:
@@ -403,7 +474,12 @@ def _fmt_rate(gcyc_s: float) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="3-way benchmark: Verilator+cocotb vs RTLJet CPU vs RTLJet GPU")
-    ap.add_argument("--only", choices=["viterbi", "dma-ctrl"], default=None, help="Run only one benchmark case")
+    ap.add_argument(
+        "--only",
+        choices=["viterbi", "dma-ctrl", "cipher"],
+        default=None,
+        help="Run only one benchmark case",
+    )
     ap.add_argument("--cocotb-instances", type=int, default=20, help="Instances for cocotb timing loop (default: 20)")
     ap.add_argument("--gpu-instances", type=int, default=None, help="Override GPU concurrent instances")
     ap.add_argument("--cpu-instances", type=int, default=None, help="Override RTLJet CPU instances")
@@ -417,7 +493,7 @@ def main() -> int:
 
     import cocotb
 
-    cases = [args.only] if args.only else ["viterbi", "dma-ctrl"]
+    cases = [args.only] if args.only else ["viterbi", "dma-ctrl", "cipher"]
     results: dict[str, Any] = {"cocotb_version": getattr(cocotb, "__version__", "unknown"), "cases": {}}
 
     with tempfile.TemporaryDirectory(prefix="rtljet_cocotb_3way_") as td:
@@ -440,11 +516,16 @@ def main() -> int:
                 top = "ble_viterbi"
                 test_py = COCOTB_VITERBI_PY
                 cocotb_cycles = 1000
-            else:
+            elif cname == "dma-ctrl":
                 sv_file = proj_dir / "rtl" / "dma_sram_ctrl.sv"
                 top = "dma_sram_ctrl"
                 test_py = COCOTB_DMA_PY
                 cocotb_cycles = 384
+            else:
+                sv_file = proj_dir / "rtl" / "arx_cipher_pipe.sv"
+                top = "arx_cipher_pipe"
+                test_py = COCOTB_CIPHER_PY
+                cocotb_cycles = 2000
 
             cb_res = _run_cocotb_case(
                 name=cname,

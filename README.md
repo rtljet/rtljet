@@ -1,24 +1,26 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/rtljet-stacked-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/rtljet-stacked-light.svg">
-    <img alt="RTLJet" src="docs/assets/rtljet-stacked-light.svg" width="150">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-stacked-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-stacked-light.svg">
+    <img alt="RTLJet" src="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-stacked-light.svg" width="150">
   </picture>
 </p>
 
 <p align="center">
-  <strong>GPU-accelerated batch simulation &amp; Python-native verification for Verilog/SystemVerilog with bit-exact CPU/GPU parity.</strong>
+  <strong>GPU-accelerated batch simulation &amp; Python-native verification for Verilog/SystemVerilog</strong><br>
+  <sub>Bit-exact CPU/GPU parity · Zero Python dependencies · Linux &amp; Windows</sub>
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/rtljet/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rtljet?include_prereleases"></a>
+  <a href="https://pypi.org/project/rtljet/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rtljet"></a>
+  <a href="https://docs.rtljet.com"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.rtljet.com-2563EB"></a>
   <a href="https://github.com/rtljet/rtljet/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rtljet/rtljet/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://pypi.org/project/rtljet/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"></a>
   <a href="#platform--scope"><img alt="Platforms" src="https://img.shields.io/badge/platform-linux--x64%20%7C%20win--x64-lightgrey"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-green"></a>
+  <a href="https://github.com/rtljet/rtljet/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-green"></a>
 </p>
 
-`rtljet` compiles Python testbenches (`Bench`, `@kernel`, `@bfm`, `@sequencer`, `RefModel`) and unmodified Verilog / SystemVerilog IP into a single fused NVPTX64 GPU kernel—while sharing a bit-exact Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
+`rtljet` compiles Python testbenches (golden models, reactive bus slaves, coroutines, assertions, and coverage) together with unmodified Verilog / SystemVerilog IP into a single fused CUDA kernel—while sharing a bit-exact Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
 
 ## Highlights
 
@@ -29,38 +31,40 @@
 
 ## Quick Start
 
-### 1. Install
+### 1. Run the 2-Line GPU vs Verilator Benchmark
 
 ```bash
 pip install rtljet
-rtljet toolchain install
-rtljet info
-```
-
-### 2. Run a 3-Line GPU vs Verilator Benchmark
-
-```bash
-rtljet init viterbi_demo -e viterbi
-cd viterbi_demo
 rtljet benchmark
 ```
 
-`rtljet benchmark` verifies **0-Diff bit-exact parity** against Verilator first, separates compile from simulation time, and reports side-by-side CPU & GPU throughput:
+When run outside a project directory, `rtljet benchmark` automatically provisions the verified user-space EDA + LLVM toolchain on first run (cached in `~/.cache/rtljet/toolchain`), verifies **0-Diff bit-exact parity** against Verilator, and benchmarks the built-in showcase suite (`viterbi`, `dma-ctrl`, `cipher`) across CPU (1T & all-T) and GPU (falling back to CPU-only if no CUDA GPU is present). For explicit or air-gapped setup, run `rtljet toolchain install` (or `--from-archive <file> --sha256 <hex>`) and `rtljet info`.
 
-| Benchmark (0-Diff) | `Verilator + cocotb` (1T) | `RTLJet CPU` (12T) | `RTLJet GPU` (RTX 4060 Ti) |
-| :--- | ---: | ---: | ---: |
-| **`viterbi`** *(K=4 FEC, 65k inst)* | `58.0 kcyc/s` | `21.76 Mcyc/s` *(375×)* | **`16.26 Gcyc/s`** *(280,276× / 747× vs 12T)* |
-| **`dma-ctrl`** *(APB3+SRAM, 16k inst)* | `28.8 kcyc/s` | `43.71 Mcyc/s` *(1,518×)* | **`4.99 Gcyc/s`** *(173,264× / 114× vs 12T)* |
+<p align="center">
+  <a href="https://docs.rtljet.com/benchmarks">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://docs.rtljet.com/assets/rtljet-summary-grid-linear-dark_1440w.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://docs.rtljet.com/assets/rtljet-summary-grid-linear-light_1440w.png">
+      <img alt="RTLJet 7-GPU Cross-Hardware Benchmark Matrix (GTX 1060 to RTX 5090)" src="https://docs.rtljet.com/assets/rtljet-summary-grid-linear-light_1440w.png" width="100%">
+    </picture>
+  </a>
+</p>
 
-*Measured on Ryzen 5 2600X (6C/12T) + RTX 4060 Ti 16 GB, Verilator 5.032, `cocotb` 2.1.0 (pure simulation time; reproduce via `rtljet benchmark` or `python benchmarks/cocotb_vs_rtljet.py`).*
+*Aggregate batch throughput (pure simulation, compile excluded; 100% 0-Diff vs Verilator 5.055). Full 7-GPU & 100k-LOC RTL tables and methodology at [docs.rtljet.com/benchmarks](https://docs.rtljet.com/benchmarks).*
 
-### 3. Explore Templates, Profiles & RTL Inspection
+### 2. Scaffold a Project, Run Profiles & Inspect RTL
 
 ```bash
-rtljet init --list                                             # built-in examples (viterbi, cipher, dma-ctrl) & templates
-rtljet run --profile cpu                                       # local Verilator CPU + VCD waveform (no GPU needed)
-rtljet run --profile gpu                                       # full-scale GPU verification from rtljet.toml
-rtljet inspect -F rtl/design.f --top dut_top --frontend slang  # pre-check clocks, resets & simulatability
+# Scaffold: rtljet init <dir> [-e/--example NAME | -t/--template NAME]
+# Run `rtljet init --list` to see all built-in examples & templates
+rtljet init viterbi_demo --example viterbi
+cd viterbi_demo
+
+# Run the default profile in rtljet.toml (or pass --profile cpu / --profile gpu)
+rtljet run
+
+# Pre-check clocks, resets & simulatability on your own RTL filelists
+rtljet inspect -F rtl/design.f --top dut_top --frontend slang
 ```
 
 ## Python API (`rtljet.verify`)
@@ -82,9 +86,21 @@ def crc64_ref(st: CrcState, data: u64, last: u1) -> u64:
     return nxt
 
 
-tb = Bench(filelists_rel=["rtl/crc64_ip.f"], top="crc64_stream", frontend="slang", random_init=True)
+tb = Bench(
+    filelists_rel=["rtl/crc64_ip.f"],
+    top="crc64_stream",
+    frontend="slang",
+    random_init=True,
+)
 words = tb.seq("words", RandomWords(count=16, width=64, last_index=15))
-tb.drive_stream(words, port="in_data", valid="in_valid", ready="in_ready", sideband={"in_last": "last"}, bubble_prob=0.2)
+tb.drive_stream(
+    words,
+    port="in_data",
+    valid="in_valid",
+    ready="in_ready",
+    sideband={"in_last": "last"},
+    bubble_prob=0.2,
+)
 tb.drive_ready("out_ready", prob=0.7)
 tb.compare(
     crc64_ref,
@@ -98,7 +114,10 @@ tb.compare(
     max_latency=32,
     depth=4,
 )
-tb.assert_always("stall_hold", "(prev(in_valid) && !prev(in_ready)) -> (in_valid && in_data == prev(in_data))")
+tb.assert_always(
+    "stall_hold",
+    "(prev(in_valid) && !prev(in_ready)) -> (in_valid && in_data == prev(in_data))",
+)
 
 res = tb.run(instances=65536, frames=16, seed=2026)
 if not res.passed:
@@ -111,10 +130,11 @@ if not res.passed:
 - **NVIDIA GPUs**: Maxwell (`sm_50`) through Blackwell (`sm_121`), with automatic PTX fallback; no-GPU hosts use `backend="cpu"` (`rtljet run --profile cpu`).
 - **RTL Scope**: Single-clock, 2-state (`0`/`1`), cycle-accurate synchronous Verilog & SystemVerilog-2012/2017 (`frontend="slang"`, `-f`/`-F` filelists, explicit `clock_aliases` / `reset_aliases`). Multi-clock async CDC, latches, 4-state `X`/`Z` propagation, and `#delay` timing are rejected fail-fast at compile time.
 
-## Specifications & Development
+## Documentation
 
-- **[Stability & Compatibility Contract](docs/stability-contract.md)** — Tiered compatibility guarantees for CLI, `rtljet.toml`, Python APIs, `rtljet.plugins`, Actor C-ABI, and `.tape v2` (enforced in CI).
-- **[RTLJet Verify Language & Semantics Spec](docs/verify-spec.md)** — Authoritative specification of types, `@kernel`/`@bfm`/`@sequencer` syntax, expression DSL, Moore semantics, and `RTLJ_*` diagnostic codes.
+Full guides, 7-GPU benchmarks, stability contracts, and language specs live at **[docs.rtljet.com](https://docs.rtljet.com)** ([简体中文](https://docs.rtljet.com/zh/)).
+
+## Development
 
 ```bash
 pip install -e ".[dev]"
@@ -124,4 +144,4 @@ pytest -q
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/rtljet/rtljet/blob/main/LICENSE).

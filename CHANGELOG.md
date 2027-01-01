@@ -5,6 +5,20 @@ All notable changes to `rtljet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0] - 2027-01-01
+
+First public release of RTLJet (`v0.1.0`), consolidating the zero-dependency Python verification engine, 3-backend NVPTX64 compiler, same-source Verilator CPU backend, standard protocol library (`rtljet.stdlib`), declarative plugin architecture (`rtljet.plugins`), cross-platform managed toolchain (Linux x64 & Windows x64), and CI-enforced stability contracts.
+
+### Added
+- **Zero-Config 2-Line Benchmark Suite (`rtljet benchmark`)**:
+  - Running `rtljet benchmark` outside a project directory (or passing `--suite` / `--cases`) now automatically runs the built-in showcase suite (`viterbi`, `dma-ctrl`, `cipher`) with 0-Diff Verilator parity checking, SM-saturated GPU scaling, automatic CPU-only fallback when no CUDA GPU is present, and `schema_version: 1` JSON export (`--json` / `--json-out` / `--tag` / `--repeats`).
+  - Automatically provisions the verified user-space EDA + LLVM toolchain on first run when required tools are missing (disable via `--no-auto-install`).
+- **Cross-Hardware Benchmark Tooling (`benchmarks/`)**:
+  - Added `cipher` (`arx_cipher_pipe`) 3-way `Verilator + cocotb` comparison support to `benchmarks/cocotb_vs_rtljet.py` and `benchmarks/hardware_matrix.py`, with clearer `--with-cocotb` diagnostics when the sibling helper script is missing.
+
+### Changed
+- Unified package `Homepage`, `Documentation`, and README documentation links to `https://rtljet.com`, updated Quick Start to the 2-line `pip install rtljet && rtljet benchmark` workflow, refreshed verified benchmark numbers and dark/light 7-GPU overview charts (`GTX 1060` through `RTX 5090` vs 25T `Xeon 8470Q`), and synced `docs/stability-contract.md` with the new `rtljet benchmark` flags.
+
 ## [0.1.0b3] - 2027-01-01
 
 ### Added

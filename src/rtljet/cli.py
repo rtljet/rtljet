@@ -16,9 +16,11 @@ from rtljet.compiler import InputConstraint, compile_design
 from rtljet.frontend.inspect import inspect_design
 from rtljet.frontend.yosys import discover_yosys_slang, find_yosys, get_yosys_version
 from rtljet.project import (
+    DEFAULT_BENCHMARK_SUITE_CASES,
     DEFAULT_TEMPLATE_NAME,
     ProjectError,
     benchmark_project,
+    benchmark_suite,
     detect_cpu,
     init_project,
     list_builtin_examples,
@@ -477,7 +479,143 @@ def _format_throughput(gcyc_s: float) -> str:
     return f"{gcyc_s * 1e3:.2f} Mcyc/s"
 
 
+def _suite_best_gpu(case_entry: dict[str, object]) -> dict[str, object] | None:
+    gd = case_entry.get("gpu_default")
+    gs = case_entry.get("gpu_saturated")
+    if not isinstance(gd, dict):
+        return gs if isinstance(gs, dict) else None
+    if not isinstance(gs, dict):
+        return gd
+    return gs if float(gs["gcycles_per_sec"]) >= float(gd["gcycles_per_sec"]) else gd
+
+
+def _cmd_benchmark_suite(args: argparse.Namespace) -> int:
+    emit_json = bool(getattr(args, "json", False))
+    cases_arg = (
+        [c.strip() for c in str(args.cases).split(",") if c.strip()]
+        if getattr(args, "cases", None) is not None
+        else None
+    )
+    try:
+        report = benchmark_suite(
+            cases=cases_arg,
+            tag=getattr(args, "tag", None),
+            gpu_instances=args.gpu_instances,
+            cpu_instances=args.cpu_instances,
+            cycles=args.cycles,
+            seed=args.seed,
+            cpu_threads=args.cpu_threads,
+            mode=args.mode,
+            arch=args.arch,
+            block_size=args.block_size,
+            max_registers=args.max_regs if args.max_regs is not None else "auto",
+            max_registers_override=(args.max_regs is not None),
+            device_id=args.device,
+            parity_instances=args.parity_instances,
+            parity_cycles=args.parity_cycles,
+            skip_parity=bool(args.skip_parity),
+            cpu_only=bool(args.cpu_only),
+            repeats=int(getattr(args, "repeats", 3) or 3),
+            auto_install_toolchain=not bool(getattr(args, "no_auto_install", False)),
+            show_progress=not emit_json,
+            out_dir=args.out_dir,
+        )
+    except ProjectError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    all_passed = True
+    cases_map = report.get("cases", {})
+    assert isinstance(cases_map, dict)
+    for centry in cases_map.values():
+        if centry.get("parity_checked") and not centry.get("parity_passed"):
+            all_passed = False
+        for k in ("cpu_1t", "cpu_mt", "gpu_default", "gpu_saturated"):
+            side = centry.get(k)
+            if isinstance(side, dict) and not side.get("passed", True):
+                all_passed = False
+
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if emit_json:
+        print(json.dumps(report, indent=2))
+        return 0 if all_passed else 1
+
+    if report.get("fallback_note"):
+        print(f"[rtljet] note: {report['fallback_note']}", file=sys.stderr)
+
+    print(f"[rtljet] benchmark suite (rtljet {report['rtljet_version']}, tag={report['tag']})")
+    cpu = report.get("cpu")
+    v_tag = report.get("verilator_version") or "Verilator"
+    if isinstance(cpu, dict):
+        cores = (
+            f"{cpu['physical_cores']}C/{cpu['logical_cores']}T"
+            if cpu.get("physical_cores") and cpu.get("physical_cores") != cpu.get("logical_cores")
+            else f"{cpu.get('logical_cores', '?')}T"
+        )
+        print(f"  CPU        : {cpu.get('name', '?')} ({cores}) | {v_tag} + LLVM")
+    gpu = report.get("gpu")
+    if isinstance(gpu, dict):
+        print(
+            f"  GPU        : {gpu['name']} ({gpu['arch']}, {gpu['sm_count']} SMs, "
+            f"{gpu['l2_cache_mb']:.0f} MB L2, CUDA {gpu.get('driver_cuda_version') or '?'})"
+        )
+    else:
+        print("  GPU        : none (CPU-only)")
+
+    rows: list[tuple[str, str, str, str, str, str, str]] = []
+    for cname, centry in cases_map.items():
+        c1 = centry["cpu_1t"]
+        cm = centry.get("cpu_mt")
+        g = _suite_best_gpu(centry)
+        c1_str = _format_throughput(float(c1["gcycles_per_sec"]))
+        cm_rate = float(cm["gcycles_per_sec"]) if isinstance(cm, dict) else float(c1["gcycles_per_sec"])
+        cm_str = _format_throughput(cm_rate) if isinstance(cm, dict) else "-"
+        if isinstance(g, dict):
+            mode_s = str(g.get("mode", "?"))
+            g_rate = float(g["gcycles_per_sec"])
+            g_str = f"{_format_throughput(g_rate)} ({g['instances']:,})"
+            sp_str = f"{(g_rate / cm_rate):.1f}x" if cm_rate > 0 else "-"
+        else:
+            mode_s = "cpu"
+            g_str = "-"
+            sp_str = "-"
+        if centry.get("parity_checked"):
+            par_str = "0-Diff PASS" if centry.get("parity_passed") else "FAIL"
+        else:
+            par_str = "-"
+        rows.append((str(cname), mode_s, c1_str, cm_str, g_str, sp_str, par_str))
+
+    hdr = ("Case", "Mode", "CPU 1T", "CPU MT", "GPU Peak (inst)", "vs CPU MT", "Parity")
+    widths = [max(len(hdr[i]), *(len(r[i]) for r in rows)) for i in range(7)]
+    print()
+    print(
+        f"  {hdr[0]:<{widths[0]}}  {hdr[1]:<{widths[1]}}  {hdr[2]:>{widths[2]}}  "
+        f"{hdr[3]:>{widths[3]}}  {hdr[4]:>{widths[4]}}  {hdr[5]:>{widths[5]}}  {hdr[6]:<{widths[6]}}"
+    )
+    print("  " + "  ".join("-" * w for w in widths))
+    for r in rows:
+        print(
+            f"  {r[0]:<{widths[0]}}  {r[1]:<{widths[1]}}  {r[2]:>{widths[2]}}  "
+            f"{r[3]:>{widths[3]}}  {r[4]:>{widths[4]}}  {r[5]:>{widths[5]}}  {r[6]:<{widths[6]}}"
+        )
+    if args.json_out:
+        print(f"\n  JSON saved : {Path(args.json_out).resolve()}")
+    return 0 if all_passed else 1
+
+
 def _cmd_benchmark(args: argparse.Namespace) -> int:
+    is_suite = bool(
+        getattr(args, "suite", False)
+        or getattr(args, "cases", None) is not None
+        or (args.target is None and resolve_project_config_path(None) is None)
+    )
+    if is_suite:
+        return _cmd_benchmark_suite(args)
+
     try:
         bres = benchmark_project(
             args.target,
@@ -1318,13 +1456,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser(
         "benchmark",
         aliases=["bench"],
-        help="Benchmark an RTLJet project: 0-Diff parity check + RTLJet CPU (1T & all-T) vs GPU",
+        help="Benchmark an RTLJet project (or built-in showcase suite when run outside a project)",
     )
     p_bench.add_argument(
         "target",
         nargs="?",
         default=None,
-        help="Project directory or rtljet.toml (default: current directory)",
+        help="Project directory or rtljet.toml (omit outside a project to run built-in showcase suite)",
+    )
+    p_bench.add_argument(
+        "--suite",
+        action="store_true",
+        help="Run the built-in showcase benchmark suite (viterbi, dma-ctrl, cipher) even inside a project",
+    )
+    p_bench.add_argument(
+        "--cases",
+        default=None,
+        help=f"Comma-separated showcase cases for suite mode (default: {','.join(DEFAULT_BENCHMARK_SUITE_CASES)})",
+    )
+    p_bench.add_argument("--tag", default=None, help="Host tag recorded in suite JSON reports")
+    p_bench.add_argument(
+        "--repeats",
+        type=int,
+        default=3,
+        help="Timed GPU repeats per scale in suite mode for median stability (default: 3)",
+    )
+    p_bench.add_argument(
+        "--no-auto-install",
+        action="store_true",
+        help="Do not automatically install the managed EDA toolchain when missing in suite mode",
     )
     p_bench.add_argument("-p", "--profile", default=None, help="Profile name in rtljet.toml")
     p_bench.add_argument(

@@ -170,7 +170,17 @@ def collect_host(args: argparse.Namespace) -> dict[str, Any]:
 
     cocotb_mod = None if args.no_cocotb else _load_cocotb_helpers()
     if args.with_cocotb and cocotb_mod is None:
-        raise SystemExit("ERROR: --with-cocotb was requested, but `cocotb` is not installed in this Python env.")
+        if importlib.util.find_spec("cocotb") is None:
+            raise SystemExit(
+                f"ERROR: --with-cocotb was requested, but `cocotb` is not installed in {sys.executable}.\n"
+                f"Install it with: {sys.executable} -m pip install cocotb"
+            )
+        helper_path = Path(__file__).resolve().parent / "cocotb_vs_rtljet.py"
+        raise SystemExit(
+            f"ERROR: --with-cocotb requires sibling script {helper_path} (not found).\n"
+            "Download it next to hardware_matrix.py:\n"
+            "  curl -fsSLO https://raw.githubusercontent.com/rtljet/rtljet/main/benchmarks/cocotb_vs_rtljet.py"
+        )
 
     cocotb_version: str | None = None
     if cocotb_mod is not None:
@@ -278,17 +288,22 @@ def collect_host(args: argparse.Namespace) -> dict[str, Any]:
                         case_entry["gpu_saturated"] = dict(case_entry["gpu_default"])
 
             # Optional cocotb baseline for supported cases
-            if cocotb_mod is not None and cname in ("viterbi", "dma-ctrl"):
+            if cocotb_mod is not None and cname in ("viterbi", "dma-ctrl", "cipher"):
                 if cname == "viterbi":
                     sv_file = proj_dir / "rtl" / "ble_viterbi.sv"
                     top = "ble_viterbi"
                     test_py = cocotb_mod.COCOTB_VITERBI_PY
                     cb_cyc = 1000
-                else:
+                elif cname == "dma-ctrl":
                     sv_file = proj_dir / "rtl" / "dma_sram_ctrl.sv"
                     top = "dma_sram_ctrl"
                     test_py = cocotb_mod.COCOTB_DMA_PY
                     cb_cyc = 384
+                else:
+                    sv_file = proj_dir / "rtl" / "arx_cipher_pipe.sv"
+                    top = "arx_cipher_pipe"
+                    test_py = cocotb_mod.COCOTB_CIPHER_PY
+                    cb_cyc = 2000
                 case_entry["cocotb"] = cocotb_mod._run_cocotb_case(
                     name=cname,
                     sv_file=sv_file,

@@ -829,3 +829,59 @@ def test_cli_uniform_out_dir_and_json_flags(tmp_path: Path, capsys: pytest.Captu
     lp_data = json.loads(capsys.readouterr().out)
     assert lp_data["default_profile"] == "default"
     assert "default" in lp_data["profiles"]
+
+
+def test_benchmark_zero_config_suite_mode_and_auto_install_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import rtljet.project as proj_mod
+
+    # 1. Auto-install guard: when tools are missing, auto_install=False fails fast; auto_install=True invokes install_toolchain
+    monkeypatch.setattr(proj_mod, "find_tool", lambda _name: None)
+    with pytest.raises(ProjectError, match=r"RTLJ_BENCHMARK_TOOLCHAIN_MISSING"):
+        proj_mod._ensure_benchmark_toolchain(auto_install=False, show_progress=False)
+
+    called: list[bool] = []
+    monkeypatch.setattr(proj_mod, "install_toolchain", lambda **kw: called.append(True))
+    assert proj_mod._ensure_benchmark_toolchain(auto_install=True, show_progress=False) is True
+    assert called == [True]
+    monkeypatch.undo()
+
+    # 2. Running `rtljet benchmark` outside any project directory executes built-in showcase suite
+    empty_dir = tmp_path / "empty_cwd"
+    empty_dir.mkdir()
+    out_json = tmp_path / "suite_out.json"
+    monkeypatch.chdir(empty_dir)
+    capsys.readouterr()
+    rc = cli_main(
+        [
+            "benchmark",
+            "--cases",
+            "viterbi",
+            "--tag",
+            "smoke-suite",
+            "--cpu-only",
+            "--cpu-instances",
+            "4",
+            "--cycles",
+            "32",
+            "--repeats",
+            "1",
+            "--no-auto-install",
+            "--json-out",
+            str(out_json),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    suite_data = json.loads(capsys.readouterr().out)
+    assert suite_data["schema_version"] == 1
+    assert suite_data["suite"] is True
+    assert suite_data["tag"] == "smoke-suite"
+    assert "viterbi" in suite_data["cases"]
+    assert suite_data["cases"]["viterbi"]["cpu_1t"]["passed"] is True
+    assert out_json.is_file()
+    assert json.loads(out_json.read_text(encoding="utf-8"))["tag"] == "smoke-suite"
+
