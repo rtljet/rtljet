@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/rtljet/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rtljet"></a>
-  <a href="https://rtljet.com"><img alt="Docs" src="https://img.shields.io/badge/docs-rtljet.com-2563EB"></a>
+  <a href="https://docs.rtljet.com"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.rtljet.com-2563EB"></a>
   <a href="https://github.com/rtljet/rtljet/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rtljet/rtljet/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://pypi.org/project/rtljet/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"></a>
   <a href="#platform--scope"><img alt="Platforms" src="https://img.shields.io/badge/platform-linux--x64%20%7C%20win--x64-lightgrey"></a>
@@ -41,16 +41,16 @@ rtljet benchmark
 When run outside a project directory, `rtljet benchmark` automatically provisions the verified user-space EDA + LLVM toolchain on first run (cached in `~/.cache/rtljet/toolchain`), verifies **0-Diff bit-exact parity** against Verilator, and benchmarks the built-in showcase suite (`viterbi`, `dma-ctrl`, `cipher`) across CPU (1T & all-T) and GPU (falling back to CPU-only if no CUDA GPU is present). For explicit or air-gapped setup, run `rtljet toolchain install` (or `--from-archive <file> --sha256 <hex>`) and `rtljet info`.
 
 <p align="center">
-  <a href="https://rtljet.com/benchmarks">
+  <a href="https://docs.rtljet.com/benchmarks">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://rtljet.com/assets/rtljet-summary-grid-linear-dark_1440w.png">
-      <source media="(prefers-color-scheme: light)" srcset="https://rtljet.com/assets/rtljet-summary-grid-linear-light_1440w.png">
-      <img alt="RTLJet 7-GPU Cross-Hardware Benchmark Matrix (GTX 1060 to RTX 5090)" src="https://rtljet.com/assets/rtljet-summary-grid-linear-light_1440w.png" width="100%">
+      <source media="(prefers-color-scheme: dark)" srcset="https://docs.rtljet.com/assets/rtljet-summary-grid-linear-dark_1440w.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://docs.rtljet.com/assets/rtljet-summary-grid-linear-light_1440w.png">
+      <img alt="RTLJet 7-GPU Cross-Hardware Benchmark Matrix (GTX 1060 to RTX 5090)" src="https://docs.rtljet.com/assets/rtljet-summary-grid-linear-light_1440w.png" width="100%">
     </picture>
   </a>
 </p>
 
-*Aggregate batch throughput (pure simulation, compile excluded; 100% 0-Diff vs Verilator 5.055). Full 7-GPU & 100k-LOC RTL tables and methodology at [rtljet.com/benchmarks](https://rtljet.com/benchmarks).*
+*Aggregate batch throughput (pure simulation, compile excluded; 100% 0-Diff vs Verilator 5.055). Full 7-GPU & 100k-LOC RTL tables and methodology at [docs.rtljet.com/benchmarks](https://docs.rtljet.com/benchmarks).*
 
 ### 2. Scaffold a Project, Run Profiles & Inspect RTL
 
@@ -132,7 +132,7 @@ if not res.passed:
 
 ## Documentation
 
-Full guides, 7-GPU benchmarks, stability contracts, and language specs live at **[rtljet.com](https://rtljet.com)** ([简体中文](https://rtljet.com/zh/)).
+Full guides, 7-GPU benchmarks, stability contracts, and language specs live at **[docs.rtljet.com](https://docs.rtljet.com)** ([简体中文](https://docs.rtljet.com/zh/)).
 
 ## Development
 
