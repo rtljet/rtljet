@@ -30,11 +30,14 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         )
         assert hasattr(rtljet, sym), f"Exported symbol {sym!r} is missing from rtljet"
 
-    # Slim top-level Tier-1 surface (35 symbols): keep low-level structs/helpers in submodules
+    # Slim top-level Tier-1 surface (39 symbols): keep low-level structs/helpers in submodules
     assert set(exported) == {
         "ActorModel",
         "Array",
         "Bench",
+        "InputConstraint",
+        "RandomBits",
+        "RandomWords",
         "RefModel",
         "State",
         "__version__",
@@ -53,6 +56,7 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "i64",
         "inspect_design",
         "kernel",
+        "record_metric",
         "repro",
         "run",
         "runtime",

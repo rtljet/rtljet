@@ -28,7 +28,8 @@ from rtljet.frontend.filelist import (
     validate_top_identifier,
 )
 
-VALID_FRONTENDS = ("yosys", "slang")
+CONCRETE_FRONTENDS = ("yosys", "slang")
+VALID_FRONTENDS = ("auto", "yosys", "slang")
 
 # Strict SV-2012+ construct patterns used ONLY when native `read_verilog -sv` fails with a
 # syntax/parse error (never triggered by bare `logic` or generic Verilog typos).
@@ -139,7 +140,7 @@ class EffectiveCompileRecipe:
         if ver != 1:
             raise ValueError(f"Unsupported effective_recipe schema_version={ver!r} (expected 1).")
         fe = str(data.get("frontend_used", ""))
-        if fe not in VALID_FRONTENDS:
+        if fe not in CONCRETE_FRONTENDS:
             raise ValueError(f"Invalid effective_recipe.frontend_used={fe!r}.")
         raw_deps = data.get("resolved_deps", ())
         if not isinstance(raw_deps, list):
@@ -1089,16 +1090,23 @@ def _build_pass_lines(
     return lines
 
 
+def _sources_have_sv2012_construct(sources: Sequence[Path]) -> bool:
+    """Return True if any source file contains SystemVerilog-2012+ constructs requiring read_slang."""
+    for s in sources:
+        try:
+            text = s.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _SV2012_CONSTRUCT_RE.search(text):
+            return True
+    return False
+
+
 def validate_frontend_name(frontend: str) -> str:
     """Validate requested frontend name before synthesis or prebuilt-JSON fast paths."""
     if frontend not in VALID_FRONTENDS:
-        extra = (
-            " (specify 'yosys' or 'slang' explicitly)"
-            if frontend == "auto"
-            else ""
-        )
         raise ValueError(
-            f"RTLJ_FRONTEND_INVALID: invalid frontend {frontend!r}; expected one of {VALID_FRONTENDS}.{extra}"
+            f"RTLJ_FRONTEND_INVALID: invalid frontend {frontend!r}; expected one of {VALID_FRONTENDS}."
         )
     return frontend
 
@@ -1111,7 +1119,7 @@ def synthesize_design(
     mode: str = "word",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
-    frontend: str = "yosys",
+    frontend: str = "auto",
     synthesis_define: bool = True,
     formal: bool = False,
     ignore_timing: bool = True,
@@ -1124,7 +1132,9 @@ def synthesize_design(
 ) -> SynthesisResult:
     """Synthesize Verilog/SV sources via unified Tcl ``-c`` and publish atomically.
 
-    - ``frontend="yosys"`` (default) completely bypasses ``discover_yosys_slang()``.
+    - ``frontend="auto"`` (default) uses ``slang`` for ``.sv``/``.svh``/SV-2012+ sources when
+      ``read_slang`` is available, and uses native ``yosys`` with zero probe overhead on plain ``.v``.
+    - ``frontend="yosys"`` completely bypasses ``discover_yosys_slang()``.
     - ``frontend="slang"`` uses ``read_slang --std 1800-2017 --single-unit --incdir-first``,
       slang-only ``bmuxmap; bwmuxmap; demuxmap``, ``--show-parsed-files`` log dep capture,
       and ``--ast-compilation-only --dump-ast`` top-level port signedness recovery.
@@ -1153,8 +1163,21 @@ def synthesize_design(
             "Install yosys (e.g. 'sudo apt install yosys' or OSS CAD Suite for Linux)."
         )
 
+    requested_frontend = frontend
     plugin_info: SlangPluginInfo | None = None
-    if frontend == "slang":
+    if frontend == "auto":
+        # Prefer native yosys unless SV-2012+ constructs (package/interface/typedef struct/etc.)
+        # are present; if native yosys hits a syntax error on auto, we retry once with slang below.
+        if _sources_have_sv2012_construct(res_sources):
+            probe = discover_yosys_slang(yosys_bin=exe, deadline=deadline)
+            if probe.available:
+                plugin_info = probe
+                frontend = "slang"
+            else:
+                frontend = "yosys"
+        else:
+            frontend = "yosys"
+    elif frontend == "slang":
         plugin_info = discover_yosys_slang(yosys_bin=exe, deadline=deadline)
         if not plugin_info.available:
             err_msg = plugin_info.error or "RTLJ_SLANG_NOT_FOUND: read_slang is not available."
@@ -1258,6 +1281,31 @@ def synthesize_design(
         proc = run_with_deadline(cmd, deadline=deadline, label=f"yosys({frontend})")
         if proc.returncode != 0:
             err_text = (proc.stderr or proc.stdout or "").strip()
+            if (
+                requested_frontend == "auto"
+                and frontend == "yosys"
+                and _YOSYS_SYNTAX_ERR_RE.search(err_text)
+            ):
+                slang_probe = discover_yosys_slang(yosys_bin=exe, deadline=deadline)
+                if slang_probe.available:
+                    return synthesize_design(
+                        sources,
+                        top,
+                        out_dir,
+                        mode=mode,
+                        include_dirs=include_dirs,
+                        defines=defines,
+                        frontend="slang",
+                        synthesis_define=synthesis_define,
+                        formal=formal,
+                        ignore_timing=ignore_timing,
+                        ignore_assertions=ignore_assertions,
+                        single_unit=single_unit,
+                        delete_print=delete_print,
+                        out_json=out_json,
+                        yosys_bin=yosys_bin,
+                        deadline=deadline,
+                    )
             if frontend == "yosys" and _source_context_has_sv2012_construct(res_sources, err_text):
                 slang_probe = discover_yosys_slang(yosys_bin=exe, deadline=deadline)
                 if slang_probe.available:
@@ -1402,7 +1450,7 @@ def synthesize_to_json(
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
     yosys_bin: str | None = None,
-    frontend: str = "yosys",
+    frontend: str = "auto",
     synthesis_define: bool = True,
     formal: bool = False,
     ignore_timing: bool = True,

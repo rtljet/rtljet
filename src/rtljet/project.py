@@ -105,7 +105,7 @@ PROJECT_TOML_BENCHMARK_KEYS: frozenset[str] = frozenset({
     "parity_cycles",
     "seed",
 })
-_VALID_PROJECT_FRONTENDS: frozenset[str] = frozenset({"yosys", "slang"})
+_VALID_PROJECT_FRONTENDS: frozenset[str] = frozenset({"auto", "yosys", "slang"})
 _VALID_PROJECT_MODES: frozenset[str] = frozenset({"auto", "bitsliced", "word", "warp-kway"})
 _COMMON_KEY_HINTS: dict[tuple[str, str], str] = {
     ("benchmark", "instances"): "gpu_instances",
@@ -3096,7 +3096,7 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
             "or 'top' (pure-RTL top module)."
         )
 
-    proj_frontend = str(proj_tbl.get("frontend", "yosys")).strip().lower()
+    proj_frontend = str(proj_tbl.get("frontend", "auto")).strip().lower()
     if proj_frontend not in _VALID_PROJECT_FRONTENDS:
         raise ProjectError(
             f"RTLJ_PROJECT_CONFIG_INVALID: [project].frontend={proj_frontend!r} in {cfg_path} "

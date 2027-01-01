@@ -24,10 +24,10 @@
 
 ## Highlights
 
-- **Python-native verification (`rtljet.verify`)**: Static Python DSL with fixed-width types (`u1`..`u64`, `i8`..`i64`), `State` / `Array`, C99/LLVM `RefModel`, reactive `@bfm` slaves, stackless `@sequencer` coroutines, assertions, coverage, anti-vacuity reports, and `rtljet.stdlib` protocol BFMs (**APB3/4**, **AXI4-Lite**, **AXI4-Stream**, **SRAM**, **FIFO Scoreboard**).
-- **Zero Python dependencies & managed EDA toolchain**: `dependencies = []` (pure Python + `ctypes` CUDA Driver API); `rtljet toolchain install` provisions SHA-256-verified Yosys (`read_slang`), Verilator, LLVM 21 (+ MSYS2 UCRT64 on Windows) in user space without admin rights or `PATH` edits.
-- **Deterministic debug & triage (`rtljet.repro`)**: 0-Diff GPU-vs-Verilator parity, `.tape` v2 pin captures, VCD/FST waveform replay (`repro`), cross-RTL differential checking (`diff`), and Delta Debugging minimization (`minimize`).
-- **Declarative plugin architecture (`rtljet.plugins`)**: Extend compilation and result pipelines via `RTLJetPlugin` / `entry_points` / `rtljet.toml`, backed by reusable `Bench.compile()` handles, read-only `runtime_params`, and `record_metric` counters.
+- **Python testbenches, compiled to native code (`rtljet.verify`)**: Write golden models (`@kernel`), slave BFMs (`@bfm`), and coroutines (`@sequencer`) in Python; RTLJet compiles them into LLVM IR with no runtime callbacks, and bundles APB3/4, AXI4-Lite, AXI4-Stream, SRAM, and FIFO scoreboard components in `rtljet.stdlib`.
+- **Zero Python dependencies & managed EDA toolchain**: Pure Python + `ctypes` CUDA Driver API (`dependencies = []`). `rtljet toolchain install` caches SHA-256-verified Yosys (`read_slang`), Verilator, and LLVM 21 (+ MSYS2 UCRT64 on Windows) in user space without sudo or `PATH` edits.
+- **Bit-exact waveform debug (`rtljet.repro`)**: 0-Diff GPU-vs-Verilator parity, `.tape` v2 pin captures, VCD/FST replay (`repro`), cross-RTL diffing (`diff`), and Delta Debugging trace minimization (`minimize`).
+- **Extensible pipeline (`rtljet.plugins`)**: Compile once with `Bench.compile()`, sweep `runtime_params` with `record_metric` counters, or attach plugins via `RTLJetPlugin` and `rtljet.toml`.
 
 ## Quick Start
 
@@ -38,7 +38,7 @@ pip install rtljet
 rtljet benchmark
 ```
 
-When run outside a project directory, `rtljet benchmark` automatically provisions the verified user-space EDA + LLVM toolchain on first run (cached in `~/.cache/rtljet/toolchain`), verifies **0-Diff bit-exact parity** against Verilator, and benchmarks the built-in showcase suite (`viterbi`, `dma-ctrl`, `cipher`) across CPU (1T & all-T) and GPU (falling back to CPU-only if no CUDA GPU is present). For explicit or air-gapped setup, run `rtljet toolchain install` (or `--from-archive <file> --sha256 <hex>`) and `rtljet info`.
+Run `rtljet benchmark` outside a project directory and it handles three steps: installs the SHA-256-verified toolchain to `~/.cache/rtljet/toolchain` (first run only), verifies bit-exact parity against Verilator, and benchmarks three built-in workloads (`viterbi`, `dma-ctrl`, `cipher`) on CPU and GPU. No CUDA GPU? It falls back to CPU-only. For air-gapped hosts, run `rtljet toolchain install --from-archive <file> --sha256 <hex>` and `rtljet info`.
 
 <p align="center">
   <a href="https://docs.rtljet.com/benchmarks">
@@ -63,7 +63,7 @@ cd viterbi_demo
 # Run the default profile in rtljet.toml (or pass --profile cpu / --profile gpu)
 rtljet run
 
-# Pre-check clocks, resets & simulatability on your own RTL filelists
+# Check clocks, resets, and whether the design fits the supported subset
 rtljet inspect -F rtl/design.f --top dut_top --frontend slang
 ```
 
@@ -72,7 +72,7 @@ rtljet inspect -F rtl/design.f --top dut_top --frontend slang
 `@kernel` compiles a statically typed Python function (`State` + fixed-width `u1`..`u64`) at **build time** into bare-metal LLVM IR fused directly into the GPU kernel and Verilator CPU binary—zero runtime Python or VPI overhead. `Bench` binds your RTL, streams, `@kernel` golden models, and assertions into one runnable plan:
 
 ```python
-from rtljet.verify import Bench, RandomWords, State, kernel, u1, u64
+from rtljet import Bench, RandomWords, State, kernel, u1, u64
 
 
 # 1. Define persistent golden-model state (auto-reset to 0 before each run)
@@ -128,8 +128,8 @@ tb.assert_always(
     "(prev(in_valid) && !prev(in_ready)) -> (in_valid && in_data == prev(in_data))",
 )
 
-# 6. Run 65,536 parallel seeds on GPU; replay any failure on Verilator -> VCD
-res = tb.run(instances=65536, frames=16, seed=2026)
+# 6. Run 65,536 parallel instances on GPU; replay any failure on Verilator -> VCD
+res = tb.run(instances=65536, cycles=512, seed=2026)
 if not res.passed:
     res.first_fail.repro("fail_crc64.vcd", extra_cycles=16)
 ```
@@ -142,7 +142,7 @@ if not res.passed:
 
 ## Documentation
 
-Full guides, 7-GPU benchmarks, stability contracts, and language specs live at **[docs.rtljet.com](https://docs.rtljet.com)** ([简体中文](https://docs.rtljet.com/zh/)).
+Full guides, runnable examples ([`examples/`](https://github.com/rtljet/rtljet/tree/main/examples)), 7-GPU benchmarks, stability contracts, and language specs live at **[docs.rtljet.com](https://docs.rtljet.com)**.
 
 ## Development
 

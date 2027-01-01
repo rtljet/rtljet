@@ -243,11 +243,20 @@ def test_discover_yosys_slang_timeout_unversioned_and_yosys_plugin_path_cache(
         "ERROR: Can't load module `slang': /opt/plugins/slang.so: undefined symbol: _ZN5Yosys4PassE", "slang", "Yosys 0.52"
     )
 
-    # Invalid / deferred 'auto' frontend
+    # 'auto' resolves plain .v -> yosys (without invoking slang) and .sv -> slang when available; invalid fails
     src = tmp_path / "t.v"
     src.write_text("module t(output wire y); assign y = 1'b0; endmodule\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="RTLJ_FRONTEND_INVALID"):
-        synthesize_design([src], "t", tmp_path / "out", frontend="auto")
+    res_auto_v = synthesize_design([src], "t", tmp_path / "out_v", frontend="auto")
+    assert res_auto_v.recipe.frontend_used == "yosys"
+    if discover_yosys_slang().available:
+        sv_src = tmp_path / "t_sv.sv"
+        sv_src.write_text(
+            "package p_auto; typedef struct packed { logic [3:0] a; } s_t; endpackage\n"
+            "module t_sv(input logic [3:0] x, output logic [3:0] y); import p_auto::*; s_t v; assign v.a = x; assign y = v.a; endmodule\n",
+            encoding="utf-8",
+        )
+        res_auto_sv = synthesize_design([sv_src], "t_sv", tmp_path / "out_sv", frontend="auto")
+        assert res_auto_sv.recipe.frontend_used == "slang"
     with pytest.raises(ValueError, match="RTLJ_FRONTEND_INVALID"):
         synthesize_design([src], "t", tmp_path / "out", frontend="bogus")
 
