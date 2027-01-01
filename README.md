@@ -61,14 +61,15 @@ When run outside a project directory, `rtljet benchmark` automatically provision
 ### 2. Scaffold a Project, Run Profiles & Inspect RTL
 
 ```bash
-# Scaffold a runnable example (`rtljet init --list` for all templates)
-rtljet init viterbi_demo -e viterbi
+# Scaffold: rtljet init <dir> [-e/--example NAME | -t/--template NAME]
+# Run `rtljet init --list` to see all built-in examples & templates
+rtljet init viterbi_demo --example viterbi
+cd viterbi_demo
 
-# Run local Verilator CPU + VCD waveform, or full-scale GPU from rtljet.toml
-rtljet run --profile cpu
-rtljet run --profile gpu
+# Run the default profile in rtljet.toml (or pass --profile cpu / --profile gpu)
+rtljet run
 
-# Pre-check clocks, resets & simulatability on existing RTL filelists
+# Pre-check clocks, resets & simulatability on your own RTL filelists
 rtljet inspect -F rtl/design.f --top dut_top --frontend slang
 ```
 
