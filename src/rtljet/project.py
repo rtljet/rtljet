@@ -13,6 +13,7 @@ Supports:
 
 from __future__ import annotations
 
+import datetime as _dt
 import difflib
 import importlib.util
 import inspect
@@ -22,6 +23,7 @@ import platform
 import re
 import secrets
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -30,11 +32,11 @@ import urllib.error
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, TextIO
+from typing import Any, Mapping, Sequence, TextIO
 
 from rtljet.compiler import compile_design
 from rtljet.plugins import load_plugins_from_names
-from rtljet.runtime.cuda import MIN_SUPPORTED_SM_MAJOR, CudaContext, detect_gpu
+from rtljet.runtime.cuda import MIN_SUPPORTED_SM_MAJOR, CudaContext, CudaDeviceInfo, detect_gpu
 from rtljet.runtime.runner import RunResult, run_batch
 from rtljet.toolchain import (
     ToolchainError,
@@ -48,7 +50,9 @@ from rtljet.toolchain import (
     _url_scheme,
     _urlopen_http,
     _validate_sha256_hex,
+    find_tool,
     find_verilator,
+    install_toolchain,
 )
 from rtljet.verify.bench import Bench, BenchResult
 
@@ -3977,8 +3981,301 @@ def benchmark_project(
     )
 
 
+DEFAULT_BENCHMARK_SUITE_CASES: tuple[str, ...] = ("viterbi", "dma-ctrl", "cipher")
+
+
+def _suite_slugify(text: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", text.strip()).strip("_")
+    return s or "host"
+
+
+def _suite_next_pow2(n: int) -> int:
+    v = 1
+    while v < n:
+        v <<= 1
+    return v
+
+
+def _suite_saturated_config(case_name: str, gpu: CudaDeviceInfo) -> tuple[int, int | None]:
+    """Choose SM-saturated ``(gpu_instances, cycles_override)`` for built-in suite cases."""
+    sm = max(1, gpu.sm_count)
+    if case_name == "viterbi":
+        inst = min(524_288, max(65_536, _suite_next_pow2(sm * 2048)))
+        cyc = 2000 if sm >= 80 else 1000
+        return inst, cyc
+    if case_name == "dma-ctrl":
+        inst = min(262_144, max(16_384, _suite_next_pow2(sm * 1024)))
+        return inst, 384
+    if case_name == "cipher":
+        inst = min(1_048_576, max(65_536, _suite_next_pow2(sm * 4096)))
+        return inst, 2000
+    return min(262_144, max(16_384, _suite_next_pow2(sm * 1024))), None
+
+
+def _ensure_benchmark_toolchain(
+    *,
+    auto_install: bool,
+    show_progress: bool,
+    stream: TextIO | None = None,
+) -> bool:
+    """Ensure required EDA + LLVM tools exist; auto-install managed toolchain if enabled."""
+    req = ["yosys", "verilator", "opt", "llc", "llvm-link", "clang"]
+    if sys.platform == "win32":
+        req.extend(["g++", "make"])
+    missing = [t for t in req if find_tool(t) is None]
+    if not missing:
+        return False
+    if not auto_install:
+        raise ProjectError(
+            f"RTLJ_BENCHMARK_TOOLCHAIN_MISSING: missing required tools: {', '.join(missing)}. "
+            "Run `rtljet toolchain install` (or omit --no-auto-install) to provision the managed toolchain."
+        )
+    out = stream if stream is not None else sys.stderr
+    print(
+        f"[rtljet] Missing EDA tools ({', '.join(missing)}); "
+        "installing verified user-space toolchain (one-time, cached in ~/.cache/rtljet/toolchain)...",
+        file=out,
+        flush=True,
+    )
+    try:
+        install_toolchain(show_progress=show_progress, progress_stream=out)
+    except (ToolchainError, OSError) as exc:
+        raise ProjectError(
+            f"RTLJ_BENCHMARK_TOOLCHAIN_INSTALL_FAILED: automatic toolchain installation failed: {exc}\n"
+            "For offline/air-gapped hosts, run: rtljet toolchain install --from-archive <archive> --sha256 <hex>"
+        ) from exc
+    return True
+
+
+def _measure_suite_gpu_median(
+    proj_dir: Path,
+    *,
+    gpu_instances: int,
+    cycles: int | None,
+    mode: str | None,
+    arch: str | None,
+    block_size: int | None,
+    max_registers: int | str | None,
+    max_registers_override: bool,
+    device_id: int | None,
+    repeats: int,
+    out_dir: Path,
+) -> dict[str, Any]:
+    samples: list[dict[str, Any]] = []
+    for _ in range(max(1, repeats)):
+        res = benchmark_project(
+            proj_dir,
+            gpu_instances=gpu_instances,
+            cpu_instances=16,
+            cycles=cycles,
+            cpu_threads=1,
+            mode=mode,
+            arch=arch,
+            block_size=block_size,
+            max_registers=max_registers,
+            max_registers_override=max_registers_override,
+            device_id=device_id,
+            skip_parity=True,
+            out_dir=out_dir,
+        )
+        assert res.gpu is not None
+        samples.append(res.gpu.to_dict())
+
+    rates = [float(s["gcycles_per_sec"]) for s in samples]
+    times = [float(s["elapsed_ms"]) for s in samples]
+    out = dict(samples[0])
+    out["gcycles_per_sec"] = statistics.median(rates)
+    out["mcycles_per_sec"] = out["gcycles_per_sec"] * 1e3
+    out["elapsed_ms"] = statistics.median(times)
+    out["repeats"] = len(samples)
+    out["all_gcycles_per_sec"] = [round(r, 4) for r in rates]
+    out["min_gcycles_per_sec"] = min(rates)
+    out["max_gcycles_per_sec"] = max(rates)
+    return out
+
+
+def benchmark_suite(
+    *,
+    cases: Sequence[str] | None = None,
+    tag: str | None = None,
+    gpu_instances: int | None = None,
+    cpu_instances: int | None = None,
+    cycles: int | None = None,
+    seed: int | None = None,
+    cpu_threads: int | None = None,
+    mode: str | None = None,
+    arch: str | None = None,
+    block_size: int | None = None,
+    max_registers: int | str | None = "auto",
+    max_registers_override: bool = False,
+    device_id: int | None = None,
+    parity_instances: int | None = None,
+    parity_cycles: int | None = None,
+    skip_parity: bool = False,
+    cpu_only: bool = False,
+    repeats: int = 3,
+    auto_install_toolchain: bool = True,
+    show_progress: bool = True,
+    out_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run the zero-config built-in showcase benchmark suite (``viterbi``, ``dma-ctrl``, ``cipher``).
+
+    Returns a ``schema_version: 1`` dictionary directly compatible with
+    ``benchmarks/hardware_matrix.py --merge``.
+    """
+    from rtljet import __version__ as rtljet_version
+
+    selected_cases = tuple(cases) if cases is not None else DEFAULT_BENCHMARK_SUITE_CASES
+    if not selected_cases:
+        raise ProjectError("RTLJ_BENCHMARK_INVALID_ARGS: --cases must specify at least one showcase case")
+    valid_cases = {name for name, _ in list_builtin_examples()}
+    unknown = [c for c in selected_cases if c not in valid_cases]
+    if unknown:
+        raise ProjectError(
+            f"RTLJ_BENCHMARK_INVALID_ARGS: unknown showcase case(s) {unknown!r} "
+            f"(available: {sorted(valid_cases)})"
+        )
+    if repeats <= 0:
+        raise ProjectError("RTLJ_BENCHMARK_INVALID_ARGS: --repeats must be > 0")
+
+    _ensure_benchmark_toolchain(auto_install=auto_install_toolchain, show_progress=show_progress)
+
+    host_cpu = detect_cpu()
+    eff_device = 0 if device_id is None else device_id
+    raw_gpu = None if cpu_only else detect_gpu(eff_device)
+    fallback_note: str | None = None
+    if raw_gpu is not None and raw_gpu.sm_major < MIN_SUPPORTED_SM_MAJOR:
+        fallback_note = (
+            f"Detected GPU {raw_gpu.name} ({raw_gpu.arch}) is below sm_{MIN_SUPPORTED_SM_MAJOR}0; "
+            "running Verilator CPU-only suite."
+        )
+        raw_gpu = None
+    elif not cpu_only and raw_gpu is None:
+        fallback_note = "No NVIDIA CUDA GPU detected; running Verilator CPU-only suite."
+
+    effective_cpu_only = bool(cpu_only or raw_gpu is None)
+    default_tag = raw_gpu.name if raw_gpu is not None else (host_cpu.name if host_cpu is not None else platform.node())
+    eff_tag = tag or _suite_slugify(default_tag)
+
+    gpu_dict: dict[str, Any] | None = None
+    if raw_gpu is not None:
+        gpu_dict = {
+            "device_id": raw_gpu.device_id,
+            "name": raw_gpu.name,
+            "arch": raw_gpu.arch,
+            "sm_count": raw_gpu.sm_count,
+            "l2_cache_mb": round(raw_gpu.l2_cache_bytes / (1024 * 1024), 2) if raw_gpu.l2_cache_bytes else 0.0,
+            "total_mem_gb": round(raw_gpu.total_mem_bytes / (1024**3), 2) if raw_gpu.total_mem_bytes else 0.0,
+            "driver_cuda_version": raw_gpu.driver_cuda_version,
+        }
+
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "suite": True,
+        "tag": eff_tag,
+        "timestamp_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "rtljet_version": rtljet_version,
+        "python_version": platform.python_version(),
+        "platform": f"{platform.system()} {platform.machine()}",
+        "cocotb_version": None,
+        "verilator_version": None,
+        "fallback_note": fallback_note,
+        "cpu": host_cpu.to_dict() if host_cpu is not None else None,
+        "gpu": gpu_dict,
+        "cases": {},
+    }
+
+    def _run_cases_in(root: Path) -> None:
+        for cname in selected_cases:
+            proj_dir = root / cname
+            case_out = proj_dir / "build" / "benchmark"
+            init_project(proj_dir, template=cname, force=True)
+            base_res = benchmark_project(
+                proj_dir,
+                gpu_instances=gpu_instances,
+                cpu_instances=cpu_instances,
+                cycles=cycles,
+                seed=seed,
+                cpu_threads=cpu_threads,
+                mode=mode,
+                arch=arch,
+                block_size=block_size,
+                max_registers=max_registers,
+                max_registers_override=max_registers_override,
+                device_id=device_id,
+                parity_instances=parity_instances,
+                parity_cycles=parity_cycles,
+                skip_parity=skip_parity,
+                cpu_only=effective_cpu_only,
+                out_dir=case_out,
+            )
+            if report["verilator_version"] is None and base_res.verilator_version:
+                report["verilator_version"] = base_res.verilator_version
+
+            case_entry: dict[str, Any] = {
+                "module": base_res.module,
+                "parity_checked": base_res.parity_checked,
+                "parity_passed": base_res.parity_passed,
+                "cpu_compile_s": base_res.cpu_compile_s,
+                "gpu_compile_s": base_res.gpu_compile_s,
+                "cpu_1t": base_res.cpu_1t.to_dict(),
+                "cpu_mt": base_res.cpu_mt.to_dict() if base_res.cpu_mt is not None else None,
+                "gpu_default": base_res.gpu.to_dict() if base_res.gpu is not None else None,
+                "gpu_saturated": None,
+                "cocotb": None,
+            }
+
+            if not effective_cpu_only and raw_gpu is not None and base_res.gpu is not None:
+                if repeats > 1:
+                    case_entry["gpu_default"] = _measure_suite_gpu_median(
+                        proj_dir,
+                        gpu_instances=base_res.gpu.instances,
+                        cycles=base_res.cycles,
+                        mode=mode,
+                        arch=arch,
+                        block_size=block_size,
+                        max_registers=max_registers,
+                        max_registers_override=max_registers_override,
+                        device_id=device_id,
+                        repeats=repeats,
+                        out_dir=case_out,
+                    )
+                if gpu_instances is None:
+                    sat_inst, sat_cyc = _suite_saturated_config(cname, raw_gpu)
+                    eff_sat_cyc = cycles if cycles is not None else sat_cyc
+                    if sat_inst != base_res.gpu.instances or (eff_sat_cyc is not None and eff_sat_cyc != base_res.cycles):
+                        case_entry["gpu_saturated"] = _measure_suite_gpu_median(
+                            proj_dir,
+                            gpu_instances=sat_inst,
+                            cycles=eff_sat_cyc,
+                            mode=mode,
+                            arch=arch,
+                            block_size=block_size,
+                            max_registers=max_registers,
+                            max_registers_override=max_registers_override,
+                            device_id=device_id,
+                            repeats=repeats,
+                            out_dir=case_out,
+                        )
+                    else:
+                        case_entry["gpu_saturated"] = dict(case_entry["gpu_default"])
+
+            report["cases"][cname] = case_entry
+
+    if out_dir is not None:
+        root_p = Path(out_dir).expanduser().resolve()
+        root_p.mkdir(parents=True, exist_ok=True)
+        _run_cases_in(root_p)
+    else:
+        with tempfile.TemporaryDirectory(prefix="rtljet_bench_suite_") as td:
+            _run_cases_in(Path(td))
+
+    return report
+
+
 __all__ = [
     "BUILTIN_TEMPLATES",
+    "DEFAULT_BENCHMARK_SUITE_CASES",
     "DEFAULT_TEMPLATE_NAME",
     "PROJECT_CONFIG_FILENAME",
     "PROJECT_TOML_BENCHMARK_KEYS",
@@ -3998,6 +4295,7 @@ __all__ = [
     "ProjectRunResult",
     "TemplateSpec",
     "benchmark_project",
+    "benchmark_suite",
     "detect_cpu",
     "init_project",
     "list_builtin_examples",

@@ -29,35 +29,29 @@
 
 ## Quick Start
 
-### 1. Install
+### 1. Run the 2-Line GPU vs Verilator Benchmark
 
 ```bash
 pip install rtljet
-rtljet toolchain install
-rtljet info
-```
-
-### 2. Run a 3-Line GPU vs Verilator Benchmark
-
-```bash
-rtljet init viterbi_demo -e viterbi
-cd viterbi_demo
 rtljet benchmark
 ```
 
-`rtljet benchmark` verifies **0-Diff bit-exact parity** against Verilator first, separates compile from simulation time, and reports side-by-side CPU & GPU throughput:
+When run outside a project directory, `rtljet benchmark` automatically provisions the verified user-space EDA + LLVM toolchain on first run (cached in `~/.cache/rtljet/toolchain`), verifies **0-Diff bit-exact parity** against Verilator, and benchmarks the built-in showcase suite (`viterbi`, `dma-ctrl`, `cipher`) across CPU (1T & all-T) and GPU (falling back to CPU-only if no CUDA GPU is present). For explicit or air-gapped setup, run `rtljet toolchain install` (or `--from-archive <file> --sha256 <hex>`) and `rtljet info`.
 
-| Benchmark (0-Diff) | `Verilator + cocotb` (1T) | `RTLJet CPU` (12T) | `RTLJet GPU` (RTX 4060 Ti) |
-| :--- | ---: | ---: | ---: |
-| **`viterbi`** *(K=4 FEC, 65k inst)* | `58.0 kcyc/s` | `21.76 Mcyc/s` *(375×)* | **`16.26 Gcyc/s`** *(280,276× / 747× vs 12T)* |
-| **`dma-ctrl`** *(APB3+SRAM, 16k inst)* | `28.8 kcyc/s` | `43.71 Mcyc/s` *(1,518×)* | **`4.99 Gcyc/s`** *(173,264× / 114× vs 12T)* |
+| Benchmark (`0-Diff`) | `Verilator + cocotb` (1T) | `RTLJet CPU` (`Xeon 8470Q` 25T) | `RTLJet GPU` (`RTX 4060 Ti`) | `RTLJet GPU` (`RTX 5090`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`viterbi`** *(word, K=4 FEC)* | `52.6 kcyc/s` | `66.24 Mcyc/s` *(1,259×)* | `17.52 Gcyc/s` *(264×)* | **`96.37 Gcyc/s`** *(1,455×)* |
+| **`dma-ctrl`** *(word, APB3+SRAM)* | `26.6 kcyc/s` | `104.84 Mcyc/s` *(3,938×)* | `7.72 Gcyc/s` *(74×)* | **`29.06 Gcyc/s`** *(277×)* |
+| **`cipher`** *(bitsliced, 64b ARX)* | `42.1 kcyc/s` | `131.16 Mcyc/s` *(3,116×)* | `34.78 Gcyc/s` *(265×)* | **`111.83 Gcyc/s`** *(853×)* |
 
-*Measured on Ryzen 5 2600X (6C/12T) + RTX 4060 Ti 16 GB, Verilator 5.032, `cocotb` 2.1.0 (pure simulation time; reproduce via `rtljet benchmark` or `python benchmarks/cocotb_vs_rtljet.py`).*
+*Pure simulation throughput (compile excluded) on `rtljet 0.1.0b3` (Verilator 5.055): `Xeon Platinum 8470Q` (25T) & `RTX 5090` (`sm_120`, 524k/262k/1M inst); `RTX 4060 Ti` (`sm_89`, 131k/65k/262k inst) & `cocotb 2.1.0` (Ryzen 5 2600X). Also verified on `A100 40GB` (`30.80` / `9.23` / `74.85 Gcyc/s`), `L4` (`23.18` / `10.28` / `35.47 Gcyc/s`), `RTX 3070 Laptop` (`12.58` / `5.61` / `26.93 Gcyc/s`), `T4` (`6.41` / `1.50` / `12.05 Gcyc/s`), and `GTX 1060 6GB` (`3.43` / `0.65` / `10.62 Gcyc/s`). GPU speedups are relative to 25T `Xeon 8470Q`; `RTLJet CPU` speedups are relative to `cocotb`.*
 
-### 3. Explore Templates, Profiles & RTL Inspection
+> **Backends & fair comparison**: `word` runs 1 full-featured RTL + `@bfm`/`@sequencer` instance per GPU thread; `bitsliced` packs 32 independent 1-bit instances per 32-bit register via `lop3.b32` for pure datapath/crypto cores. `cocotb` and `Verilator` optimize for different architectural trade-offs—`cocotb` offers full dynamic Python + VPI flexibility across simulators (incurring per-cycle VPI/GIL boundary overhead), and `Verilator` excels at general-purpose CPU simulation (RTLJet uses Verilator as its own bit-exact CPU and waveform backend). RTLJet trades dynamic Python, 4-state, and multi-clock generality for static compilation and massive SIMT batch parallelism.
+
+### 2. Scaffold a Project, Run Profiles & Inspect RTL
 
 ```bash
-rtljet init --list                                             # built-in examples (viterbi, cipher, dma-ctrl) & templates
+rtljet init viterbi_demo -e viterbi                            # scaffold a runnable example (or `rtljet init --list`)
 rtljet run --profile cpu                                       # local Verilator CPU + VCD waveform (no GPU needed)
 rtljet run --profile gpu                                       # full-scale GPU verification from rtljet.toml
 rtljet inspect -F rtl/design.f --top dut_top --frontend slang  # pre-check clocks, resets & simulatability
