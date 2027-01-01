@@ -1239,9 +1239,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_inspect.add_argument(
         "--frontend",
-        choices=["yosys", "slang"],
-        default="yosys",
-        help="RTL synthesis frontend (default: yosys; use slang for SystemVerilog-2012/2017)",
+        choices=["auto", "yosys", "slang"],
+        default="auto",
+        help="RTL synthesis frontend (default: auto; prefers slang for .sv/SV-2012+ when available)",
     )
     p_inspect.add_argument("--no-synthesis-define", action="store_true", help="Do not implicitly define SYNTHESIS")
     p_inspect.add_argument("--ignore-assertions", action="store_true", help="Ignore RTL assertions during synthesis")
@@ -1296,9 +1296,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_compile.add_argument(
         "--frontend",
-        choices=["yosys", "slang"],
-        default="yosys",
-        help="RTL synthesis frontend (default: yosys; use slang for SystemVerilog-2012/2017)",
+        choices=["auto", "yosys", "slang"],
+        default="auto",
+        help="RTL synthesis frontend (default: auto; prefers slang for .sv/SV-2012+ when available)",
     )
     p_compile.add_argument("--no-synthesis-define", action="store_true", help="Do not implicitly define SYNTHESIS")
     p_compile.add_argument("--ignore-assertions", action="store_true", help="Ignore RTL assertions during synthesis")

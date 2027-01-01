@@ -656,7 +656,7 @@ def compile_design(
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
-    frontend: str = "yosys",
+    frontend: str = "auto",
     synthesis_define: bool = True,
     ignore_assertions: bool = False,
     clock_port: str | None = None,

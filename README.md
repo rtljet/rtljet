@@ -72,7 +72,7 @@ rtljet inspect -F rtl/design.f --top dut_top --frontend slang
 `@kernel` compiles a statically typed Python function (`State` + fixed-width `u1`..`u64`) at **build time** into bare-metal LLVM IR fused directly into the GPU kernel and Verilator CPU binary—zero runtime Python or VPI overhead. `Bench` binds your RTL, streams, `@kernel` golden models, and assertions into one runnable plan:
 
 ```python
-from rtljet.verify import Bench, RandomWords, State, kernel, u1, u64
+from rtljet import Bench, RandomWords, State, kernel, u1, u64
 
 
 # 1. Define persistent golden-model state (auto-reset to 0 before each run)
@@ -129,7 +129,7 @@ tb.assert_always(
 )
 
 # 6. Run 65,536 parallel instances on GPU; replay any failure on Verilator -> VCD
-res = tb.run(instances=65536, frames=16, seed=2026)
+res = tb.run(instances=65536, cycles=512, seed=2026)
 if not res.passed:
     res.first_fail.repro("fail_crc64.vcd", extra_cycles=16)
 ```

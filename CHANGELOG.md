@@ -5,6 +5,15 @@ All notable changes to `rtljet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2027-01-01
+
+### Added
+- **Smart Default `frontend="auto"` (`yosys.py`, `inspect.py`, `nvptx.py`, `bench.py`, `cli.py`, `project.py`)**: Enabled `frontend="auto"` as the default across `Bench`, `compile`, `inspect_design`, `rtljet.toml`, and `rtljet inspect/compile --frontend`. Plain `.v` and basic `.sv` files stay on zero-overhead native Yosys, while SystemVerilog-2012/2017 constructs (`package`, `import`, `interface`, `modport`, `typedef struct/enum/union`, `struct packed`, `unique/priority case`) or native Yosys syntax failures automatically route to `read_slang` when available.
+- **Expanded Top-Level Exports (`rtljet.__all__`: 35 → 39)**: Added `InputConstraint`, `RandomBits`, `RandomWords`, and `record_metric` to top-level `rtljet` so testbenches can import all common verification primitives from `rtljet` directly.
+
+### Changed
+- **Examples & Documentation (`README.md`, `examples/02_crc64_stream`)**: Added graceful no-GPU `inspect_design` fallback and clear documentation for `examples/02_crc64_stream`, removed the paused `/zh/` link from `README.md`, tightened prose, and unified introductory `Bench.run()` examples on `cycles=512`.
+
 ## [0.1.2] - 2027-01-01
 
 ### Fixed

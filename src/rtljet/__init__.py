@@ -13,6 +13,8 @@ from rtljet.verify import (
     ActorModel,
     Array,
     Bench,
+    RandomBits,
+    RandomWords,
     RefModel,
     State,
     await_until,
@@ -25,6 +27,7 @@ from rtljet.verify import (
     i32,
     i64,
     kernel,
+    record_metric,
     seq_helper,
     sequencer,
     tick,
@@ -35,7 +38,7 @@ from rtljet.verify import (
     u64,
 )
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 
 def compile(
@@ -50,7 +53,7 @@ def compile(
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
-    frontend: str = "yosys",
+    frontend: str = "auto",
     synthesis_define: bool = True,
     ignore_assertions: bool = False,
     clock_port: str | None = None,
@@ -104,6 +107,9 @@ __all__ = [
     "ActorModel",
     "Array",
     "Bench",
+    "InputConstraint",
+    "RandomBits",
+    "RandomWords",
     "RefModel",
     "State",
     "__version__",
@@ -122,6 +128,7 @@ __all__ = [
     "i8",
     "inspect_design",
     "kernel",
+    "record_metric",
     "repro",
     "run",
     "runtime",
