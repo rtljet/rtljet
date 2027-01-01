@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/rtljet/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rtljet?include_prereleases"></a>
-  <a href="https://docs.rtljet.com"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.rtljet.com-2563EB"></a>
+  <a href="https://rtljet.com"><img alt="Docs" src="https://img.shields.io/badge/docs-rtljet.com-2563EB"></a>
   <a href="https://github.com/rtljet/rtljet/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rtljet/rtljet/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://pypi.org/project/rtljet/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"></a>
   <a href="#platform--scope"><img alt="Platforms" src="https://img.shields.io/badge/platform-linux--x64%20%7C%20win--x64-lightgrey"></a>
@@ -116,7 +116,7 @@ if not res.passed:
 
 ## Documentation, Specifications & Development
 
-- **[Documentation Site (docs.rtljet.com)](https://docs.rtljet.com)** — Quick Start, Core Concepts, 7-GPU Benchmarks, Architecture, and `cocotb`/`Verilator` Migration Guides ([简体中文](https://docs.rtljet.com/zh/)).
+- **[Documentation & Benchmarks (rtljet.com)](https://rtljet.com)** — Quick Start, Core Concepts, 7-GPU Benchmarks, Architecture, and `cocotb`/`Verilator` Migration Guides ([简体中文](https://rtljet.com/zh/)).
 - **[Stability & Compatibility Contract](https://github.com/rtljet/rtljet/blob/main/docs/stability-contract.md)** — Tiered compatibility guarantees for CLI, `rtljet.toml`, Python APIs, `rtljet.plugins`, Actor C-ABI, and `.tape v2` (enforced in CI).
 - **[RTLJet Verify Language & Semantics Spec](https://github.com/rtljet/rtljet/blob/main/docs/verify-spec.md)** — Authoritative specification of types, `@kernel`/`@bfm`/`@sequencer` syntax, expression DSL, Moore semantics, and `RTLJ_*` diagnostic codes.
 

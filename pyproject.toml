@@ -40,8 +40,8 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/rtljet/rtljet"
-Documentation = "https://docs.rtljet.com"
+Homepage = "https://rtljet.com"
+Documentation = "https://rtljet.com"
 Repository = "https://github.com/rtljet/rtljet"
 Issues = "https://github.com/rtljet/rtljet/issues"
 
