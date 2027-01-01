@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/rtljet/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rtljet?include_prereleases"></a>
+  <a href="https://pypi.org/project/rtljet/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rtljet"></a>
   <a href="https://rtljet.com"><img alt="Docs" src="https://img.shields.io/badge/docs-rtljet.com-2563EB"></a>
   <a href="https://github.com/rtljet/rtljet/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rtljet/rtljet/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://pypi.org/project/rtljet/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"></a>
