@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added real-time `stderr` progress reporting to `rtljet benchmark` (both built-in suite mode and single-project mode), suppressed automatically when `--json` is passed.
 
 ### Fixed
+- **Windows Toolchain Activation Resilience (`toolchain.py`)**: Added retry backoff (`_promote_staged_dir`) and a `shutil.copytree` fallback when promoting the staged toolchain directory on Windows encounters transient `[WinError 5]` / `[WinError 32]` locks held by Windows Defender, antivirus scanners, or Search Indexer immediately after staging verification.
 - **Symmetric CPU/GPU Benchmark Timing (`cpu_runner.py`, `repro/verilator.py`, `project.py`)**: Instrumented both Verilator C++ harnesses (`Bench` CPU mode and raw-RTL CPU mode) with in-process `std::chrono::steady_clock` timing around the worker simulation loop only (`sim_elapsed_ms`), excluding OS process startup (`CreateProcess` / `fork+exec`), pre-allocation, and result-file I/O so CPU timings match GPU's pure kernel execution timing methodology.
 
 ### Changed

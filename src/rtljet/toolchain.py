@@ -1379,6 +1379,72 @@ def _write_install_meta(
 # ---------------------------------------------------------------------------
 
 
+_RENAME_RETRY_DELAYS_S: tuple[float, ...] = (0.1, 0.2, 0.3, 0.5, 0.5, 0.8, 1.0, 1.0, 1.5, 2.0)
+
+
+def _is_transient_dir_lock_error(exc: OSError) -> bool:
+    """Return True for transient Windows antivirus/indexer directory-rename locks."""
+    if isinstance(exc, PermissionError):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    return winerr in (5, 32, 33)
+
+
+def _promote_staged_dir(
+    src: Path,
+    dst: Path,
+    *,
+    allow_copy_fallback: bool = False,
+    progress: _ProgressReporter | None = None,
+    retry_delays: tuple[float, ...] = _RENAME_RETRY_DELAYS_S,
+) -> None:
+    """Promote ``src`` to ``dst`` with retry backoff (and optional copy fallback) for Windows AV locks.
+
+    On Windows, running freshly extracted ``yosys.exe`` / ``verilator.exe`` during staging verification
+    frequently triggers real-time antivirus (e.g. Windows Defender) or Search Indexer scans that hold
+    brief read handles on files inside ``src``, causing ``os.replace(src, dst)`` to fail with
+    ``[WinError 5] Access is denied`` or ``[WinError 32] Sharing violation``.
+    """
+    last_exc: OSError | None = None
+    notified = False
+    total_attempts = 1 + len(retry_delays)
+    for attempt in range(total_attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if not _is_transient_dir_lock_error(exc):
+                raise
+            if attempt < len(retry_delays):
+                if not notified and attempt >= 1 and progress is not None:
+                    progress.note("Waiting for OS/antivirus file handle release before activating ...")
+                    notified = True
+                time.sleep(retry_delays[attempt])
+
+    if allow_copy_fallback and last_exc is not None:
+        if progress is not None:
+            progress.note("Directory rename still locked by OS/antivirus; activating via copy fallback ...")
+        if dst.exists() or dst.is_symlink():
+            if dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst, ignore_errors=True)
+            else:
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+        try:
+            shutil.copytree(src, dst, symlinks=True)
+            return
+        except OSError:
+            if dst.exists() and dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst, ignore_errors=True)
+            raise
+
+    assert last_exc is not None
+    raise last_exc
+
+
 def install_toolchain(
     *,
     version: str | None = None,
@@ -1603,8 +1669,13 @@ def install_toolchain(
         try:
             if final_dir.exists() or final_dir.is_symlink():
                 backup_dir = tc_root / f".backup_{eff_version}_{os.getpid()}_{secrets.token_hex(4)}"
-                os.replace(final_dir, backup_dir)
-            os.replace(normalized_root, final_dir)
+                _promote_staged_dir(final_dir, backup_dir, allow_copy_fallback=False, progress=reporter)
+            _promote_staged_dir(
+                normalized_root,
+                final_dir,
+                allow_copy_fallback=(sys.platform == "win32" or plat.startswith("windows-")),
+                progress=reporter,
+            )
             promoted = True
             current_link = _atomic_activate_symlink(tc_root, eff_version)
         except OSError as exc:
@@ -1620,7 +1691,7 @@ def install_toolchain(
                 and not (final_dir.exists() or final_dir.is_symlink())
             ):
                 try:
-                    os.replace(backup_dir, final_dir)
+                    _promote_staged_dir(backup_dir, final_dir, allow_copy_fallback=False, progress=None)
                 except OSError:
                     pass
             raise ToolchainError(
