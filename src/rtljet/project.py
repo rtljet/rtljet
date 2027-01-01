@@ -4185,8 +4185,34 @@ def benchmark_suite(
         "cases": {},
     }
 
+    def _fmt_rate_short(gcyc_s: float) -> str:
+        if gcyc_s >= 1.0:
+            return f"{gcyc_s:.2f} Gcyc/s"
+        if gcyc_s >= 1e-3:
+            return f"{gcyc_s * 1e3:.2f} Mcyc/s"
+        return f"{gcyc_s * 1e6:.1f} kcyc/s"
+
+    def _log_progress(msg: str) -> None:
+        if show_progress:
+            print(msg, file=sys.stderr, flush=True)
+
+    target_desc = f"{raw_gpu.name} ({raw_gpu.arch})" if raw_gpu is not None else "CPU-only (Verilator)"
+    _log_progress(
+        f"[rtljet] Running benchmark suite ({len(selected_cases)} case(s): "
+        f"{', '.join(selected_cases)}) on {target_desc}..."
+    )
+
     def _run_cases_in(root: Path) -> None:
-        for cname in selected_cases:
+        total_cases = len(selected_cases)
+        for idx, cname in enumerate(selected_cases, 1):
+            t_case = time.perf_counter()
+            if effective_cpu_only:
+                _log_progress(f"[rtljet] [{idx}/{total_cases}] {cname}: compiling Verilator CPU & timing...")
+            else:
+                parity_desc = "skipping parity" if skip_parity else "checking 0-Diff parity"
+                _log_progress(
+                    f"[rtljet] [{idx}/{total_cases}] {cname}: compiling CPU + GPU kernels & {parity_desc}..."
+                )
             proj_dir = root / cname
             case_out = proj_dir / "build" / "benchmark"
             init_project(proj_dir, template=cname, force=True)
@@ -4261,6 +4287,36 @@ def benchmark_suite(
                         case_entry["gpu_saturated"] = dict(case_entry["gpu_default"])
 
             report["cases"][cname] = case_entry
+            dt_case = time.perf_counter() - t_case
+            cm_side = case_entry.get("cpu_mt") or case_entry["cpu_1t"]
+            cm_rate = float(cm_side["gcycles_per_sec"])
+            gd_side = case_entry.get("gpu_default")
+            gs_side = case_entry.get("gpu_saturated")
+            best_g = (
+                gs_side
+                if (
+                    isinstance(gs_side, dict)
+                    and (not isinstance(gd_side, dict) or float(gs_side["gcycles_per_sec"]) >= float(gd_side["gcycles_per_sec"]))
+                )
+                else gd_side
+            )
+            if isinstance(best_g, dict):
+                g_rate = float(best_g["gcycles_per_sec"])
+                sp_txt = f", {g_rate / cm_rate:.1f}x vs CPU MT" if cm_rate > 0 else ""
+                par_txt = (
+                    ", 0-Diff PASS"
+                    if (base_res.parity_checked and base_res.parity_passed)
+                    else (", parity FAIL" if base_res.parity_checked else "")
+                )
+                _log_progress(
+                    f"[rtljet] [{idx}/{total_cases}] {cname}: done in {dt_case:.1f}s "
+                    f"({_fmt_rate_short(g_rate)}{sp_txt}{par_txt})"
+                )
+            else:
+                _log_progress(
+                    f"[rtljet] [{idx}/{total_cases}] {cname}: done in {dt_case:.1f}s "
+                    f"(CPU MT {_fmt_rate_short(cm_rate)})"
+                )
 
     if out_dir is not None:
         root_p = Path(out_dir).expanduser().resolve()

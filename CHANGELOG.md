@@ -5,6 +5,14 @@ All notable changes to `rtljet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2027-01-01
+
+### Added
+- Added real-time `stderr` progress reporting to `rtljet benchmark` (both built-in suite mode and single-project mode), suppressed automatically when `--json` is passed.
+
+### Changed
+- Translated bundled `docs/stability-contract.md` and `docs/verify-spec.md` to English as the primary public specifications (aligned with `https://docs.rtljet.com`).
+
 ## [0.1.0] - 2027-01-01
 
 First public release of RTLJet (`v0.1.0`), consolidating the zero-dependency Python verification engine, 3-backend NVPTX64 compiler, same-source Verilator CPU backend, standard protocol library (`rtljet.stdlib`), declarative plugin architecture (`rtljet.plugins`), cross-platform managed toolchain (Linux x64 & Windows x64), and CI-enforced stability contracts.
