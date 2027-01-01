@@ -35,7 +35,7 @@ from rtljet.verify import (
     u64,
 )
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 
 def compile(

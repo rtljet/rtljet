@@ -1183,3 +1183,115 @@ def test_promote_staged_dir_retries_transient_lock_and_falls_back_to_copy(
     tc_mod._promote_staged_dir(src2, dst2, allow_copy_fallback=True, retry_delays=(0.0, 0.0))
     assert (dst2 / "bin" / "verilator.exe").read_text(encoding="utf-8") == "vbin"
 
+
+def test_download_http_detects_truncation_resumes_range_and_restarts(tmp_path: Path) -> None:
+    import hashlib
+
+    import rtljet.toolchain as tc_mod
+
+    payload = (b"RTLJet-toolchain-payload-0123456789ABCDEF" * 4096)  # ~168 KiB
+    expected_sha = hashlib.sha256(payload).hexdigest().lower()
+    cut_point = len(payload) // 2
+    state = {"range_reqs": 0, "restart_reqs": 0, "always_cut_reqs": 0}
+
+    class _FlakyHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/resume":
+                state["range_reqs"] += 1
+                rng = self.headers.get("Range")
+                if rng is None:
+                    # Send full Content-Length, then drop connection halfway!
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("ETag", '"test-etag-1"')
+                    self.end_headers()
+                    self.wfile.write(payload[:cut_point])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                assert rng == f"bytes={cut_point}-"
+                assert self.headers.get("If-Range") == '"test-etag-1"'
+                rem = payload[cut_point:]
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(rem)))
+                self.send_header("Content-Range", f"bytes {cut_point}-{len(payload) - 1}/{len(payload)}")
+                self.end_headers()
+                self.wfile.write(rem)
+                return
+
+            if self.path == "/no-range":
+                state["restart_reqs"] += 1
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if state["restart_reqs"] == 1:
+                    self.wfile.write(payload[:cut_point])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.wfile.write(payload)
+                return
+
+            if self.path == "/always-cut":
+                state["always_cut_reqs"] += 1
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload[:cut_point])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FlakyHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. Premature EOF resumes via HTTP 206 Range and matches exact SHA-256
+        out1 = tmp_path / "resumed.zip"
+        got_sha1 = tc_mod._download_http_to(
+            f"http://127.0.0.1:{port}/resume",
+            out1,
+            timeout=5.0,
+            max_retries=2,
+            retry_delays=(0.0,),
+        )
+        assert got_sha1 == expected_sha
+        assert out1.read_bytes() == payload
+        assert state["range_reqs"] == 2
+
+        # 2. Server ignoring Range (200 OK) resets cleanly and completes full file
+        out2 = tmp_path / "restarted.zip"
+        got_sha2 = tc_mod._download_http_to(
+            f"http://127.0.0.1:{port}/no-range",
+            out2,
+            timeout=5.0,
+            max_retries=2,
+            retry_delays=(0.0,),
+        )
+        assert got_sha2 == expected_sha
+        assert out2.read_bytes() == payload
+        assert state["restart_reqs"] == 2
+
+        # 3. Persistent truncation raises DOWNLOAD_FAILED (not CHECKSUM_MISMATCH)
+        out3 = tmp_path / "cut.zip"
+        with pytest.raises(ToolchainError, match="RTLJ_TOOLCHAIN_DOWNLOAD_FAILED"):
+            tc_mod._download_http_to(
+                f"http://127.0.0.1:{port}/always-cut",
+                out3,
+                timeout=5.0,
+                max_retries=2,
+                retry_delays=(0.0,),
+            )
+        assert state["always_cut_reqs"] == 3
+    finally:
+        server.shutdown()
+        server.server_close()
+
+

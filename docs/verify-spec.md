@@ -2,7 +2,7 @@
 
 > **Applies to**: RTLJet `0.1.0+`  
 > **Audience**: Verification engineers, compiler maintainers, and AI Agents generating or reviewing `tb/bench.py`.  
-> **Role**: Authoritative specification of **`rtljet.verify` syntax, type rules, cycle-accurate execution order, backend capability boundaries, and diagnostic error codes**. Any Python construct not listed here is rejected fail-closed at compile time.
+> **Document Role**: Authoritative, CI-enforced specification of **`rtljet.verify` syntax, type rules, cycle-accurate execution order, backend capability boundaries, and diagnostic error codes** (any unlisted Python construct is rejected fail-closed). For daily symbol lookups see the CLI & Python API Reference; for a 1-page summary see the Verify Language Cheatsheet.
 
 ---
 

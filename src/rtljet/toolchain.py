@@ -305,14 +305,20 @@ def _is_http_url(s: str) -> bool:
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
 
 
+class _RedirectPolicyError(urllib.error.URLError):
+    """Non-retryable redirect security/malformed-URL rejection."""
+
+
 class _StrictHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Allow HTTP(S) redirects only; reject redirects to ftp://, file://, or malformed URLs."""
 
     def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[override]
         try:
             return super().http_error_302(req, fp, code, msg, headers)
+        except _RedirectPolicyError:
+            raise
         except ValueError as exc:
-            raise urllib.error.URLError(f"malformed redirect Location header: {exc}") from exc
+            raise _RedirectPolicyError(f"malformed redirect Location header: {exc}") from exc
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
@@ -321,9 +327,9 @@ class _StrictHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
             resolved = urllib.parse.urljoin(req.full_url, newurl)
             allowed = _is_http_url(resolved)
         except (ValueError, ToolchainError) as exc:
-            raise urllib.error.URLError(f"malformed redirect URL {newurl!r}: {exc}") from exc
+            raise _RedirectPolicyError(f"malformed redirect URL {newurl!r}: {exc}") from exc
         if not allowed:
-            raise urllib.error.URLError(
+            raise _RedirectPolicyError(
                 f"redirect to disallowed URL scheme: {resolved!r} (only http/https allowed)"
             )
         return super().redirect_request(req, fp, code, msg, headers, resolved)
@@ -344,7 +350,12 @@ def _http_user_agent() -> str:
     return f"rtljet/{ver} (Python/{py_ver}; {sys.platform})"
 
 
-def _urlopen_http(url: str, *, timeout: float):
+def _urlopen_http(
+    url: str,
+    *,
+    timeout: float,
+    headers: dict[str, str] | None = None,
+):
     if not _is_http_url(url):
         raise ToolchainError(
             f"RTLJ_TOOLCHAIN_INVALID_REGISTRY: disallowed URL scheme in {url!r} (only http/https allowed)"
@@ -352,7 +363,10 @@ def _urlopen_http(url: str, *, timeout: float):
     ua = _http_user_agent()
     opener = urllib.request.build_opener(_StrictHttpRedirectHandler)
     opener.addheaders = [("User-Agent", ua)]
-    req = urllib.request.Request(url, headers={"User-Agent": ua})
+    req_headers: dict[str, str] = {"User-Agent": ua}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
     return opener.open(req, timeout=timeout)
 
 
@@ -700,50 +714,181 @@ def _copy_local_to_and_hash(
     return h.hexdigest().lower()
 
 
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_DOWNLOAD_RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0, 3.0, 5.0)
+_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+
+class _TruncatedDownloadError(OSError):
+    """Raised when an HTTP response hits EOF before reaching its declared Content-Length."""
+
+
+def _parse_content_range(raw: str | None) -> tuple[int, int, int | None] | None:
+    if not raw:
+        return None
+    m = _CONTENT_RANGE_RE.fullmatch(raw.strip())
+    if m is None:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total = None if m.group(3) == "*" else int(m.group(3))
+    if end < start:
+        return None
+    return start, end, total
+
+
 def _download_http_to(
     url: str,
     dst: Path,
     *,
     timeout: float = 120.0,
     progress: _ProgressReporter | None = None,
+    max_retries: int = 4,
+    retry_delays: tuple[float, ...] = _DOWNLOAD_RETRY_DELAYS_S,
 ) -> str:
-    """Stream-download HTTP(S) URL to `dst` while computing SHA-256 (HTTP/HTTPS redirects only)."""
+    """Stream-download HTTP(S) URL to `dst` with Content-Length check, Range 206 resume & SHA-256."""
     h = hashlib.sha256()
-    try:
-        with _urlopen_http(url, timeout=timeout) as resp, dst.open("wb") as out:
-            raw_len = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
-            total_size: int | None = None
-            if raw_len is not None:
-                try:
-                    parsed_len = int(raw_len.strip())
-                    if parsed_len > 0:
+    done = 0
+    total_size: int | None = None
+    etag: str | None = None
+    stage_started = False
+
+    def _reset_state() -> None:
+        nonlocal h, done, total_size, etag
+        h = hashlib.sha256()
+        done = 0
+        total_size = None
+        etag = None
+
+    for attempt in range(max_retries + 1):
+        req_headers: dict[str, str] | None = None
+        if done > 0 and total_size is not None and dst.is_file() and dst.stat().st_size == done:
+            req_headers = {"Range": f"bytes={done}-"}
+            if etag:
+                req_headers["If-Range"] = etag
+        elif done > 0:
+            _reset_state()
+
+        try:
+            with _urlopen_http(url, timeout=timeout, headers=req_headers) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                resp_headers = resp.headers if hasattr(resp, "headers") else None
+                raw_len = resp_headers.get("Content-Length") if resp_headers is not None else None
+                parsed_len: int | None = None
+                if raw_len is not None:
+                    try:
+                        val = int(raw_len.strip())
+                        if val >= 0:
+                            parsed_len = val
+                    except ValueError:
+                        parsed_len = None
+
+                open_mode = "wb"
+                if req_headers is not None and status == 206:
+                    cr = _parse_content_range(
+                        resp_headers.get("Content-Range") if resp_headers is not None else None
+                    )
+                    if cr is not None and cr[0] == done and (cr[2] is None or cr[2] == total_size):
+                        open_mode = "ab"
+                    else:
+                        # Server returned unexpected Content-Range; restart cleanly on next attempt
+                        _reset_state()
+                        raise _TruncatedDownloadError("server returned mismatched Content-Range on resume")
+                else:
+                    # Fresh 200 download (or server ignored Range and sent full representation)
+                    _reset_state()
+                    if parsed_len is not None and parsed_len > 0:
                         total_size = parsed_len
-                except ValueError:
-                    total_size = None
-            done = 0
-            if progress is not None and progress.enabled:
-                progress.begin_stage()
-                progress.update_bytes("Downloading", 0, total_size)
-            while True:
-                chunk = resp.read(262144)
-                if not chunk:
-                    break
-                out.write(chunk)
-                h.update(chunk)
-                done += len(chunk)
-                if progress is not None and progress.enabled:
+                    raw_etag = resp_headers.get("ETag") if resp_headers is not None else None
+                    if raw_etag and not raw_etag.strip().startswith("W/"):
+                        etag = raw_etag.strip()
+
+                if progress is not None and progress.enabled and not stage_started:
+                    progress.begin_stage()
                     progress.update_bytes("Downloading", done, total_size)
+                    stage_started = True
+
+                with dst.open(open_mode) as out:
+                    while True:
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        h.update(chunk)
+                        done += len(chunk)
+                        if progress is not None and progress.enabled:
+                            progress.update_bytes("Downloading", done, total_size)
+
+            if total_size is not None and done < total_size:
+                raise _TruncatedDownloadError(
+                    f"incomplete HTTP stream ({done}/{total_size} bytes received)"
+                )
+            if total_size is not None and done > total_size:
+                _reset_state()
+                raise _TruncatedDownloadError(
+                    f"HTTP stream exceeded Content-Length ({done}/{total_size} bytes)"
+                )
+
             if progress is not None and progress.enabled:
                 progress.update_bytes("Downloading", done, total_size, force=True)
-    except ToolchainError:
-        if progress is not None:
-            progress.finish_inline()
-        raise
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        if progress is not None:
-            progress.finish_inline()
-        raise ToolchainError(f"RTLJ_TOOLCHAIN_DOWNLOAD_FAILED: failed to download {url!r}: {exc}") from exc
-    return h.hexdigest().lower()
+            return h.hexdigest().lower()
+
+        except ToolchainError:
+            if progress is not None:
+                progress.finish_inline()
+            raise
+        except _RedirectPolicyError as exc:
+            if progress is not None:
+                progress.finish_inline()
+            raise ToolchainError(
+                f"RTLJ_TOOLCHAIN_DOWNLOAD_FAILED: failed to download {url!r}: {exc}"
+            ) from exc
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416:
+                _reset_state()
+            elif exc.code not in _RETRYABLE_HTTP_STATUS or attempt >= max_retries:
+                if progress is not None:
+                    progress.finish_inline()
+                raise ToolchainError(
+                    f"RTLJ_TOOLCHAIN_DOWNLOAD_FAILED: failed to download {url!r}: {exc}"
+                ) from exc
+            if attempt >= max_retries:
+                if progress is not None:
+                    progress.finish_inline()
+                raise ToolchainError(
+                    f"RTLJ_TOOLCHAIN_DOWNLOAD_FAILED: failed to download {url!r}: {exc}"
+                ) from exc
+            if progress is not None:
+                progress.note(
+                    f"HTTP {exc.code} while downloading; retrying ({attempt + 1}/{max_retries}) ..."
+                )
+            delay = retry_delays[min(attempt, len(retry_delays) - 1)] if retry_delays else 0.0
+            if delay > 0:
+                time.sleep(delay)
+        except (_TruncatedDownloadError, urllib.error.URLError, OSError, ValueError) as exc:
+            if attempt >= max_retries:
+                if progress is not None:
+                    progress.finish_inline()
+                raise ToolchainError(
+                    f"RTLJ_TOOLCHAIN_DOWNLOAD_FAILED: failed to download {url!r}: {exc}"
+                ) from exc
+            if progress is not None:
+                if done > 0 and total_size:
+                    done_mib = done / (1024 * 1024)
+                    tot_mib = total_size / (1024 * 1024)
+                    progress.note(
+                        f"Download interrupted at {done_mib:.1f}/{tot_mib:.1f} MiB; "
+                        f"resuming ({attempt + 1}/{max_retries}) ..."
+                    )
+                else:
+                    progress.note(f"Download interrupted ({exc}); retrying ({attempt + 1}/{max_retries}) ...")
+            delay = retry_delays[min(attempt, len(retry_delays) - 1)] if retry_delays else 0.0
+            if delay > 0:
+                time.sleep(delay)
+
+    raise ToolchainError(f"RTLJ_TOOLCHAIN_DOWNLOAD_FAILED: failed to download {url!r}")
 
 
 # ---------------------------------------------------------------------------
