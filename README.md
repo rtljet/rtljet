@@ -69,56 +69,66 @@ rtljet inspect -F rtl/design.f --top dut_top --frontend slang
 
 ## Python API (`rtljet.verify`)
 
-Write once, run bit-exact on Verilator CPU (`backend="cpu"`, `waveform="trace.vcd"`) or scale to tens of thousands of parallel GPU instances:
+`@kernel` compiles a statically typed Python function (`State` + fixed-width `u1`..`u64`) at **build time** into bare-metal LLVM IR fused directly into the GPU kernel and Verilator CPU binary—zero runtime Python or VPI overhead. `Bench` binds your RTL, streams, `@kernel` golden models, and assertions into one runnable plan:
 
 ```python
 from rtljet.verify import Bench, RandomWords, State, kernel, u1, u64
 
 
+# 1. Define persistent golden-model state (auto-reset to 0 before each run)
 class CrcState(State):
     acc: u64 = 0
 
 
+# @kernel compiles this function to bare-metal LLVM IR (no Python at runtime)
 @kernel
 def crc64_ref(st: CrcState, data: u64, last: u1) -> u64:
     nxt = ((st.acc << 1) | (st.acc >> 63)) ^ data ^ 0x9E3779B97F4A7C15
-    st.acc = u64(0) if last else nxt
+    st.acc = u64(0) if last else nxt    # clear accumulator at end of packet
     return nxt
 
 
+# 2. Load unmodified SystemVerilog via a standard -F filelist
 tb = Bench(
-    filelists_rel=["rtl/crc64_ip.f"],
+    filelists_rel=["rtl/crc64_ip.f"],   # paths resolved relative to the .f file
     top="crc64_stream",
-    frontend="slang",
-    random_init=True,
+    frontend="slang",                   # SV-2012/2017 (packages, structs, etc.)
+    random_init=True,                   # randomize unreset FFs to catch reset bugs
 )
+
+# 3. Drive randomized 16-word packets with valid/ready bubbles & backpressure
 words = tb.seq("words", RandomWords(count=16, width=64, last_index=15))
 tb.drive_stream(
     words,
     port="in_data",
     valid="in_valid",
     ready="in_ready",
-    sideband={"in_last": "last"},
-    bubble_prob=0.2,
+    sideband={"in_last": "last"},       # assert in_last on word 15
+    bubble_prob=0.2,                    # 20% idle bubbles between beats
 )
-tb.drive_ready("out_ready", prob=0.7)
+tb.drive_ready("out_ready", prob=0.7)   # 30% downstream backpressure
+
+# 4. Fuse golden model comparison (ordered FIFO queue for variable latency)
 tb.compare(
     crc64_ref,
-    step_on="in_valid && in_ready",
+    step_on="in_valid && in_ready",     # advance model on each accepted beat
     inputs={"data": "in_data", "last": "in_last"},
     outputs="out_crc",
-    emit_on="in_valid && in_ready && in_last",
-    when="out_valid && out_ready",
-    align="ordered",
+    emit_on="in_valid && in_ready && in_last",  # push expected CRC on last beat
+    when="out_valid && out_ready",      # compare when DUT outputs a valid CRC
+    align="ordered",                    # bounded in-order scoreboard (depth=4)
     min_latency=1,
     max_latency=32,
     depth=4,
 )
+
+# 5. Protocol assertion using 1-cycle history: held data must stay stable on stall
 tb.assert_always(
     "stall_hold",
     "(prev(in_valid) && !prev(in_ready)) -> (in_valid && in_data == prev(in_data))",
 )
 
+# 6. Run 65,536 parallel seeds on GPU; replay any failure on Verilator -> VCD
 res = tb.run(instances=65536, frames=16, seed=2026)
 if not res.passed:
     res.first_fail.repro("fail_crc64.vcd", extra_cycles=16)
