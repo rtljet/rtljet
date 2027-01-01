@@ -15,7 +15,7 @@ class CounterState(State):
     count: u8 = 0
 
 
-# 2. @ref_model compiles this Python function to bare-metal LLVM IR (no Python at runtime)
+# 2. @ref_model compiles this function to native GPU/CPU code (no Python at runtime)
 @ref_model
 def counter_ref(st: CounterState, load: u1, en: u1, load_val: u8) -> u8:
     nxt = load_val if load else ((st.count + u8(1)) if en else st.count)

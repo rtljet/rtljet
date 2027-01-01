@@ -24,7 +24,7 @@
 
 ## Highlights
 
-- **Python testbenches, compiled to native code (`rtljet.verify`)**: Write reference models (`@ref_model`), slave BFMs (`@bfm`), and coroutines (`@sequencer`) in Python; RTLJet compiles them into LLVM IR with no runtime callbacks, and bundles APB3/4, AXI4-Lite, AXI4-Stream, SRAM, and FIFO scoreboard components in `rtljet.stdlib`.
+- **Python testbenches, compiled to native code (`rtljet.verify`)**: Write reference models (`@ref_model`), slave BFMs (`@bfm`), and test sequences (`@sequencer`) in Python; RTLJet compiles them directly into GPU and Verilator CPU code with no runtime Python callbacks, and bundles APB3/4, AXI4-Lite, AXI4-Stream, SRAM, and FIFO scoreboard components in `rtljet.stdlib`.
 - **Zero Python dependencies & managed EDA toolchain**: Pure Python + `ctypes` CUDA Driver API (`dependencies = []`). `rtljet toolchain install` caches SHA-256-verified Yosys (`read_slang`), Verilator, and LLVM 21 (+ MSYS2 UCRT64 on Windows) in user space without sudo or `PATH` edits.
 - **Bit-exact waveform debug (`rtljet.repro`)**: 0-Diff GPU-vs-Verilator parity, `.tape` v2 pin captures, VCD/FST replay (`repro`), cross-RTL diffing (`diff`), and Delta Debugging trace minimization (`minimize`).
 - **Extensible pipeline (`rtljet.plugins`)**: Compile once with `Bench.compile()`, sweep `runtime_params` with `record_metric` counters, or attach plugins via `RTLJetPlugin` and `rtljet.toml`.
@@ -69,7 +69,7 @@ rtljet inspect -F rtl/design.f --top dut_top --frontend slang
 
 ## Python API (`rtljet.verify`)
 
-`@ref_model` compiles a statically typed Python function (`State` + fixed-width `u1`..`u64`) at **build time** into bare-metal LLVM IR fused directly into the GPU kernel and Verilator CPU binary—zero runtime Python or VPI overhead. `Bench` binds your RTL, streams, `@ref_model` reference models, and assertions into one runnable plan:
+`@ref_model` compiles a statically typed Python function (`State` + fixed-width `u1`..`u64`) at build time into native GPU and Verilator CPU code—no Python interpreter or VPI overhead at runtime. `Bench` binds your RTL, streams, `@ref_model` reference models, and assertions into one runnable plan:
 
 ```python
 from rtljet import Bench, RandomWords, State, ref_model, u1, u64
@@ -80,7 +80,7 @@ class CrcState(State):
     acc: u64 = 0
 
 
-# @ref_model compiles this function to bare-metal LLVM IR (no Python at runtime)
+# @ref_model compiles this function to native GPU/CPU code (no Python at runtime)
 @ref_model
 def crc64_ref(st: CrcState, data: u64, last: u1) -> u64:
     nxt = ((st.acc << 1) | (st.acc >> 63)) ^ data ^ 0x9E3779B97F4A7C15
