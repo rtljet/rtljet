@@ -885,3 +885,50 @@ def test_benchmark_zero_config_suite_mode_and_auto_install_guard(
     assert out_json.is_file()
     assert json.loads(out_json.read_text(encoding="utf-8"))["tag"] == "smoke-suite"
 
+
+def test_cpu_in_process_pure_sim_timing_both_paths(tmp_path: Path) -> None:
+    """Verify both Bench CPU (`sim_elapsed_ms`) and raw-RTL Verilator (`# sim_elapsed_ms`)
+    report positive in-process simulation timings excluding process launch & result I/O."""
+    import time
+
+    from rtljet.compiler import compile_design
+    from rtljet.project import _run_raw_verilator_slice_timed, benchmark_project
+    from rtljet.repro.verilator import _build_verilator_sim
+
+    # 1. Bench CPU path (viterbi): in-process steady_clock sim_elapsed_ms <= outer subprocess wall time
+    vit_dir = tmp_path / "vit_timing"
+    init_project(vit_dir, template="viterbi")
+    t_wall0 = time.perf_counter()
+    bres_vit = benchmark_project(vit_dir, cpu_instances=16, cycles=64, cpu_threads=1, cpu_only=True)
+    wall_vit_ms = (time.perf_counter() - t_wall0) * 1000.0
+    assert bres_vit.cpu_1t.passed is True
+    assert bres_vit.cpu_1t.elapsed_ms > 0.0
+    assert bres_vit.cpu_1t.elapsed_ms < wall_vit_ms
+
+    # 2. Raw-RTL CPU path (cipher): harness emits `# sim_elapsed_ms <val>` and benchmark_project consumes it
+    cip_dir = tmp_path / "cip_timing"
+    init_project(cip_dir, template="cipher")
+    art = compile_design(
+        [],
+        filelists_rel=[cip_dir / "rtl" / "design.f"],
+        top="arx_cipher_pipe",
+        out_dir=cip_dir / "build",
+        mode="bitsliced",
+    )
+    manifest = json.loads(art.manifest.read_text(encoding="utf-8"))
+    exe_path, _ = _build_verilator_sim(manifest, cip_dir / "build", trace_fmt=None)
+    raw_out = cip_dir / "raw_timed.txt"
+    t_raw0 = time.perf_counter()
+    sigs, sim_ms = _run_raw_verilator_slice_timed(str(exe_path), 0, 16, 128, 42, raw_out, num_threads=1)
+    wall_raw_ms = (time.perf_counter() - t_raw0) * 1000.0
+    assert len(sigs) == 16
+    assert sim_ms is not None and sim_ms > 0.0
+    assert sim_ms <= wall_raw_ms + 1.0
+    first_line = raw_out.read_text(encoding="utf-8").splitlines()[0]
+    assert first_line.startswith("# sim_elapsed_ms ")
+
+    bres_cip = benchmark_project(cip_dir, cpu_instances=16, cycles=128, cpu_threads=2, cpu_only=True)
+    assert bres_cip.cpu_1t.elapsed_ms > 0.0
+    assert bres_cip.cpu_mt is not None and bres_cip.cpu_mt.elapsed_ms > 0.0
+
+

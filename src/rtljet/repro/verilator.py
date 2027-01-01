@@ -709,6 +709,7 @@ def _generate_verilator_cpp(manifest: dict, *, trace_fmt: str | None) -> str:
     )
 
     return f"""#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -815,6 +816,7 @@ int main(int argc, char** argv) {{
     }}
   }};
 
+  const auto sim_t0 = std::chrono::steady_clock::now();
   if (eff_threads == 1u) {{
     run_worker(0u);
   }} else {{
@@ -826,11 +828,18 @@ int main(int argc, char** argv) {{
     run_worker(0u);
     for (auto& t : threads) t.join();
   }}
+  const auto sim_t1 = std::chrono::steady_clock::now();
+  const double sim_elapsed_ms =
+      std::chrono::duration<double, std::milli>(sim_t1 - sim_t0).count();
 
   FILE* res_fp = std::fopen(result_path, "w");
   if (!res_fp) {{
     std::fprintf(stderr, "Failed to open result channel: %s\\n", result_path);
     return 2;
+  }}
+  if (std::fprintf(res_fp, "# sim_elapsed_ms %.6f\\n", sim_elapsed_ms) < 0) {{
+    std::fclose(res_fp);
+    return 3;
   }}
   for (uint32_t i = 0; i < count; ++i) {{
     if (std::fprintf(res_fp, "%u %08x\\n", start_inst + i, sigs[i]) < 0) {{
@@ -1421,7 +1430,11 @@ def reproduce_seed(
             raise RuntimeError(f"Verilator run failed:\n{proc.stderr or proc.stdout}")
         if not res_file.is_file():
             raise RuntimeError(f"Verilator run did not write result channel file: {res_file}")
-        lines = [ln.strip() for ln in res_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lines = [
+            ln.strip()
+            for ln in res_file.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
         if not lines:
             raise RuntimeError("Verilator run produced empty result channel")
         _, sig_hex = lines[-1].split()
@@ -1511,7 +1524,7 @@ def verify_parity(
         seen_ids: set[int] = set()
         for line in res_file.read_text(encoding="utf-8").splitlines():
             line = line.strip()
-            if not line:
+            if not line or line.startswith("#"):
                 continue
             parts = line.split()
             if len(parts) != 2:

@@ -616,6 +616,10 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     if is_suite:
         return _cmd_benchmark_suite(args)
 
+    if not getattr(args, "json", False):
+        mode_desc = "Verilator CPU-only" if args.cpu_only else "CPU + GPU & 0-Diff parity"
+        print(f"[rtljet] Running project benchmark ({mode_desc})...", file=sys.stderr, flush=True)
+
     try:
         bres = benchmark_project(
             args.target,

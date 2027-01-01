@@ -3547,7 +3547,7 @@ def _run_bench_cpu_slice(
     return int(data.get("failed_instances", 0)) == 0
 
 
-def _run_raw_verilator_slice(
+def _run_raw_verilator_slice_timed(
     cpu_exe: str,
     inst_start: int,
     count: int,
@@ -3556,7 +3556,7 @@ def _run_raw_verilator_slice(
     out_txt: Path,
     *,
     num_threads: int = 1,
-) -> list[int]:
+) -> tuple[list[int], float | None]:
     proc = subprocess.run(
         [
             cpu_exe,
@@ -3578,9 +3578,20 @@ def _run_raw_verilator_slice(
         )
     sigs: list[int] = [0] * count
     seen = 0
+    sim_elapsed_ms: float | None = None
     for line in out_txt.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
+            continue
+        if line.startswith("#"):
+            parts = line[1:].strip().split()
+            if len(parts) == 2 and parts[0] == "sim_elapsed_ms":
+                try:
+                    val = float(parts[1])
+                    if val > 0.0:
+                        sim_elapsed_ms = val
+                except ValueError:
+                    pass
             continue
         id_s, sig_hex = line.split()
         idx = int(id_s) - inst_start
@@ -3591,6 +3602,22 @@ def _run_raw_verilator_slice(
         raise ProjectError(
             f"RTLJ_BENCHMARK_CPU_FAILED: incomplete Verilator output ({seen}/{count} instances)"
         )
+    return sigs, sim_elapsed_ms
+
+
+def _run_raw_verilator_slice(
+    cpu_exe: str,
+    inst_start: int,
+    count: int,
+    cycles: int,
+    seed: int,
+    out_txt: Path,
+    *,
+    num_threads: int = 1,
+) -> list[int]:
+    sigs, _ = _run_raw_verilator_slice_timed(
+        cpu_exe, inst_start, count, cycles, seed, out_txt, num_threads=num_threads
+    )
     return sigs
 
 
@@ -3925,8 +3952,11 @@ def benchmark_project(
             )
 
         t1 = time.perf_counter()
-        _run_raw_verilator_slice(cpu_exe, 0, eff_cpu_inst, eff_cycles, eff_seed, td_p / "c1.txt", num_threads=1)
-        dt_1t_ms = (time.perf_counter() - t1) * 1000.0
+        _, sim_1t_ms = _run_raw_verilator_slice_timed(
+            cpu_exe, 0, eff_cpu_inst, eff_cycles, eff_seed, td_p / "c1.txt", num_threads=1
+        )
+        wall_1t_ms = (time.perf_counter() - t1) * 1000.0
+        dt_1t_ms = sim_1t_ms if (sim_1t_ms is not None and sim_1t_ms > 0.0) else wall_1t_ms
         cpu_1t = BenchmarkSideResult(
             label="Verilator CPU (1T)",
             backend="cpu_1t",
@@ -3943,10 +3973,11 @@ def benchmark_project(
         if eff_threads > 1:
             mt_insts = eff_cpu_inst * eff_threads
             t_mt = time.perf_counter()
-            _run_raw_verilator_slice(
+            _, sim_mt_ms = _run_raw_verilator_slice_timed(
                 cpu_exe, 0, mt_insts, eff_cycles, eff_seed, td_p / "cmt.txt", num_threads=eff_threads
             )
-            dt_mt_ms = (time.perf_counter() - t_mt) * 1000.0
+            wall_mt_ms = (time.perf_counter() - t_mt) * 1000.0
+            dt_mt_ms = sim_mt_ms if (sim_mt_ms is not None and sim_mt_ms > 0.0) else wall_mt_ms
             cpu_mt = BenchmarkSideResult(
                 label=f"Verilator CPU ({eff_threads}T)",
                 backend="cpu_mt",
@@ -4185,8 +4216,34 @@ def benchmark_suite(
         "cases": {},
     }
 
+    def _fmt_rate_short(gcyc_s: float) -> str:
+        if gcyc_s >= 1.0:
+            return f"{gcyc_s:.2f} Gcyc/s"
+        if gcyc_s >= 1e-3:
+            return f"{gcyc_s * 1e3:.2f} Mcyc/s"
+        return f"{gcyc_s * 1e6:.1f} kcyc/s"
+
+    def _log_progress(msg: str) -> None:
+        if show_progress:
+            print(msg, file=sys.stderr, flush=True)
+
+    target_desc = f"{raw_gpu.name} ({raw_gpu.arch})" if raw_gpu is not None else "CPU-only (Verilator)"
+    _log_progress(
+        f"[rtljet] Running benchmark suite ({len(selected_cases)} case(s): "
+        f"{', '.join(selected_cases)}) on {target_desc}..."
+    )
+
     def _run_cases_in(root: Path) -> None:
-        for cname in selected_cases:
+        total_cases = len(selected_cases)
+        for idx, cname in enumerate(selected_cases, 1):
+            t_case = time.perf_counter()
+            if effective_cpu_only:
+                _log_progress(f"[rtljet] [{idx}/{total_cases}] {cname}: compiling Verilator CPU & timing...")
+            else:
+                parity_desc = "skipping parity" if skip_parity else "checking 0-Diff parity"
+                _log_progress(
+                    f"[rtljet] [{idx}/{total_cases}] {cname}: compiling CPU + GPU kernels & {parity_desc}..."
+                )
             proj_dir = root / cname
             case_out = proj_dir / "build" / "benchmark"
             init_project(proj_dir, template=cname, force=True)
@@ -4261,6 +4318,36 @@ def benchmark_suite(
                         case_entry["gpu_saturated"] = dict(case_entry["gpu_default"])
 
             report["cases"][cname] = case_entry
+            dt_case = time.perf_counter() - t_case
+            cm_side = case_entry.get("cpu_mt") or case_entry["cpu_1t"]
+            cm_rate = float(cm_side["gcycles_per_sec"])
+            gd_side = case_entry.get("gpu_default")
+            gs_side = case_entry.get("gpu_saturated")
+            best_g = (
+                gs_side
+                if (
+                    isinstance(gs_side, dict)
+                    and (not isinstance(gd_side, dict) or float(gs_side["gcycles_per_sec"]) >= float(gd_side["gcycles_per_sec"]))
+                )
+                else gd_side
+            )
+            if isinstance(best_g, dict):
+                g_rate = float(best_g["gcycles_per_sec"])
+                sp_txt = f", {g_rate / cm_rate:.1f}x vs CPU MT" if cm_rate > 0 else ""
+                par_txt = (
+                    ", 0-Diff PASS"
+                    if (base_res.parity_checked and base_res.parity_passed)
+                    else (", parity FAIL" if base_res.parity_checked else "")
+                )
+                _log_progress(
+                    f"[rtljet] [{idx}/{total_cases}] {cname}: done in {dt_case:.1f}s "
+                    f"({_fmt_rate_short(g_rate)}{sp_txt}{par_txt})"
+                )
+            else:
+                _log_progress(
+                    f"[rtljet] [{idx}/{total_cases}] {cname}: done in {dt_case:.1f}s "
+                    f"(CPU MT {_fmt_rate_short(cm_rate)})"
+                )
 
     if out_dir is not None:
         root_p = Path(out_dir).expanduser().resolve()

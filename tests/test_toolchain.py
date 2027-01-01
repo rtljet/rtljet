@@ -1142,3 +1142,44 @@ def test_urlopen_http_sends_custom_user_agent_across_redirects() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_promote_staged_dir_retries_transient_lock_and_falls_back_to_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rtljet.toolchain as tc_mod
+
+    # 1. Transient PermissionError (simulating Windows Defender scan lock) succeeds on retry
+    src1 = tmp_path / "staging_1"
+    (src1 / "bin").mkdir(parents=True)
+    (src1 / "bin" / "yosys.exe").write_text("bin", encoding="utf-8")
+    dst1 = tmp_path / "final_1"
+
+    real_replace = os.replace
+    attempts1 = {"n": 0}
+
+    def _flaky_replace(a: object, b: object) -> None:
+        attempts1["n"] += 1
+        if attempts1["n"] < 3:
+            raise PermissionError(13, "Access is denied", str(a), 5, str(b))
+        real_replace(a, b)
+
+    monkeypatch.setattr(os, "replace", _flaky_replace)
+    tc_mod._promote_staged_dir(src1, dst1, allow_copy_fallback=False, retry_delays=(0.0, 0.0, 0.0))
+    assert attempts1["n"] == 3
+    assert (dst1 / "bin" / "yosys.exe").is_file()
+    assert not src1.exists()
+
+    # 2. Persistent PermissionError falls back cleanly to copytree when allow_copy_fallback=True
+    src2 = tmp_path / "staging_2"
+    (src2 / "bin").mkdir(parents=True)
+    (src2 / "bin" / "verilator.exe").write_text("vbin", encoding="utf-8")
+    dst2 = tmp_path / "final_2"
+
+    def _always_locked(a: object, b: object) -> None:
+        raise PermissionError(13, "Access is denied", str(a), 5, str(b))
+
+    monkeypatch.setattr(os, "replace", _always_locked)
+    tc_mod._promote_staged_dir(src2, dst2, allow_copy_fallback=True, retry_delays=(0.0, 0.0))
+    assert (dst2 / "bin" / "verilator.exe").read_text(encoding="utf-8") == "vbin"
+
