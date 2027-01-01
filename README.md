@@ -40,23 +40,17 @@ rtljet benchmark
 
 When run outside a project directory, `rtljet benchmark` automatically provisions the verified user-space EDA + LLVM toolchain on first run (cached in `~/.cache/rtljet/toolchain`), verifies **0-Diff bit-exact parity** against Verilator, and benchmarks the built-in showcase suite (`viterbi`, `dma-ctrl`, `cipher`) across CPU (1T & all-T) and GPU (falling back to CPU-only if no CUDA GPU is present). For explicit or air-gapped setup, run `rtljet toolchain install` (or `--from-archive <file> --sha256 <hex>`) and `rtljet info`.
 
-| Benchmark (`0-Diff`) | `cocotb` (1T) | `Xeon 8470Q` (25T) | `RTX 4060 Ti` | `RTX 5090` |
-| :--- | ---: | ---: | ---: | ---: |
-| **`viterbi`** *(word)* | `52.6 kcyc/s` | `66.24 Mcyc/s` *(1,259×)* | `17.52 Gcyc/s` *(264×)* | **`96.37 Gcyc/s`** *(1,455×)* |
-| **`dma-ctrl`** *(word)* | `26.6 kcyc/s` | `104.84 Mcyc/s` *(3,938×)* | `7.72 Gcyc/s` *(74×)* | **`29.06 Gcyc/s`** *(277×)* |
-| **`cipher`** *(bitsliced)* | `42.1 kcyc/s` | `131.16 Mcyc/s` *(3,116×)* | `34.78 Gcyc/s` *(265×)* | **`111.83 Gcyc/s`** *(853×)* |
-
-*Aggregate batch throughput (pure simulation, compile excluded) on `rtljet 0.1.0b3` / Verilator 5.055: up to 512k (`viterbi`), 256k (`dma-ctrl`), and 1M (`cipher`) parallel instances. GPU speedups are vs 25T `Xeon 8470Q`; CPU speedups are vs `cocotb 2.1.0`. Full 7-GPU matrix (including `A100`, `L4`, `RTX 3070 Laptop`, `T4`, `GTX 1060`) at [rtljet.com/benchmarks](https://rtljet.com/benchmarks).*
-
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-summary-grid-linear-dark_1440w.png">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-summary-grid-linear-light_1440w.png">
-    <img alt="RTLJet 7-GPU Cross-Hardware Benchmark Matrix (GTX 1060 to RTX 5090)" src="https://raw.githubusercontent.com/rtljet/rtljet/main/docs/assets/rtljet-summary-grid-linear-light_1440w.png" width="100%">
-  </picture>
+  <a href="https://rtljet.com/benchmarks">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://rtljet.com/assets/rtljet-summary-grid-linear-dark_1440w.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://rtljet.com/assets/rtljet-summary-grid-linear-light_1440w.png">
+      <img alt="RTLJet 7-GPU Cross-Hardware Benchmark Matrix (GTX 1060 to RTX 5090)" src="https://rtljet.com/assets/rtljet-summary-grid-linear-light_1440w.png" width="100%">
+    </picture>
+  </a>
 </p>
 
-> **Backends & fair comparison**: `word` runs 1 full-featured RTL + `@bfm`/`@sequencer` instance per GPU thread; `bitsliced` packs 32 independent 1-bit instances per 32-bit register via `lop3.b32` for pure datapath/crypto cores. `cocotb` (dynamic Python/VPI) and `Verilator` (general CPU—also RTLJet's own CPU and waveform backend) optimize for flexibility; RTLJet trades dynamic Python, 4-state, and multi-clock generality for static SIMT batching.
+*Aggregate batch throughput (pure simulation, compile excluded; 100% 0-Diff vs Verilator 5.055). Full 7-GPU & 100k-LOC RTL tables and methodology at [rtljet.com/benchmarks](https://rtljet.com/benchmarks).*
 
 ### 2. Scaffold a Project, Run Profiles & Inspect RTL
 
