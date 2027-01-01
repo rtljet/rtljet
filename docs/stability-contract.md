@@ -1,8 +1,9 @@
 # RTLJet Stability & Compatibility Contract
 
 > **Applies to**: RTLJet `0.1.0+` (enforced by automated CI contract gates since `0.1.0b2`)  
+> **Document Role**: Authoritative, CI-enforced compatibility contract. For a 1-page summary see the Contract Cheatsheet; for daily CLI/Python signatures see the CLI & Python API Reference.  
 > **Scope**: Authoritative public compatibility contract covering **CLI commands, flags, and JSON outputs**, **`rtljet.toml` and `tb/bench.py` project entrypoints**, **Python public APIs**, **`rtljet.plugins`**, **`rtljet.verify` language semantics & bare-metal Actor C-ABI**, **`.tape v2` capture format**, and the **package-wide `RTLJ_*` diagnostic code namespace**.  
-> **Language Spec**: Exact types, EBNF grammar, four-frontend capability matrix, and verification error codes are defined in [RTLJet Verify Language & Semantics Spec (`verify-spec.md`)](./verify-spec.md).
+> **Language Spec**: Exact types, EBNF grammar, four-frontend capability matrix, and verification error codes are defined in [RTLJet Verify Language & Semantics Spec](./verify-spec.md).
 
 ---
 
