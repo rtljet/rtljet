@@ -41,6 +41,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/rtljet/rtljet"
+Documentation = "https://docs.rtljet.com"
 Repository = "https://github.com/rtljet/rtljet"
 Issues = "https://github.com/rtljet/rtljet/issues"
 
