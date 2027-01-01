@@ -7,7 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>GPU-accelerated batch simulation &amp; Python-native verification for Verilog/SystemVerilog with bit-exact CPU/GPU parity.</strong>
+  <strong>GPU-accelerated batch simulation &amp; Python-native verification for Verilog/SystemVerilog</strong><br>
+  <sub>Bit-exact CPU/GPU parity · Zero Python dependencies · Linux &amp; Windows</sub>
 </p>
 
 <p align="center">
@@ -19,7 +20,7 @@
   <a href="https://github.com/rtljet/rtljet/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-green"></a>
 </p>
 
-`rtljet` compiles Python testbenches (`Bench`, `@kernel`, `@bfm`, `@sequencer`, `RefModel`) and unmodified Verilog / SystemVerilog IP into a single fused NVPTX64 GPU kernel—while sharing a bit-exact Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
+`rtljet` compiles Python testbenches (golden models, reactive bus slaves, coroutines, assertions, and coverage) together with unmodified Verilog / SystemVerilog IP into a single fused CUDA kernel—while sharing a bit-exact Verilator CPU backend (`backend="cpu"`) for local waveform debugging.
 
 ## Highlights
 
