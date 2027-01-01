@@ -136,11 +136,11 @@ if not res.passed:
 - **NVIDIA GPUs**: Maxwell (`sm_50`) through Blackwell (`sm_121`), with automatic PTX fallback; no-GPU hosts use `backend="cpu"` (`rtljet run --profile cpu`).
 - **RTL Scope**: Single-clock, 2-state (`0`/`1`), cycle-accurate synchronous Verilog & SystemVerilog-2012/2017 (`frontend="slang"`, `-f`/`-F` filelists, explicit `clock_aliases` / `reset_aliases`). Multi-clock async CDC, latches, 4-state `X`/`Z` propagation, and `#delay` timing are rejected fail-fast at compile time.
 
-## Documentation, Specifications & Development
+## Documentation
 
-- **[Documentation & Benchmarks (rtljet.com)](https://rtljet.com)** — Quick Start, Core Concepts, 7-GPU Benchmarks, Architecture, and `cocotb`/`Verilator` Migration Guides ([简体中文](https://rtljet.com/zh/)).
-- **[Stability & Compatibility Contract](https://github.com/rtljet/rtljet/blob/main/docs/stability-contract.md)** — Tiered compatibility guarantees for CLI, `rtljet.toml`, Python APIs, `rtljet.plugins`, Actor C-ABI, and `.tape v2` (enforced in CI).
-- **[RTLJet Verify Language & Semantics Spec](https://github.com/rtljet/rtljet/blob/main/docs/verify-spec.md)** — Authoritative specification of types, `@kernel`/`@bfm`/`@sequencer` syntax, expression DSL, Moore semantics, and `RTLJ_*` diagnostic codes.
+Full guides, 7-GPU benchmarks, stability contracts, and language specs live at **[rtljet.com](https://rtljet.com)** ([简体中文](https://rtljet.com/zh/)).
+
+## Development
 
 ```bash
 pip install -e ".[dev]"
