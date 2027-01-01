@@ -217,13 +217,13 @@ module acc_dut (
 endmodule
 """
     starter_bench = """\
-\"\"\"RTLJet verification bench for {{project_name}} (@bfm + stateful @kernel + assertions + coverage).\"\"\"
+\"\"\"RTLJet verification bench for {{project_name}} (@bfm + stateful @ref_model + assertions + coverage).\"\"\"
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from rtljet.verify import Bench, State, bfm, kernel, u1, u8
+from rtljet.verify import Bench, State, bfm, ref_model, u1, u8
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -253,7 +253,7 @@ class AccState(State):
     acc: u8 = 0
 
 
-@kernel
+@ref_model
 def acc_ref(st: AccState, step: u8) -> u8:
     st.acc = (st.acc + step) & u8(0xFF)
     return st.acc
@@ -820,7 +820,7 @@ rtljet run --profile stress
     return {
         "starter": BuiltinTemplate(
             name="starter",
-            summary="Verify starter with @bfm driver, stateful @kernel reference model, assertions & coverage (GPU+CPU)",
+            summary="Verify starter with @bfm driver, stateful @ref_model reference model, assertions & coverage (GPU+CPU)",
             files={
                 "rtljet.toml": starter_toml,
                 "rtl/design.f": "acc_dut.sv\n",

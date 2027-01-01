@@ -1,4 +1,4 @@
-"""RTLJet Verify: Bench frontend, VerificationIR, fused RefModel/ActorModel, @kernel, @bfm, @sequencer, assertions, and coverage."""
+"""RTLJet Verify: Bench frontend, VerificationIR, fused RefModel/ActorModel, @ref_model, @bfm, @sequencer, assertions, and coverage."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ from rtljet.verify.kernel import (
     i16,
     i32,
     i64,
-    kernel,
+    ref_model,
     u1,
     u8,
     u16,
@@ -92,8 +92,8 @@ __all__ = [
     "i32",
     "i64",
     "i8",
-    "kernel",
     "record_metric",
+    "ref_model",
     "seq_helper",
     "sequencer",
     "tick",

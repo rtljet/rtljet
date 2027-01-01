@@ -55,7 +55,7 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "i32",
         "i64",
         "inspect_design",
-        "kernel",
+        "ref_model",
         "record_metric",
         "repro",
         "run",
@@ -201,7 +201,7 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "i16",
         "i32",
         "i64",
-        "kernel",
+        "ref_model",
         "record_metric",
         "seq_helper",
         "sequencer",
@@ -563,7 +563,7 @@ def test_tier1_python_api_signatures_contract() -> None:
         check,
         check_eq,
         debug_log,
-        kernel,
+        ref_model,
         seq_helper,
         sequencer,
         tick,
@@ -626,7 +626,7 @@ def test_tier1_python_api_signatures_contract() -> None:
     assert inspect.signature(await_until).parameters["timeout"].kind is inspect.Parameter.KEYWORD_ONLY
     assert "drive_ports" in inspect.signature(sequencer).parameters
     assert "observe_ports" in inspect.signature(sequencer).parameters
-    for fn in (bfm, seq_helper, kernel, tick, check, check_eq, debug_log):
+    for fn in (bfm, seq_helper, ref_model, tick, check, check_eq, debug_log):
         assert callable(fn)
     for factory in (RefModel.from_c, ActorModel.from_c, ActorModel.from_llvm, ActorModel.from_sidecar):
         assert callable(factory)

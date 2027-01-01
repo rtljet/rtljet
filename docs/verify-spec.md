@@ -12,7 +12,7 @@
 
 | Frontend | Entry | Compiled Artifact | Typical Role |
 | :--- | :--- | :--- | :--- |
-| **Golden Model** | `@kernel` / `RefModel.from_c` / `.from_llvm` | `reset(ptr)` + `step(ptr, inputs..., [out_ptrs...])` | Stateless or stateful cycle-accurate reference model (`tb.compare()`) |
+| **Golden Model** | `@ref_model` / `RefModel.from_c` / `.from_llvm` | `reset(ptr)` + `step(ptr, inputs..., [out_ptrs...])` | Stateless or stateful cycle-accurate reference model (`tb.compare()`) |
 | **Reactive BFM** | `@bfm` | 3-entry Actor ABI (`init` / `drive` / `step`) | Strict Moore slave / responder / scoreboard |
 | **Coroutine Sequencer** | `@sequencer` + `@seq_helper` | 3-entry Actor ABI (stackless `switch(pc)` FSM) | Multi-cycle master transactions (`await tick()` / `await await_until()`) |
 | **Expression DSL** | `assert_always` / `cover` / `when` / `step_on` | Arbitrary-width LLVM IR (GPU) or 64-bit C++ (CPU) | Combinational / 1-cycle history assertions, gating & binned coverage |
@@ -46,7 +46,7 @@ All values are **fixed-width two's-complement integers** (`float`, `str` outside
 * **`+`, `-`, `*`**: Fixed-width two's-complement wrapping.
 * **`/` and `**`**: Forbidden (`RTLJ_EXPR_UNSUPPORTED_OP`); use `//` and `%`.
 * **`//` and `%`**: **C / LLVM truncate-toward-zero** (`sdiv`/`srem`, `udiv`/`urem`), e.g. `i32(-7) // i32(2) == -3`, `i32(-7) % i32(2) == -1`.
-* **UB protection** (shared across `@kernel`, `@bfm`, `@sequencer`):
+* **UB protection** (shared across `@ref_model`, `@bfm`, `@sequencer`):
   * Division/modulo by `0` deterministically returns `0`.
   * Signed `INT_MIN // -1` returns `INT_MIN`; `INT_MIN % -1` returns `0`.
   * Shifts `lhs << rhs` / `lhs >> rhs` keep `lhs`'s type (signed `>>` is arithmetic `ashr`, unsigned is `lshr`).
@@ -63,7 +63,7 @@ class MyState(State):
 
 * `State` subclasses declare at least 1 non-`_` field, support inheritance (`__mro__`), and use natural C alignment.
 * `Array[T, N]` requires scalar `T` (no nested arrays, `RTLJ_ARR_UNSUPPORTED_ELEM`), positive constant `N` (`RTLJ_ARR_INVALID_LEN`, default cap GPU `256` / CPU `1024`, `RTLJ_ARR_TOO_LARGE`), and initializer `0` or exact-length constant tuple (`RTLJ_ARR_INIT_MISMATCH`). Whole-array assignment is forbidden.
-* **Bounds checking & Known-Bits elision**: Constant indices check `[0, N-1]` at compile time (`RTLJ_ARR_CONST_OOB`). Known-Bits analysis proves `0 <= idx < N` for masked/bounded expressions (`x & mask`, `rng.bits(w)`, `x % const`, narrow unsigned types, `for` variables), allowing zero-branch dynamic indexing in `@kernel` (unprovable → `RTLJ_KERNEL_DYNAMIC_ARR_IDX`) and eliminating runtime OOB checks in `@bfm`/`@sequencer` (unprovable → inserts runtime `ACTOR_FAULT_OOB (-1)` guard).
+* **Bounds checking & Known-Bits elision**: Constant indices check `[0, N-1]` at compile time (`RTLJ_ARR_CONST_OOB`). Known-Bits analysis proves `0 <= idx < N` for masked/bounded expressions (`x & mask`, `rng.bits(w)`, `x % const`, narrow unsigned types, `for` variables), allowing zero-branch dynamic indexing in `@ref_model` (unprovable → `RTLJ_KERNEL_DYNAMIC_ARR_IDX`) and eliminating runtime OOB checks in `@bfm`/`@sequencer` (unprovable → inserts runtime `ACTOR_FAULT_OOB (-1)` guard).
 
 ---
 
@@ -73,7 +73,7 @@ class MyState(State):
 
 | Frontend | Valid Signatures | Return | Rules |
 | :--- | :--- | :--- | :--- |
-| `@kernel` | `def f([st: MyState,] a: u32, ...) -> u32 \| tuple[u32, ...]` | Required scalar or scalar tuple | Positional args only; all paths must `return` |
+| `@ref_model` | `def f([st: MyState,] a: u32, ...) -> u32 \| tuple[u32, ...]` | Required scalar or scalar tuple | Positional args only; all paths must `return` |
 | `@bfm.drive` | `def drive(self, st, out) -> None` | None | **Strict Moore**: only `out.<drive_port> = <expr(st)>`, covering all `drive_ports` (`RTLJ_BFM_IMPURE_DRIVE`) |
 | `@bfm.step` | `def step(self, st, bus[, rng][, params]) -> None` | None | Cannot write `bus`; when `runtime_params = K > 0`, trailing param must be named `params` |
 | `@sequencer` | `async def seq([st,] bus[, rng][, params]) -> None` | None (`return` = `DONE`) | `bus.<drive_port> = v` is **NBA** (effective next cycle Phase A); `st` & locals take effect immediately; when `runtime_params = K > 0`, trailing param must be named `params` |
@@ -91,7 +91,7 @@ class MyState(State):
 
 ### 3.2 Statement & Expression Matrix
 
-| Construct | `@kernel` | `@bfm.drive` | `@bfm.step` | `@sequencer` / `@seq_helper` |
+| Construct | `@ref_model` | `@bfm.drive` | `@bfm.step` | `@sequencer` / `@seq_helper` |
 | :--- | :---: | :---: | :---: | :---: |
 | `Assign` / `AnnAssign` | Yes | `out.p = e` only | Yes | Yes (init required) |
 | Chained / unpacking assign | No | No | No | No |
@@ -186,7 +186,7 @@ int32_t <name>_step (void *ctx, const void *dut_in, const void *dut_out);
 | Feature | GPU `word` | GPU `bitsliced` | GPU `warp-kway` | CPU `verilator` |
 | :--- | :---: | :---: | :---: | :---: |
 | `@bfm` / `@sequencer` / external `ActorModel` | **Yes** | Rejected (`auto`→`word`) | Rejected | **Yes** (`<=64b`) |
-| `@kernel` / `RefModel` (`same_cycle`/`fixed`) | **Yes** | Rejected (`auto`→`word`) | Yes (Leader) | **Yes** (`<=64b`) |
+| `@ref_model` / `RefModel` (`same_cycle`/`fixed`) | **Yes** | Rejected (`auto`→`word`) | Yes (Leader) | **Yes** (`<=64b`) |
 | `compare(align="ordered")` (`depth<=16`) | **Yes** | Rejected | Yes | Rejected (`RTLJ_CPU_UNSUPPORTED_FEATURE`) |
 | `StreamDriver` / `ReadyDriver` | **Yes** | Rejected | Yes | Rejected (`RTLJ_CPU_UNSUPPORTED_FEATURE`) |
 | `InputConstraint` / `mid_reset_prob > 0` | **Yes** | Rejected | Rejected | **Yes** |
@@ -212,7 +212,7 @@ int32_t <name>_step (void *ctx, const void *dut_in, const void *dut_out);
 | | `RTLJ_ARR_TOO_LARGE` | Array length exceeds `max_array_len` (default GPU 256 / CPU 1024) |
 | | `RTLJ_ARR_INIT_MISMATCH` | Initializer is neither `0` nor an exact-length constant tuple |
 | | `RTLJ_ARR_CONST_OOB` | Compile-time constant index outside `[0, N-1]` |
-| | `RTLJ_KERNEL_DYNAMIC_ARR_IDX` | Dynamic index in `@kernel` not provably in-bounds; use Known-Bits pattern or `@bfm` |
+| | `RTLJ_KERNEL_DYNAMIC_ARR_IDX` | Dynamic index in `@ref_model` not provably in-bounds; use Known-Bits pattern or `@bfm` |
 | **Memory & Ports** | `RTLJ_MEM_ACTOR_BUDGET` | Single-Actor state exceeds budget (default GPU 4 KiB) |
 | | `RTLJ_MEM_TOTAL_BUDGET` | Total Actor+RefModel state or `LOCAL_SIZE_BYTES` exceeds budget |
 | | `RTLJ_PORT_INVALID` | Unknown DUT port, driving clock/reset, or incomplete port map |

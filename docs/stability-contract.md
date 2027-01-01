@@ -98,7 +98,7 @@ All Tier 1 functions follow **keyword-only (`*`) additive evolution**.
 * **Core top-level functions (4)**: `compile`, `run`, `inspect_design`, `detect_gpu`
 * **Core Verify DSL, streams & models (27)**:
   * Containers & specs: `Bench`, `State`, `Array`, `RefModel`, `ActorModel`, `InputConstraint`, `RandomWords`, `RandomBits`
-  * Decorators & primitives: `kernel`, `bfm`, `sequencer`, `seq_helper`, `tick`, `await_until`, `check`, `check_eq`, `debug_log`, `record_metric`
+  * Decorators & primitives: `ref_model`, `bfm`, `sequencer`, `seq_helper`, `tick`, `await_until`, `check`, `check_eq`, `debug_log`, `record_metric`
   * Fixed-width scalar types: `u1`, `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`
 
 ### 4.2 Core Signatures (Tier 1)
@@ -137,7 +137,7 @@ All Tier 1 functions follow **keyword-only (`*`) additive evolution**.
 ## 5. `rtljet.verify` Invariants, Actor C-ABI & `.tape v2` Contract
 
 1. **Fixed-width arithmetic & UB protection**: Two's-complement `u1..u64`/`i8..i64`; wrapping `+ - *`; truncate-toward-zero `// %` returning `0` on div-by-zero and `INT_MIN // -1 == INT_MIN`; mixed signed/unsigned forbidden (`RTLJ_TYPE_MIXED_SIGN`); constant OOB shifts fail (`RTLJ_EXPR_SHIFT_OOB`) and dynamic OOB shifts zero/sign-fill.
-2. **Declaration styles**: `@bfm` uses class attributes (`state`, `drive_ports`, `observe_ports`, `drive`/`step`); `@sequencer` uses decorator args + `async def`; `@kernel` uses typed function signatures.
+2. **Declaration styles**: `@bfm` uses class attributes (`state`, `drive_ports`, `observe_ports`, `drive`/`step`); `@sequencer` uses decorator args + `async def`; `@ref_model` uses typed function signatures.
 3. **Moore 2-phase cycle order & NBA writes**: `eff_reset` → Phase A Moore `drive()` → DUT comb → Phase B `step()`/`compare()`/assertions/coverage → DFF clock edge; `@sequencer` `bus.<drive_port>` writes take effect next cycle for GPU/CPU 0-Diff.
 4. **External Actor Bare-Metal C-ABI (immutable)**:
    * 3-entry ABI: `void <name>_init(void *ctx, uint64_t seed)`, `void <name>_drive(void *ctx, void *dut_in)`, `int32_t <name>_step(void *ctx, const void *dut_in, const void *dut_out)`;

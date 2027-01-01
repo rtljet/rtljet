@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Expanded Top-Level Exports (`rtljet.__all__`: 35 → 39)**: Added `InputConstraint`, `RandomBits`, `RandomWords`, and `record_metric` to top-level `rtljet` so testbenches can import all common verification primitives from `rtljet` directly.
 
 ### Changed
+- **Renamed `@kernel` → `@ref_model`**: Renamed the Python reference-model decorator from `@kernel` to `@ref_model` across `rtljet` and `rtljet.verify` so the three verification primitives align cleanly by role (`@ref_model` alongside `RefModel.from_c()` / `RefModel.from_llvm()`, `@bfm`, and `@sequencer`).
 - **Examples & Documentation (`README.md`, `examples/02_crc64_stream`)**: Added graceful no-GPU `inspect_design` fallback and clear documentation for `examples/02_crc64_stream`, removed the paused `/zh/` link from `README.md`, tightened prose, and unified introductory `Bench.run()` examples on `cycles=512`.
 
 ## [0.1.2] - 2027-01-01

@@ -1,4 +1,4 @@
-"""Lightweight Python @kernel AST-to-bare-metal-LLVM-IR frontend for RTLJet RefModel.
+"""Lightweight Python @ref_model AST-to-bare-metal-LLVM-IR frontend for RTLJet RefModel.
 
 Note on integer semantics:
 - All values are fixed-width two's-complement integers (`u1`..`u64`, `i8`..`i64`).
@@ -59,7 +59,7 @@ __all__ = [
     "i16",
     "i32",
     "i64",
-    "kernel",
+    "ref_model",
     "u1",
     "u8",
     "u16",
@@ -90,7 +90,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
         self.env = env
         self.const_env = const_env
         self.entry = fn.__name__
-        self._diag_context = f"@kernel '{self.entry}'"
+        self._diag_context = f"@ref_model '{self.entry}'"
 
         self._ssa_idx = 0
         self._lbl_idx = 0
@@ -122,7 +122,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
         return p
 
     def _compile_state_array_gep(self, node: ast.Subscript) -> tuple[StateField, str]:
-        """Resolve `st.arr[idx]` in @kernel (const or Known-Bits statically proven in-bounds only)."""
+        """Resolve `st.arr[idx]` in @ref_model (const or Known-Bits statically proven in-bounds only)."""
         if not (
             self.state_param is not None
             and self.state_layout is not None
@@ -131,7 +131,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
             and node.value.value.id == self.state_param
         ):
             raise ValueError(
-                f"Unsupported subscript '{ast.unparse(node)}' in @kernel; only State array fields can be indexed"
+                f"Unsupported subscript '{ast.unparse(node)}' in @ref_model; only State array fields can be indexed"
             )
         fname = node.value.attr
         if fname not in self.state_layout.field_map:
@@ -173,7 +173,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
         raise ValueError(
             f"RTLJ_KERNEL_DYNAMIC_ARR_IDX: Dynamic array index of type {idx_val.dtype} on "
             f"'{self.state_layout.cls_name}.{fname}' (length {arr_ty.length}) cannot be proven in-bounds "
-            "at compile time in @kernel; use a constant index, a bitmask / unsigned type with upper bound < N, "
+            "at compile time in @ref_model; use a constant index, a bitmask / unsigned type with upper bound < N, "
             "or move guarded dynamic indexing to @bfm / @sequencer."
         )
 
@@ -184,19 +184,19 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
                 return _Val(ssa=str(v), dtype=u1, const_int=v, max_bound=v)
             if isinstance(node.value, int):
                 return _const_val(node.value)
-            raise ValueError(f"Unsupported constant {node.value!r} in @kernel; only int/bool allowed")
+            raise ValueError(f"Unsupported constant {node.value!r} in @ref_model; only int/bool allowed")
 
         if isinstance(node, ast.Name):
             if node.id in self._locals:
                 if node.id not in self._init_locals:
                     raise ValueError(
-                        f"Local variable '{node.id}' may be read before assignment in @kernel '{self.entry}'"
+                        f"Local variable '{node.id}' may be read before assignment in @ref_model '{self.entry}'"
                     )
                 ptr, dtype = self._locals[node.id]
                 return self._emit_mem_load(dtype, ptr, prefix="ld")
             if node.id in self.const_env:
                 return _const_val(self.const_env[node.id])
-            raise ValueError(f"Undefined variable '{node.id}' in @kernel '{self.entry}'")
+            raise ValueError(f"Undefined variable '{node.id}' in @ref_model '{self.entry}'")
 
         if isinstance(node, ast.Attribute):
             if (
@@ -213,7 +213,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
                         f"Array field '{self.state_layout.cls_name}.{node.attr}' must be indexed with [idx]"
                     )
                 return self._emit_mem_load(f.dtype, self._state_field_gep(f), prefix="sld")
-            raise ValueError(f"Unsupported attribute access '{ast.unparse(node)}' in @kernel")
+            raise ValueError(f"Unsupported attribute access '{ast.unparse(node)}' in @ref_model")
 
         if isinstance(node, ast.Subscript):
             f, elem_ptr = self._compile_state_array_gep(node)
@@ -239,16 +239,16 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
             if isinstance(node.func, ast.Name) and node.func.id in _BUILTIN_SCALARS:
                 return self._emit_scalar_cast(node.func.id, node)
             raise ValueError(
-                f"Arbitrary function call '{ast.unparse(node)}' is forbidden in @kernel; "
+                f"Arbitrary function call '{ast.unparse(node)}' is forbidden in @ref_model; "
                 "only fixed-width casts u1/u8/u16/u32/u64/i8/i16/i32/i64/bool are allowed"
             )
 
-        raise ValueError(f"Unsupported expression '{ast.unparse(node)}' ({type(node).__name__}) in @kernel")
+        raise ValueError(f"Unsupported expression '{ast.unparse(node)}' ({type(node).__name__}) in @ref_model")
 
     def _store_target(self, target: ast.AST, val: _Val, explicit_type: ScalarType | None = None) -> None:
         if isinstance(target, ast.Name):
             if target.id == self.state_param:
-                raise ValueError(f"Cannot reassign state parameter '{target.id}' in @kernel")
+                raise ValueError(f"Cannot reassign state parameter '{target.id}' in @ref_model")
             if target.id in self._locals:
                 ptr, dtype = self._locals[target.id]
                 if explicit_type is not None and explicit_type != dtype:
@@ -285,7 +285,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
             assert isinstance(f.dtype, ArrayType)
             self._emit_mem_store(f.dtype.elem, elem_ptr, val, prefix="ast")
             return
-        raise ValueError(f"Unsupported assignment target '{ast.unparse(target)}' in @kernel")
+        raise ValueError(f"Unsupported assignment target '{ast.unparse(target)}' in @ref_model")
 
     def _compile_stmts(self, stmts: Sequence[ast.stmt]) -> None:
         for stmt in stmts:
@@ -302,14 +302,14 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
 
         if isinstance(stmt, ast.Assign):
             if len(stmt.targets) != 1:
-                raise ValueError("Chained assignments 'a = b = ...' are not supported in @kernel")
+                raise ValueError("Chained assignments 'a = b = ...' are not supported in @ref_model")
             val = self._compile_expr(stmt.value)
             self._store_target(stmt.targets[0], val)
             return
 
         if isinstance(stmt, ast.AnnAssign):
             if stmt.value is None:
-                raise ValueError(f"Annotated variable '{ast.unparse(stmt.target)}' must have an initializer in @kernel")
+                raise ValueError(f"Annotated variable '{ast.unparse(stmt.target)}' must have an initializer in @ref_model")
             dtype = _resolve_type_expr(ast.unparse(stmt.annotation), self.env)
             if not isinstance(dtype, ScalarType):
                 raise ValueError(f"Local variable annotation must be a scalar type, got {dtype!r}")
@@ -382,9 +382,9 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
 
         if isinstance(stmt, ast.For):
             if stmt.orelse:
-                raise ValueError("for...else is not supported in @kernel")
+                raise ValueError("for...else is not supported in @ref_model")
             if not isinstance(stmt.target, ast.Name):
-                raise ValueError("for-loop target must be a simple variable name in @kernel")
+                raise ValueError("for-loop target must be a simple variable name in @ref_model")
             if stmt.target.id == self.state_param:
                 raise ValueError(f"for-loop target cannot shadow state parameter '{stmt.target.id}'")
             if stmt.target.id in self._locals and self._locals[stmt.target.id][1] != i32:
@@ -399,7 +399,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
                 and not stmt.iter.keywords
                 and 1 <= len(stmt.iter.args) <= 3
             ):
-                raise ValueError("@kernel for-loops only support statically bounded 'range(start, stop, step)'")
+                raise ValueError("@ref_model for-loops only support statically bounded 'range(start, stop, step)'")
 
             rargs = [self._eval_const_int(a) for a in stmt.iter.args]
             if len(rargs) == 1:
@@ -409,10 +409,10 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
             else:
                 start, stop, step = rargs[0], rargs[1], rargs[2]
             if step == 0:
-                raise ValueError("range() step cannot be 0 in @kernel")
+                raise ValueError("range() step cannot be 0 in @ref_model")
             for bnd in (start, stop, step):
                 if not i32.fits(bnd):
-                    raise ValueError(f"range() bound {bnd} out of i32 range in @kernel")
+                    raise ValueError(f"range() bound {bnd} out of i32 range in @ref_model")
 
             cnt_ptr = self._next_ssa("fcnt")
             self._allocas.append(f"  {cnt_ptr} = alloca i64, align 8")
@@ -461,28 +461,28 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
 
         if isinstance(stmt, ast.Break):
             if not self._loop_stack:
-                raise ValueError("'break' outside loop in @kernel")
+                raise ValueError("'break' outside loop in @ref_model")
             self._emit(f"  br label %{self._loop_stack[-1][1]}")
             self._terminated = True
             return
 
         if isinstance(stmt, ast.Continue):
             if not self._loop_stack:
-                raise ValueError("'continue' outside loop in @kernel")
+                raise ValueError("'continue' outside loop in @ref_model")
             self._emit(f"  br label %{self._loop_stack[-1][0]}")
             self._terminated = True
             return
 
         if isinstance(stmt, ast.Return):
             if stmt.value is None:
-                raise ValueError("@kernel function must return a value")
+                raise ValueError("@ref_model function must return a value")
             if not self.is_multi_out:
                 val = self._coerce(self._compile_expr(stmt.value), self.return_types[0])
                 self._emit(f"  ret {self.return_types[0].llvm_type} {val.ssa}")
             else:
                 if not isinstance(stmt.value, ast.Tuple) or len(stmt.value.elts) != len(self.return_types):
                     raise ValueError(
-                        f"Multi-output @kernel '{self.entry}' must return a {len(self.return_types)}-tuple"
+                        f"Multi-output @ref_model '{self.entry}' must return a {len(self.return_types)}-tuple"
                     )
                 for oi, (elt, rty) in enumerate(zip(stmt.value.elts, self.return_types)):
                     val = self._coerce(self._compile_expr(elt), rty)
@@ -491,16 +491,16 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
             self._terminated = True
             return
 
-        raise ValueError(f"Unsupported statement '{type(stmt).__name__}' in @kernel '{self.entry}'")
+        raise ValueError(f"Unsupported statement '{type(stmt).__name__}' in @ref_model '{self.entry}'")
 
     def compile(self) -> tuple[str, str | None, int, tuple[str, ...], tuple[ScalarType, ...]]:
         args = self.func_ast.args
         if args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or args.defaults:
-            raise ValueError(f"@kernel '{self.entry}' only supports plain positional parameters without defaults")
+            raise ValueError(f"@ref_model '{self.entry}' only supports plain positional parameters without defaults")
 
         sig_ann = getattr(self.fn, "__annotations__", {})
         if "return" not in sig_ann:
-            raise ValueError(f"@kernel '{self.entry}' requires an explicit return type annotation")
+            raise ValueError(f"@ref_model '{self.entry}' requires an explicit return type annotation")
         ret_resolved = _resolve_type_expr(sig_ann["return"], self.env)
         if isinstance(ret_resolved, ScalarType):
             self.return_types = (ret_resolved,)
@@ -511,25 +511,25 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
             if not self.is_multi_out:
                 self.return_types = (ret_resolved[0],)
         else:
-            raise ValueError(f"Unsupported return type {ret_resolved!r} in @kernel '{self.entry}'")
+            raise ValueError(f"Unsupported return type {ret_resolved!r} in @ref_model '{self.entry}'")
 
         for idx, arg in enumerate(args.args):
             if arg.arg not in sig_ann:
-                raise ValueError(f"@kernel '{self.entry}' parameter '{arg.arg}' requires a type annotation")
+                raise ValueError(f"@ref_model '{self.entry}' parameter '{arg.arg}' requires a type annotation")
             if self.is_multi_out and _OUT_PARAM_RE.match(arg.arg):
                 raise ValueError(
-                    f"Parameter '{arg.arg}' in multi-output @kernel '{self.entry}' collides with reserved output name"
+                    f"Parameter '{arg.arg}' in multi-output @ref_model '{self.entry}' collides with reserved output name"
                 )
             resolved = _resolve_type_expr(sig_ann[arg.arg], self.env)
             if isinstance(resolved, type) and issubclass(resolved, State):
                 if idx != 0:
-                    raise ValueError(f"State parameter '{arg.arg}' must be the first parameter of @kernel")
+                    raise ValueError(f"State parameter '{arg.arg}' must be the first parameter of @ref_model")
                 self.state_param = arg.arg
                 self.state_layout = _layout_state(resolved, self.env)
             elif isinstance(resolved, ScalarType):
                 self.input_params.append((arg.arg, resolved))
             else:
-                raise ValueError(f"Unsupported parameter type {resolved!r} for '{arg.arg}' in @kernel")
+                raise ValueError(f"Unsupported parameter type {resolved!r} for '{arg.arg}' in @ref_model")
 
         # Store input params into entry allocas so they can be read/reassigned cleanly
         for pname, pty in self.input_params:
@@ -539,7 +539,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
 
         self._compile_stmts(self.func_ast.body)
         if not self._terminated:
-            raise ValueError(f"Not all control paths in @kernel '{self.entry}' return a value")
+            raise ValueError(f"Not all control paths in @ref_model '{self.entry}' return a value")
 
         ir_lines: list[str] = []
         reset_entry: str | None = None
@@ -615,7 +615,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
 
 @dataclass(frozen=True)
 class KernelRef:
-    """Compiled Python @kernel reference model ready to bind into Bench.compare() or RefModel."""
+    """Compiled Python @ref_model reference model ready to bind into Bench.compare() or RefModel."""
 
     entry: str
     llvm_ir: str
@@ -646,7 +646,7 @@ class KernelRef:
         if isinstance(outputs, str):
             if len(self.return_types) != 1:
                 raise ValueError(
-                    f"Multi-output @kernel '{self.entry}' requires a dict mapping {len(self.return_types)} outputs"
+                    f"Multi-output @ref_model '{self.entry}' requires a dict mapping {len(self.return_types)} outputs"
                 )
             out_map = {"return": outputs}
         else:
@@ -655,11 +655,11 @@ class KernelRef:
                 expected_keys = {f"out_{i}" for i in range(len(self.return_types))}
                 if set(out_map.keys()) != expected_keys:
                     raise ValueError(
-                        f"Multi-output @kernel '{self.entry}' outputs keys must be {sorted(expected_keys)}, "
+                        f"Multi-output @ref_model '{self.entry}' outputs keys must be {sorted(expected_keys)}, "
                         f"got {sorted(out_map.keys())}"
                     )
             elif len(out_map) != 1:
-                raise ValueError(f"Single-output @kernel '{self.entry}' expects exactly 1 output mapping")
+                raise ValueError(f"Single-output @ref_model '{self.entry}' expects exactly 1 output mapping")
         return RefModel(
             llvm_ir=self.llvm_ir,
             entry=self.entry,
@@ -671,16 +671,16 @@ class KernelRef:
         )
 
 
-def kernel(fn: Callable[..., Any]) -> KernelRef:
+def ref_model(fn: Callable[..., Any]) -> KernelRef:
     """Compile a restricted typed Python function into a bare-metal NVPTX64 LLVM IR KernelRef."""
     if not inspect.isfunction(fn):
-        raise TypeError("@kernel can only decorate a Python function")
+        raise TypeError("@ref_model can only decorate a Python function")
 
     src = textwrap.dedent(inspect.getsource(fn))
     mod = ast.parse(src)
     func_nodes = [n for n in mod.body if isinstance(n, ast.FunctionDef)]
     if len(func_nodes) != 1:
-        raise ValueError(f"@kernel could not locate single function definition for '{fn.__name__}'")
+        raise ValueError(f"@ref_model could not locate single function definition for '{fn.__name__}'")
     func_ast = func_nodes[0]
 
     # Collect type & read-only integer constant environment from globals, closure, and defining frame

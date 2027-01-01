@@ -1,4 +1,4 @@
-"""Example 02: Streaming CRC64 with valid/ready backpressure, @kernel & assertions."""
+"""Example 02: Streaming CRC64 with valid/ready backpressure, @ref_model & assertions."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import argparse
 from pathlib import Path
 
 from rtljet import detect_gpu, inspect_design
-from rtljet.verify import Bench, RandomWords, State, kernel, u1, u64
+from rtljet.verify import Bench, RandomWords, State, ref_model, u1, u64
 
 HERE = Path(__file__).resolve().parent
 
@@ -15,7 +15,7 @@ class CrcState(State):
     acc: u64 = 0
 
 
-@kernel
+@ref_model
 def crc64_ref(st: CrcState, data: u64, last: u1) -> u64:
     nxt = ((st.acc << 1) | (st.acc >> 63)) ^ data ^ 0x9E3779B97F4A7C15
     st.acc = u64(0) if last else nxt
