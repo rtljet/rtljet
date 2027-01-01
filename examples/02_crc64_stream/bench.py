@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from rtljet import detect_gpu, inspect_design
 from rtljet.verify import Bench, RandomWords, State, kernel, u1, u64
 
 HERE = Path(__file__).resolve().parent
@@ -28,6 +29,19 @@ def main() -> int:
     ap.add_argument("--frames", type=int, default=8)
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
+
+    if args.backend == "gpu" and detect_gpu() is None:
+        rep = inspect_design(
+            filelists_rel=[HERE / "rtl" / "crc64_ip.f"],
+            top="crc64_stream",
+            frontend="slang",
+        )
+        print(
+            f"[no-gpu] Verified SV filelist via inspect_design(top={rep.module!r}); "
+            "skipping GPU execution (drive_stream + align='ordered' currently requires "
+            "an NVIDIA GPU; see examples 01/03/04 for CPU-only runnable demos)."
+        )
+        return 0
 
     tb = Bench(
         filelists_rel=[HERE / "rtl" / "crc64_ip.f"],
