@@ -5,6 +5,14 @@ All notable changes to `rtljet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2027-01-01
+
+### Fixed
+- **Resumable Toolchain Downloads (`toolchain.py`)**: Enforced strict `Content-Length` truncation detection in `_download_http_to()` with automatic HTTP `Range` (`206 Partial Content`) / `If-Range` resume and retry backoff (up to 4 retries) before falling back to secondary mirrors. Eliminates false `RTLJ_TOOLCHAIN_CHECKSUM_MISMATCH` failures when a mid-stream network/CDN disconnect truncates the archive transfer, while continuing to fail fast on disallowed redirect schemes.
+
+### Changed
+- **Documentation (`README.md`)**: Expanded `@kernel` explanation and step-by-step inline comments on the Python `Bench` verification example.
+
 ## [0.1.1] - 2027-01-01
 
 ### Added
