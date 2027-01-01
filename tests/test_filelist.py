@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 from pathlib import Path
 
 import pytest
 
 from rtljet.frontend.filelist import (
     FilelistSpec,
+    build_resolved_deps_records,
     compute_logical_dep_name,
     extract_verilator_prebuild_deps,
     is_verilator_tool_dep,
@@ -22,6 +24,7 @@ from rtljet.frontend.filelist import (
     validate_hier_net_identifier,
     validate_top_identifier,
 )
+from rtljet.repro.tape import is_prebuilt_json_manifest, verify_manifest_source_hashes
 from rtljet.toolchain import find_verilator
 
 
@@ -308,9 +311,11 @@ def test_identifier_validation_and_compile_design_rejection(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="RTLJ_INVALID_IDENTIFIER"):
         validate_define_entry("FOO\n=1")
 
-    # resolve_design_inputs rejects missing/empty inputs cleanly
+    # compile_design rejects invalid top identifier cleanly
+    from rtljet.compiler import compile_design
+
     with pytest.raises(ValueError, match="RTLJ_INVALID_IDENTIFIER"):
-        validate_top_identifier("../evil")
+        compile_design("dummy.sv", top="../evil")
 
 
 # ---------------------------------------------------------------------------
@@ -442,5 +447,235 @@ def test_extract_verilator_prebuild_deps_live_spaces_shadow_symlink(tmp_path: Pa
     assert compute_logical_dep_name(local_hdr, [top_sv], [inc_hi, inc_lo]) == "src_dir[0]:local hdr.svh"
     if has_sym:
         assert compute_logical_dep_name(sym_target, [top_sv], [inc_hi, inc_lo]) == "tree:real target.svh"
+
+
+# ---------------------------------------------------------------------------
+# 4. Strict Positional M2 & Prebuilt JSON Compatibility (tape.py)
+# ---------------------------------------------------------------------------
+
+
+def test_m2_strict_positional_rejects_reordered_duplicate_and_length_mismatch(tmp_path: Path) -> None:
+    a = tmp_path / "a.sv"
+    b = tmp_path / "b.sv"
+    a.write_text("module a; endmodule\n", encoding="utf-8")
+    b.write_text("module b; endmodule\n", encoding="utf-8")
+
+    manifest = {
+        "sources": [str(a.resolve()), str(b.resolve())],
+        "source_hashes": {
+            str(a.resolve()): _sha256(a),
+            str(b.resolve()): _sha256(b),
+        },
+    }
+
+    assert verify_manifest_source_hashes(manifest, [a, b], label="target") is True
+
+    with pytest.raises(ValueError, match="wrong position"):
+        verify_manifest_source_hashes(manifest, [b, a], label="target")
+
+    with pytest.raises(ValueError, match="duplicates"):
+        verify_manifest_source_hashes(manifest, [a, a], label="target")
+
+    reloc_dir = tmp_path / "reloc"
+    reloc_dir.mkdir()
+    ra = reloc_dir / "a.sv"
+    rb = reloc_dir / "b.sv"
+    ra.write_bytes(a.read_bytes())
+    rb.write_bytes(b.read_bytes())
+    assert verify_manifest_source_hashes(manifest, [ra, rb], label="target") is True
+    with pytest.raises(ValueError, match="modified since compilation"):
+        verify_manifest_source_hashes(manifest, [rb, ra], label="target")
+
+    with pytest.raises(ValueError, match="source count mismatch"):
+        verify_manifest_source_hashes(manifest, [a], label="target")
+    with pytest.raises(ValueError, match="source count mismatch"):
+        verify_manifest_source_hashes(manifest, [a, b, a], label="target")
+
+    id1 = tmp_path / "id1.sv"
+    id2 = tmp_path / "id2.sv"
+    id1.write_text("module same; endmodule\n", encoding="utf-8")
+    id2.write_text("module same; endmodule\n", encoding="utf-8")
+    m_same = {
+        "sources": [str(id1.resolve()), str(id2.resolve())],
+        "source_hashes": {
+            str(id1.resolve()): _sha256(id1),
+            str(id2.resolve()): _sha256(id2),
+        },
+    }
+    assert verify_manifest_source_hashes(m_same, [id1, id2], label="target") is True
+    with pytest.raises(ValueError, match="duplicates"):
+        verify_manifest_source_hashes(m_same, [id1, id1], label="target")
+    with pytest.raises(ValueError, match="wrong position"):
+        verify_manifest_source_hashes(m_same, [id2, id1], label="target")
+
+    try:
+        id2.unlink()
+        id2.symlink_to(id1)
+        with pytest.raises(ValueError, match="duplicates"):
+            verify_manifest_source_hashes(m_same, [id1, id2], label="target")
+    except OSError:
+        pass
+
+
+def test_m2_malformed_recipe_filelist_override_and_no_verilator_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sv = tmp_path / "top.sv"
+    sv.write_text("module top; endmodule\n", encoding="utf-8")
+    fl = tmp_path / "d.f"
+    fl.write_text("top.sv\n", encoding="utf-8")
+
+    m_no_fl = {"sources": [str(sv.resolve())], "source_hashes": {str(sv.resolve()): _sha256(sv)}}
+    with pytest.raises(ValueError, match="filelist count mismatch"):
+        verify_manifest_source_hashes(m_no_fl, [sv], filelists=[fl])
+
+    m_one_fl = {
+        **m_no_fl,
+        "filelists": [str(fl.resolve())],
+        "filelist_hashes": {str(fl.resolve()): _sha256(fl)},
+    }
+    with pytest.raises(ValueError, match="filelist count mismatch"):
+        verify_manifest_source_hashes(m_one_fl, [sv], filelists=[])
+
+    m_bad_rec1 = {"sources": [str(sv.resolve())], "effective_recipe": {"schema_version": 1, "resolved_deps": []}}
+    with pytest.raises(ValueError, match="source_content_digests"):
+        verify_manifest_source_hashes(m_bad_rec1, [sv])
+
+    m_bad_rec2 = {
+        **m_no_fl,
+        "effective_recipe": {
+            "schema_version": 1,
+            "source_content_digests": [_sha256(sv)],
+            "resolved_deps": {"not": "a_list"},
+        },
+    }
+    with pytest.raises(ValueError, match="resolved_deps"):
+        verify_manifest_source_hashes(m_bad_rec2, [sv])
+
+    m_valid_rec = {
+        **m_no_fl,
+        "effective_recipe": {
+            "schema_version": 1,
+            "source_content_digests": [_sha256(sv)],
+            "resolved_deps": [
+                {"logical_name": "src[0]:top.sv", "path": str(sv.resolve()), "sha256": _sha256(sv)}
+            ],
+        },
+    }
+    monkeypatch.setattr("rtljet.toolchain.find_verilator", lambda: None)
+    with pytest.raises(ValueError, match="requires 'verilator'"):
+        verify_manifest_source_hashes(m_valid_rec, [sv])
+
+
+def test_m2_prebuilt_json_and_legacy_single_json_channel(tmp_path: Path) -> None:
+    nl = tmp_path / "prebuilt.json"
+    nl.write_text('{"modules": {}}\n', encoding="utf-8")
+    rtl1 = tmp_path / "pkg.sv"
+    rtl2 = tmp_path / "top.sv"
+    rtl1.write_text("package p; endpackage\n", encoding="utf-8")
+    rtl2.write_text("module top; endmodule\n", encoding="utf-8")
+
+    m_prebuilt = {
+        "frontend_used": "prebuilt_json",
+        "effective_recipe": None,
+        "sources": [str(nl.resolve())],
+        "source_hashes": {str(nl.resolve()): _sha256(nl)},
+    }
+    assert is_prebuilt_json_manifest(m_prebuilt)
+    assert verify_manifest_source_hashes(m_prebuilt, [rtl1, rtl2], label="target") is False
+
+    m_legacy_json = {
+        "sources": [str(nl.resolve())],
+        "source_hashes": {str(nl.resolve()): _sha256(nl)},
+    }
+    assert is_prebuilt_json_manifest(m_legacy_json)
+    assert verify_manifest_source_hashes(m_legacy_json, [rtl1, rtl2], label="target") is False
+
+    m_prebuilt_bad = {
+        **m_prebuilt,
+        "effective_recipe": [],
+    }
+    with pytest.raises(ValueError, match="effective_recipe"):
+        verify_manifest_source_hashes(m_prebuilt_bad, [rtl1, rtl2], label="target")
+
+    nl.write_text('{"modules": {"tampered": {}}}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="modified since compilation"):
+        verify_manifest_source_hashes(m_prebuilt, [rtl1, rtl2], label="target")
+
+
+@pytest.mark.skipif(find_verilator() is None, reason="verilator not found")
+def test_m2_relocation_after_delete_and_shadowing_detection(tmp_path: Path) -> None:
+    tree_a = tmp_path / "orig_tree"
+    (tree_a / "rtl").mkdir(parents=True)
+    (tree_a / "inc_hi").mkdir()
+    (tree_a / "inc_lo").mkdir()
+
+    hdr_lo = tree_a / "inc_lo" / "cfg.svh"
+    hdr_lo.write_text("`define CFG_K 8'hAA\n", encoding="utf-8")
+    top_a = tree_a / "rtl" / "top.sv"
+    top_a.write_text(
+        '`include "cfg.svh"\n'
+        'module top(output logic [7:0] y); assign y = `CFG_K; endmodule\n',
+        encoding="utf-8",
+    )
+    fl_a = tree_a / "design.f"
+    fl_a.write_text("+incdir+inc_hi+inc_lo\nrtl/top.sv\n", encoding="utf-8")
+
+    spec_a = parse_filelist(fl_a, relative_to_file=True, cwd=tree_a)
+    deps_a = extract_verilator_prebuild_deps(
+        spec_a.sources,
+        include_dirs=spec_a.include_dirs,
+        extra_flags=("--relative-includes", "--default-language", "1800-2017"),
+    )
+    resolved_recs = build_resolved_deps_records(
+        [p for p, _ in deps_a], spec_a.sources, spec_a.include_dirs
+    )
+    manifest = {
+        "sources": [str(s) for s in spec_a.sources],
+        "include_dirs": [str(d) for d in spec_a.include_dirs],
+        "filelists": [str(f) for f in spec_a.filelist_paths],
+        "filelist_hashes": dict(spec_a.filelist_hashes),
+        "source_hashes": {str(s): _sha256(s) for s in spec_a.sources},
+        "effective_recipe": {
+            "schema_version": 1,
+            "frontend_used": "slang",
+            "sv_std": "1800-2017",
+            "synthesis_define": True,
+            "formal_define": False,
+            "ignore_timing": True,
+            "ignore_assertions": False,
+            "single_unit": True,
+            "defines": [],
+            "source_content_digests": [_sha256(s) for s in spec_a.sources],
+            "resolved_deps": resolved_recs,
+        },
+    }
+
+    assert verify_manifest_source_hashes(manifest, spec_a.sources, include_dirs=spec_a.include_dirs) is True
+
+    shadow_hdr = tree_a / "inc_hi" / "cfg.svh"
+    shadow_hdr.write_text("`define CFG_K 8'hAA\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="resolved RTL dependency graph has changed"):
+        verify_manifest_source_hashes(manifest, spec_a.sources, include_dirs=spec_a.include_dirs)
+    shadow_hdr.unlink()
+
+    tree_b = tmp_path / "relocated_tree"
+    shutil.copytree(tree_a, tree_b)
+    shutil.rmtree(tree_a)
+    assert not tree_a.exists()
+
+    spec_b = parse_filelist(tree_b / "design.f", relative_to_file=True, cwd=tree_b)
+    with pytest.raises(ValueError, match="filelist.*missing"):
+        verify_manifest_source_hashes(manifest, spec_b.sources, include_dirs=spec_b.include_dirs)
+
+    assert (
+        verify_manifest_source_hashes(
+            manifest,
+            spec_b.sources,
+            include_dirs=spec_b.include_dirs,
+            filelists=spec_b.filelist_paths,
+        )
+        is True
+    )
 
 

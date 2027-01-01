@@ -329,13 +329,31 @@ class _StrictHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
+def _http_user_agent() -> str:
+    """Return a non-default User-Agent header so CDNs/WAFs do not reject `Python-urllib/*`."""
+    pkg = sys.modules.get("rtljet")
+    ver = getattr(pkg, "__version__", None) if pkg is not None else None
+    if not ver:
+        try:
+            from importlib.metadata import version as _pkg_version
+
+            ver = _pkg_version("rtljet")
+        except Exception:
+            ver = "dev"
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return f"rtljet/{ver} (Python/{py_ver}; {sys.platform})"
+
+
 def _urlopen_http(url: str, *, timeout: float):
     if not _is_http_url(url):
         raise ToolchainError(
             f"RTLJ_TOOLCHAIN_INVALID_REGISTRY: disallowed URL scheme in {url!r} (only http/https allowed)"
         )
+    ua = _http_user_agent()
     opener = urllib.request.build_opener(_StrictHttpRedirectHandler)
-    return opener.open(url, timeout=timeout)
+    opener.addheaders = [("User-Agent", ua)]
+    req = urllib.request.Request(url, headers={"User-Agent": ua})
+    return opener.open(req, timeout=timeout)
 
 
 def _file_uri_to_path(uri: str) -> Path:

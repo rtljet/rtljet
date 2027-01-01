@@ -9,7 +9,7 @@ import tempfile
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 from rtljet.frontend.filelist import validate_top_identifier
 from rtljet.repro.diff import diff_tape_rtl
@@ -231,6 +231,8 @@ def make_cpu_actor_predicate(
     out_dir: str | Path,
     checker_id: int | None = None,
     subcode: int | None = None,
+    vir: object | None = None,
+    runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
 ) -> Callable[[Path], bool]:
     """Build a failure predicate using the cached CPU Verilator backend for Actor/Sequencer faults.
 
@@ -241,7 +243,7 @@ def make_cpu_actor_predicate(
     from rtljet.verify.cpu_runner import run_bench_cpu
 
     out_root = Path(out_dir).resolve()
-    vir = bench.lower()  # type: ignore[attr-defined]
+    eff_vir = vir if vir is not None else bench.lower()  # type: ignore[attr-defined]
     baseline_words: list[int] | None = None
 
     def _pred(candidate_tape: Path) -> bool:
@@ -261,7 +263,7 @@ def make_cpu_actor_predicate(
             return False
         res, _ = run_bench_cpu(
             bench,
-            vir,
+            eff_vir,  # type: ignore[arg-type]
             instances=1,
             cycles=header.cycles,
             seed=header.seed,
@@ -269,6 +271,7 @@ def make_cpu_actor_predicate(
             waveform=None,
             waveform_instance=header.instance_id,
             inst_start=header.instance_id,
+            runtime_params=runtime_params,
         )
         ff = res.first_fail
         if ff is None:

@@ -612,3 +612,144 @@ def test_formal_ignore_assertions_print_tiering_and_sv_hint(tmp_path: Path) -> N
     with pytest.raises(FrontendSynthesisError) as exc_typo:
         synthesize_design([typo], "plain_typo", tmp_path / "err_typo", frontend="yosys")
     assert exc_typo.value.code == "RTLJ_SYNTHESIS_FAILED"
+
+
+def test_g_f1_3_reloc_delete_original_tree_gpu_cpu_witness_and_cli(tmp_path: Path) -> None:
+    """End-to-end relocation gate: copy RTL + -I headers + .f to new tree, delete original tree,
+    and verify CPU/GPU fail & witness repro plus CLI repro/diff all pass."""
+    import shutil
+
+    from rtljet.cli import main as cli_main
+    from rtljet.compiler import compile_design
+    from rtljet.repro import diff_tape_rtl, export_gpu_tape
+    from rtljet.runtime.cuda import detect_gpu
+    from rtljet.toolchain import find_tool, find_verilator
+    from rtljet.verify import Bench
+
+    if not (_HAS_SLANG and detect_gpu() is not None and find_verilator() is not None and find_tool("opt") is not None):
+        pytest.skip("requires slang + GPU + verilator + LLVM opt")
+
+    tree_a = tmp_path / "orig_tree_alpha"
+    (tree_a / "rtl").mkdir(parents=True)
+    (tree_a / "inc").mkdir()
+
+    (tree_a / "inc" / "reloc_defs.svh").write_text("`define FAIL_TAG 8'hA5\n", encoding="utf-8")
+    (tree_a / "rtl" / "reloc_pkg.sv").write_text(
+        "package reloc_pkg;\n"
+        "  typedef struct packed { logic [7:0] val; } pkt_t;\n"
+        "endpackage\n",
+        encoding="utf-8",
+    )
+    (tree_a / "rtl" / "reloc_top.sv").write_text(
+        '`include "reloc_defs.svh"\n'
+        "module reloc_top\n"
+        "  import reloc_pkg::*;\n"
+        "(\n"
+        "  input  logic       clk,\n"
+        "  input  logic       rst_n,\n"
+        "  input  logic [7:0] din,\n"
+        "  output logic [7:0] cnt,\n"
+        "  output logic [7:0] q\n"
+        ");\n"
+        "  pkt_t p;\n"
+        "  assign p.val = din ^ `FAIL_TAG;\n"
+        "  always_ff @(posedge clk) begin\n"
+        "    if (!rst_n) begin\n"
+        "      cnt <= 8'h00;\n"
+        "      q   <= 8'h00;\n"
+        "    end else begin\n"
+        "      cnt <= cnt + 8'h01;\n"
+        "      q   <= p.val;\n"
+        "    end\n"
+        "  end\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    fl_a = tree_a / "design.f"
+    fl_a.write_text(
+        "+incdir+inc\n"
+        "rtl/reloc_pkg.sv\n"
+        "rtl/reloc_top.sv\n",
+        encoding="utf-8",
+    )
+
+    out_gpu = tmp_path / "out_gpu"
+    out_cpu = tmp_path / "out_cpu"
+    out_raw = tmp_path / "out_raw"
+
+    tb_gpu = Bench(filelists_rel=[fl_a], top="reloc_top", mode="word", frontend="slang", reset_cycles=2)
+    tb_gpu.cover("cnt_cov", "cnt", bins={"hit3": 3})
+    tb_gpu.assert_always("cnt_lt_6", "cnt < 6")
+    res_gpu = tb_gpu.run(instances=8, cycles=20, seed=42, backend="gpu", out_dir=out_gpu)
+    assert not res_gpu.passed and res_gpu.first_fail is not None
+    gpu_wit = res_gpu.witnesses["cnt_cov"]["hit3"]
+
+    tb_cpu = Bench(filelists_rel=[fl_a], top="reloc_top", mode="word", frontend="slang", reset_cycles=2)
+    tb_cpu.cover("cnt_cov", "cnt", bins={"hit3": 3})
+    tb_cpu.assert_always("cnt_lt_6", "cnt < 6")
+    res_cpu = tb_cpu.run(instances=4, cycles=20, seed=42, backend="cpu", out_dir=out_cpu)
+    assert not res_cpu.passed and res_cpu.first_fail is not None
+    cpu_wit = res_cpu.witnesses["cnt_cov"]["hit3"]
+
+    art_raw = compile_design(filelists_rel=[fl_a], top="reloc_top", out_dir=out_raw, mode="word", frontend="slang")
+    tape_v2 = tmp_path / "shared.tape"
+    export_gpu_tape(res_gpu.manifest_path, instance_id=0, seed=42, cycles=15, tape_out=tape_v2)
+
+    tree_b = tmp_path / "relocated_tree_beta" / "deep"
+    shutil.copytree(tree_a, tree_b)
+    shutil.rmtree(tree_a)
+    assert not tree_a.exists()
+    fl_b = tree_b / "design.f"
+
+    with pytest.raises(ValueError, match="missing"):
+        res_gpu.first_fail.repro(waveform_out=tmp_path / "should_fail.vcd")
+
+    gpu_fail_rep = res_gpu.first_fail.repro(waveform_out=tmp_path / "gpu_fail.vcd", filelists_rel=[fl_b])
+    assert gpu_fail_rep.parity_ok and gpu_fail_rep.waveform_path and gpu_fail_rep.waveform_path.is_file()
+    assert gpu_fail_rep.rtl_provenance_verified is True
+
+    gpu_wit_rep = gpu_wit.repro(waveform_out=tmp_path / "gpu_wit.vcd", filelists_rel=[fl_b])
+    assert gpu_wit_rep.parity_ok and gpu_wit_rep.fail_cycle == gpu_wit.cycle
+    assert gpu_wit_rep.waveform_path and gpu_wit_rep.waveform_path.is_file()
+
+    cpu_fail_rep = res_cpu.first_fail.repro(waveform_out=tmp_path / "cpu_fail.vcd", filelists_rel=[fl_b])
+    assert cpu_fail_rep.parity_ok and cpu_fail_rep.artifact_hash == res_cpu.artifact_hash
+    assert cpu_fail_rep.waveform_path and cpu_fail_rep.waveform_path.is_file()
+
+    cpu_wit_rep = cpu_wit.repro(waveform_out=tmp_path / "cpu_wit.vcd", filelists_rel=[fl_b])
+    assert cpu_wit_rep.parity_ok and cpu_wit_rep.artifact_hash == res_cpu.artifact_hash
+    assert cpu_wit_rep.waveform_path and cpu_wit_rep.waveform_path.is_file()
+
+    assert cli_main(["inspect", "-F", str(fl_b), "--top", "reloc_top", "--frontend", "slang"]) == 0
+    assert (
+        cli_main([
+            "repro",
+            str(art_raw.manifest),
+            "--verify-parity",
+            "-n", "8",
+            "-c", "20",
+            "--seed", "42",
+            "-F", str(fl_b),
+        ])
+        == 0
+    )
+    assert (
+        cli_main([
+            "diff",
+            str(tape_v2),
+            str(res_gpu.manifest_path),
+            str(res_gpu.manifest_path),
+            "--gold-filelist-rel", str(fl_b),
+            "--gate-filelist-rel", str(fl_b),
+        ])
+        == 0
+    )
+
+    diff_res = diff_tape_rtl(
+        tape_v2,
+        res_gpu.manifest_path,
+        res_gpu.manifest_path,
+        gold_filelists_rel=[fl_b],
+        gate_filelists_rel=[fl_b],
+    )
+    assert diff_res.equivalent is True and diff_res.rtl_provenance_verified is True

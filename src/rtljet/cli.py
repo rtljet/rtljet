@@ -69,15 +69,60 @@ def _tool_version_line(exe: str, flag: str = "--version") -> str | None:
     return out.splitlines()[0].strip() if out else None
 
 
-def _cmd_info(_args: argparse.Namespace) -> int:
+def _cmd_info(args: argparse.Namespace) -> int:
     yosys_exe = find_yosys()
     verilator_exe = find_verilator()
+    yver = get_yosys_version(yosys_exe) if yosys_exe else None
+    sinfo = discover_yosys_slang(yosys_bin=yosys_exe) if yosys_exe else None
+    vver = _tool_version_line(verilator_exe, "--version") if verilator_exe else None
+    extra_tools = {
+        name: (find_tool(name) if name not in ("ptxas", "nvidia-smi") else shutil.which(name))
+        for name in ("opt", "llc", "llvm-link", "clang", "llvm-nm", "g++", "make", "ptxas", "nvidia-smi")
+    }
+    cpu = detect_cpu()
+    cuda_st = _probe_cuda_status()
+    gpu = cuda_st["gpu"]
+
+    if getattr(args, "json", False):
+        payload: dict[str, object] = {
+            "version": __version__,
+            "tools": {
+                "yosys": {"path": yosys_exe, "version": yver},
+                "yosys_slang": {
+                    "available": bool(sinfo.available) if sinfo is not None else False,
+                    "builtin": bool(sinfo.builtin) if sinfo is not None else False,
+                    "version": sinfo.slang_version if sinfo is not None else None,
+                    "error": sinfo.error if sinfo is not None else None,
+                },
+                "verilator": {"path": verilator_exe, "version": vver},
+                **{name: {"path": path} for name, path in extra_tools.items()},
+            },
+            "cpu": cpu.to_dict(),
+            "gpu": (
+                {
+                    "name": gpu.name,
+                    "arch": gpu.arch,
+                    "sm_major": gpu.sm_major,
+                    "sm_minor": gpu.sm_minor,
+                    "sm_count": gpu.sm_count,
+                    "total_mem_bytes": gpu.total_mem_bytes,
+                    "driver_cuda_version": gpu.driver_cuda_version,
+                    "supported": gpu.sm_major >= MIN_SUPPORTED_SM_MAJOR,
+                }
+                if gpu is not None
+                else None
+            ),
+            "cuda_driver_version": cuda_st["driver_cuda_version"],
+            "cuda_error": cuda_st["error"],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
     print(f"rtljet {__version__}")
     print("Toolchain availability:")
     if yosys_exe:
-        yver = get_yosys_version(yosys_exe)
         print(f"  {'yosys':<12} {yosys_exe}" + (f" ({yver})" if yver else ""))
-        sinfo = discover_yosys_slang(yosys_bin=yosys_exe)
+        assert sinfo is not None
         if sinfo.available:
             ver_part = f"{sinfo.slang_version}, ready" if sinfo.slang_version else "ready"
             if sinfo.builtin:
@@ -99,20 +144,15 @@ def _cmd_info(_args: argparse.Namespace) -> int:
         print(f"  {'yosys-slang':<12} not found (requires yosys)")
 
     if verilator_exe:
-        vver = _tool_version_line(verilator_exe, "--version")
         print(f"  {'verilator':<12} {verilator_exe}" + (f" ({vver})" if vver else ""))
     else:
         print(f"  {'verilator':<12} not found")
 
-    for name in ("opt", "llc", "llvm-link", "clang", "llvm-nm", "g++", "make", "ptxas", "nvidia-smi"):
-        path = find_tool(name) if name not in ("ptxas", "nvidia-smi") else shutil.which(name)
+    for name, path in extra_tools.items():
         print(f"  {name:<12} {path if path else 'not found'}")
 
-    cpu = detect_cpu()
     print(f"  {'cpu':<12} {cpu.format_summary()}")
 
-    cuda_st = _probe_cuda_status()
-    gpu = cuda_st["gpu"]
     if gpu is not None:
         vram_gib = gpu.total_mem_bytes / (1024**3)
         drv_part = f", CUDA driver {gpu.driver_cuda_version}" if gpu.driver_cuda_version else ""
@@ -289,6 +329,23 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         random_init=args.random_init,
     )
     st = artifacts.stats
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "top": artifacts.top,
+                    "mode": artifacts.mode,
+                    "arch": artifacts.arch,
+                    "kernel_name": artifacts.kernel_name,
+                    "ptx": str(artifacts.ptx),
+                    "cubin": str(artifacts.cubin) if artifacts.cubin else None,
+                    "manifest": str(artifacts.manifest),
+                    "stats": dict(st),
+                },
+                indent=2,
+            )
+        )
+        return 0
     print(f"[rtljet] compiled '{artifacts.top}' -> mode={artifacts.mode} arch={artifacts.arch}")
     print(
         f"  cells: comb={st['comb_cells']} dffs={st['dff_cells']} (ff_bits={st['ff_bits']}) "
@@ -446,6 +503,17 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    all_passed = bres.cpu_1t.passed and (bres.cpu_mt.passed if bres.cpu_mt else True) and (bres.gpu.passed if bres.gpu else True)
+    payload = bres.to_dict()
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return 0 if all_passed else 1
+
     print(
         f"[rtljet] benchmark '{bres.module}' "
         f"[project={bres.project_name}, profile={bres.profile_name}, seed={bres.seed}]"
@@ -512,16 +580,20 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             print(f"  Speedup    : {bres.speedup_vs_cpu_1t:,.1f}x vs {cpu_tag} (1T)")
 
     if args.json_out:
-        out_p = Path(args.json_out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(bres.to_dict(), indent=2) + "\n", encoding="utf-8")
-        print(f"  Report     : {out_p.resolve()}")
+        print(f"  Report     : {Path(args.json_out).resolve()}")
 
-    all_passed = bres.cpu_1t.passed and (bres.cpu_mt.passed if bres.cpu_mt else True) and (bres.gpu.passed if bres.gpu else True)
     return 0 if all_passed else 1
 
 
-def _print_raw_run_summary(res, json_out: str | None) -> None:
+def _print_raw_run_summary(res, json_out: str | None, *, emit_json: bool = False) -> None:
+    summary = res.to_summary_dict()
+    if json_out:
+        out_p = Path(json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if emit_json:
+        print(json.dumps(summary, indent=2))
+        return
     print(f"[rtljet] ran '{res.module}' ({res.mode}) on {res.gpu_name}")
     print(
         f"  workload:   {res.num_instances:,} instances x {res.num_cycles:,} cycles "
@@ -539,19 +611,39 @@ def _print_raw_run_summary(res, json_out: str | None) -> None:
         + (f" sig[1]=0x{res.signatures[1]:08x}" if len(res.signatures) > 1 else "")
     )
     if json_out:
-        out_p = Path(json_out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(res.to_summary_dict(), indent=2) + "\n", encoding="utf-8")
-        print(f"  report:     {out_p.resolve()}")
+        print(f"  report:     {Path(json_out).resolve()}")
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    emit_json = bool(getattr(args, "json", False))
     if args.list_profiles:
         try:
             cfg = load_project_config(args.kernel)
         except ProjectError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
+        if emit_json:
+            print(
+                json.dumps(
+                    {
+                        "project": cfg.name,
+                        "config_path": str(cfg.config_path),
+                        "default_profile": cfg.default_profile,
+                        "profiles": {
+                            pname: {
+                                "backend": prof.backend,
+                                "instances": prof.instances,
+                                "cycles": prof.cycles,
+                                "waveform": prof.waveform,
+                                "out_dir": prof.out_dir,
+                            }
+                            for pname, prof in cfg.profiles.items()
+                        },
+                    },
+                    indent=2,
+                )
+            )
+            return 0
         print(f"Project '{cfg.name}' ({cfg.config_path}):")
         for pname, prof in cfg.profiles.items():
             mark = " (default)" if pname == cfg.default_profile else ""
@@ -602,11 +694,36 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(f"[rtljet] note: {pres.fallback_note}", file=sys.stderr)
 
         if pres.kind == "raw" and pres.raw_result is not None:
-            _print_raw_run_summary(pres.raw_result, args.json_out)
+            _print_raw_run_summary(pres.raw_result, args.json_out, emit_json=emit_json)
             return 0
 
         bres = pres.bench_result
         assert bres is not None
+        summary: dict[str, object] = {
+            "project": pres.project_name,
+            "profile": pres.profile_name,
+            "backend": pres.effective_backend,
+            "module": bres.module,
+            "mode": bres.mode,
+            "passed": bres.passed,
+            "failed_instances": bres.failed_instances,
+            "total_instances": bres.total_instances,
+            "total_cycles": bres.total_cycles,
+            "seed": bres.seed,
+            "elapsed_ms": bres.elapsed_ms,
+            "gcycles_per_sec": bres.gcycles_per_sec,
+            "coverage": bres.coverage,
+            "waveform": str(pres.waveform_path) if pres.waveform_path else None,
+            "repro_waveform": str(pres.repro_waveform_path) if pres.repro_waveform_path else None,
+        }
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        if emit_json:
+            print(json.dumps(summary, indent=2))
+            return 0 if bres.passed else 1
+
         status_str = "PASS" if bres.passed else "FAIL"
         print(
             f"[rtljet] {status_str} '{bres.module}' "
@@ -641,26 +758,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             else:
                 print("  hint:       re-run with `--repro-fail fail.vcd` or `--profile cpu` to capture a waveform")
         if args.json_out:
-            summary: dict[str, object] = {
-                "project": pres.project_name,
-                "profile": pres.profile_name,
-                "backend": pres.effective_backend,
-                "module": bres.module,
-                "mode": bres.mode,
-                "passed": bres.passed,
-                "failed_instances": bres.failed_instances,
-                "total_instances": bres.total_instances,
-                "total_cycles": bres.total_cycles,
-                "seed": bres.seed,
-                "elapsed_ms": bres.elapsed_ms,
-                "gcycles_per_sec": bres.gcycles_per_sec,
-                "coverage": bres.coverage,
-                "waveform": str(pres.waveform_path) if pres.waveform_path else None,
-            }
-            out_p = Path(args.json_out)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-            print(f"  report:     {out_p.resolve()}")
+            print(f"  report:     {Path(args.json_out).resolve()}")
         return 0 if bres.passed else 1
 
     res = run_batch(
@@ -674,11 +772,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         device_id=args.device if args.device is not None else 0,
         warmup=args.warmup,
     )
-    _print_raw_run_summary(res, args.json_out)
+    _print_raw_run_summary(res, args.json_out, emit_json=emit_json)
     return 0
 
 
 def _cmd_repro(args: argparse.Namespace) -> int:
+    emit_json = bool(getattr(args, "json", False))
     if args.verify_parity:
         rep = verify_parity(
             args.manifest,
@@ -690,6 +789,27 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             ordered_filelists=args.ordered_filelists,
             device_id=args.device,
         )
+        if emit_json:
+            print(
+                json.dumps(
+                    {
+                        "command": "verify_parity",
+                        "module": rep.module,
+                        "mode": rep.mode,
+                        "passed": rep.passed,
+                        "checked_instances": rep.checked_instances,
+                        "cycles": rep.cycles,
+                        "seed": rep.seed,
+                        "mismatches": [
+                            {"instance_id": idx, "gpu_sig": gsig, "verilator_sig": vsig}
+                            for idx, gsig, vsig in rep.mismatches
+                        ],
+                        "rtl_provenance_verified": rep.rtl_provenance_verified,
+                    },
+                    indent=2,
+                )
+            )
+            return 0 if rep.passed else 1
         status = "PASS (100% bit-exact)" if rep.passed else f"FAIL ({len(rep.mismatches)} mismatches)"
         print(
             f"[rtljet] parity '{rep.module}' ({rep.mode}): {status} "
@@ -711,6 +831,26 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         check_gpu=not args.no_gpu_check,
         device_id=args.device,
     )
+    if emit_json:
+        print(
+            json.dumps(
+                {
+                    "command": "repro",
+                    "module": res.module,
+                    "mode": res.mode,
+                    "instance_id": res.instance_id,
+                    "seed": res.seed,
+                    "cycles": res.cycles,
+                    "verilator_sig": res.verilator_sig,
+                    "gpu_sig": res.gpu_sig,
+                    "parity_ok": res.parity_ok,
+                    "waveform": str(res.waveform_path) if res.waveform_path else None,
+                    "rtl_provenance_verified": res.rtl_provenance_verified,
+                },
+                indent=2,
+            )
+        )
+        return 0 if (res.parity_ok is None or res.parity_ok) else 1
     print(
         f"[rtljet] repro '{res.module}' ({res.mode}) inst={res.instance_id} "
         f"seed={res.seed} cycles={res.cycles}"
@@ -928,6 +1068,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=_cmd_init)
 
     p_info = sub.add_parser("info", help="Show local EDA toolchain availability")
+    p_info.add_argument("--json", action="store_true", help="Output environment info as JSON")
     p_info.set_defaults(func=_cmd_info)
 
     p_inspect = sub.add_parser(
@@ -1030,7 +1171,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Target NVIDIA SM architecture (default: auto-detect local GPU or sm_89)",
     )
-    p_compile.add_argument("-o", "--out", default="build", help="Output directory (default: build)")
+    p_compile.add_argument(
+        "-o", "--out-dir", "--out", dest="out", default="build", help="Output directory (default: build)"
+    )
     p_compile.add_argument("-I", "--include-dir", action="append", default=[], help="Verilog include directory")
     p_compile.add_argument("-D", "--define", action="append", default=[], help="Verilog preprocessor macro")
     p_compile.add_argument("--clock", default=None, help="Explicit clock port name")
@@ -1083,6 +1226,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="JSON string or file path mapping input port names to InputConstraint dicts (word mode only)",
     )
+    p_compile.add_argument("--json", action="store_true", help="Output compilation summary as JSON")
     p_compile.set_defaults(func=_cmd_compile)
 
     p_run = sub.add_parser(
@@ -1166,7 +1310,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="On verification failure in project mode, auto-export a Verilator waveform (.vcd/.fst) to this path",
     )
-    p_run.add_argument("--out-dir", default=None, help="Override build/cache directory for project runs")
+    p_run.add_argument("-o", "--out-dir", default=None, help="Override build/cache directory for project runs")
+    p_run.add_argument("--json", action="store_true", help="Output JSON summary report to stdout")
     p_run.add_argument("--json-out", default=None, help="Write JSON summary report to this path")
     p_run.set_defaults(func=_cmd_run)
 
@@ -1221,7 +1366,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--parity-cycles", type=int, default=None, help="Cycles for 0-Diff parity check")
     p_bench.add_argument("--skip-parity", action="store_true", help="Skip GPU vs Verilator 0-Diff parity check")
     p_bench.add_argument("--cpu-only", action="store_true", help="Benchmark Verilator CPU only (no CUDA GPU required)")
-    p_bench.add_argument("--out-dir", default=None, help="Override benchmark build/cache directory")
+    p_bench.add_argument("-o", "--out-dir", default=None, help="Override benchmark build/cache directory")
+    p_bench.add_argument("--json", action="store_true", help="Output JSON benchmark report to stdout")
     p_bench.add_argument("--json-out", default=None, help="Write JSON benchmark report to this path")
     p_bench.set_defaults(func=_cmd_benchmark)
 
@@ -1235,6 +1381,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_repro.add_argument("-c", "--cycles", type=int, default=1000, help="Simulation cycles (default: 1000)")
     p_repro.add_argument(
         "--wave",
+        "--waveform",
         "--fst",
         dest="wave",
         default=None,
@@ -1264,6 +1411,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_repro.add_argument("--no-gpu-check", action="store_true", help="Skip GPU comparison during single-seed repro")
     p_repro.add_argument("--device", type=int, default=0, help="CUDA device index (default: 0)")
+    p_repro.add_argument("--json", action="store_true", help="Output repro/parity result as JSON")
     p_repro.set_defaults(func=_cmd_repro)
 
     p_diff = sub.add_parser(

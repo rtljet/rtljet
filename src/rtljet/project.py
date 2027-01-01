@@ -13,6 +13,7 @@ Supports:
 
 from __future__ import annotations
 
+import difflib
 import importlib.util
 import inspect
 import json
@@ -32,6 +33,7 @@ from pathlib import Path
 from typing import Any, Mapping, TextIO
 
 from rtljet.compiler import compile_design
+from rtljet.plugins import load_plugins_from_names
 from rtljet.runtime.cuda import MIN_SUPPORTED_SM_MAJOR, CudaContext, detect_gpu
 from rtljet.runtime.runner import RunResult, run_batch
 from rtljet.toolchain import (
@@ -52,6 +54,66 @@ from rtljet.verify.bench import Bench, BenchResult
 
 DEFAULT_TEMPLATE_NAME = "starter"
 PROJECT_CONFIG_FILENAME = "rtljet.toml"
+PROJECT_TOML_SCHEMA_VERSION = 1
+
+PROJECT_TOML_TOP_KEYS: frozenset[str] = frozenset({"schema_version", "project", "profiles", "benchmark", "plugins"})
+PROJECT_TOML_PROJECT_KEYS: frozenset[str] = frozenset({
+    "schema_version",
+    "name",
+    "entry",
+    "default_profile",
+    "top",
+    "sources",
+    "filelists",
+    "filelists_rel",
+    "include_dirs",
+    "defines",
+    "frontend",
+    "mode",
+    "reset_cycles",
+    "plugins",
+})
+PROJECT_TOML_PROFILE_KEYS: frozenset[str] = frozenset({
+    "backend",
+    "instances",
+    "cpu_instances",
+    "cycles",
+    "frames",
+    "seed",
+    "mode",
+    "arch",
+    "kway",
+    "block_size",
+    "max_registers",
+    "device_id",
+    "warmup",
+    "fast_compile",
+    "waveform",
+    "waveform_instance",
+    "out_dir",
+    "params",
+})
+PROJECT_TOML_BENCHMARK_KEYS: frozenset[str] = frozenset({
+    "gpu_instances",
+    "cpu_instances",
+    "cycles",
+    "parity_instances",
+    "parity_cycles",
+    "seed",
+})
+_VALID_PROJECT_FRONTENDS: frozenset[str] = frozenset({"yosys", "slang"})
+_VALID_PROJECT_MODES: frozenset[str] = frozenset({"auto", "bitsliced", "word", "warp-kway"})
+_COMMON_KEY_HINTS: dict[tuple[str, str], str] = {
+    ("benchmark", "instances"): "gpu_instances",
+    ("benchmark", "gpu"): "gpu_instances",
+    ("benchmark", "cpu"): "cpu_instances",
+    ("profiles", "wave"): "waveform",
+    ("profiles", "out"): "out_dir",
+    ("profiles", "max_regs"): "max_registers",
+    ("profiles", "device"): "device_id",
+    ("top", "profile"): "profiles",
+    ("top", "bench"): "benchmark",
+}
 
 _TEMPLATE_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _GH_OWNER_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
@@ -1649,7 +1711,10 @@ async def dma_control_seq(st, bus, rng) -> None:
 
 
 def build_bench(profile=None) -> Bench:
-    bug_en = bool(profile is not None and (profile.name == "bug" or profile.raw.get("bug_stall_corrupt")))
+    bug_en = bool(
+        profile is not None
+        and (profile.name == "bug" or profile.params.get("bug_stall_corrupt"))
+    )
     defines = ["DMA_BUG_STALL_CORRUPT=1"] if bug_en else []
     tb = Bench(
         filelists_rel=[ROOT / "rtl" / "design.f"],
@@ -1752,8 +1817,10 @@ instances = 256
 cpu_instances = 16
 cycles = 384
 seed = 2026
-bug_stall_corrupt = true
 out_dir = "build/bug"
+
+[profiles.bug.params]
+bug_stall_corrupt = true
 
 [benchmark]
 gpu_instances = 16384
@@ -2460,6 +2527,44 @@ def _parse_toml_value_fallback(raw: str) -> Any:
     raise ValueError(f"unsupported TOML value {raw!r}")
 
 
+def _split_toml_section_path(section: str) -> list[str]:
+    """Split a TOML table header path respecting single/double quoted segments (e.g. `plugins."domain.p"`)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in section:
+        if quote is not None:
+            if escaped:
+                buf.append(ch)
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        else:
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == ".":
+                seg = "".join(buf).strip()
+                if not seg:
+                    raise ValueError(f"invalid TOML section header '[{section}]'")
+                parts.append(seg)
+                buf = []
+            else:
+                buf.append(ch)
+    if quote is not None:
+        raise ValueError(f"unterminated quote in TOML section header '[{section}]'")
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    elif parts:
+        raise ValueError(f"trailing dot in TOML section header '[{section}]'")
+    return parts
+
+
 def _parse_toml_fallback(text: str) -> dict[str, Any]:
     """Minimal read-only TOML subset parser for Python 3.10 (zero third-party dependencies)."""
     root: dict[str, Any] = {}
@@ -2474,7 +2579,7 @@ def _parse_toml_fallback(text: str) -> dict[str, Any]:
             continue
         if line.startswith("[") and line.endswith("]") and not line.startswith("[["):
             section = line[1:-1].strip()
-            parts = [p.strip().strip('"').strip("'") for p in section.split(".") if p.strip()]
+            parts = _split_toml_section_path(section)
             if not parts:
                 raise ValueError(f"invalid TOML section header {line!r}")
             node = root
@@ -2534,6 +2639,7 @@ class ProjectProfile:
     waveform: str | None = None
     waveform_instance: int = 0
     out_dir: str | None = None
+    params: Mapping[str, Any] = field(default_factory=dict)
     raw: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -2565,6 +2671,8 @@ class ProjectConfig:
     reset_cycles: int
     profiles: Mapping[str, ProjectProfile]
     benchmark: ProjectBenchmarkConfig = field(default_factory=ProjectBenchmarkConfig)
+    plugins: tuple[str, ...] = ()
+    plugin_configs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2910,6 +3018,44 @@ def resolve_project_config_path(target: str | Path | None = None) -> Path | None
     return None
 
 
+def _validate_toml_keys(
+    tbl: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    section: str,
+    hint_group: str,
+    cfg_path: Path,
+) -> None:
+    unknown = sorted(k for k in tbl.keys() if k not in allowed)
+    if not unknown:
+        return
+    bad = unknown[0]
+    hint_key = _COMMON_KEY_HINTS.get((hint_group, bad))
+    if hint_key is None:
+        close = difflib.get_close_matches(bad, sorted(allowed), n=1, cutoff=0.5)
+        hint_key = close[0] if close else None
+    hint_msg = f" Did you mean {hint_key!r}?" if hint_key else ""
+    extra_note = (
+        " Custom user parameters belong under `[profiles.<name>.params]`."
+        if hint_group == "profiles"
+        else ""
+    )
+    raise ProjectError(
+        f"RTLJ_PROJECT_CONFIG_INVALID: unknown key {bad!r} in {section} of {cfg_path}.{hint_msg}{extra_note} "
+        f"(allowed keys: {', '.join(sorted(allowed))})"
+    )
+
+
+def _validate_schema_version(raw_ver: Any, *, where: str, cfg_path: Path) -> None:
+    if raw_ver is None:
+        return
+    if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != PROJECT_TOML_SCHEMA_VERSION:
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: unsupported schema_version={raw_ver!r} in {where} of {cfg_path} "
+            f"(supported: {PROJECT_TOML_SCHEMA_VERSION})"
+        )
+
+
 def load_project_config(path: str | Path | None = None) -> ProjectConfig:
     """Load and validate an `rtljet.toml` project manifest."""
     cfg_path = resolve_project_config_path(path)
@@ -2924,9 +3070,14 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
     except (OSError, ValueError) as exc:
         raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: failed to parse {cfg_path}: {exc}") from exc
 
+    _validate_toml_keys(parsed, PROJECT_TOML_TOP_KEYS, section="top-level", hint_group="top", cfg_path=cfg_path)
+    _validate_schema_version(parsed.get("schema_version"), where="top-level", cfg_path=cfg_path)
+
     proj_tbl = parsed.get("project")
     if not isinstance(proj_tbl, dict):
         raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: {cfg_path} missing [project] table")
+    _validate_toml_keys(proj_tbl, PROJECT_TOML_PROJECT_KEYS, section="[project]", hint_group="project", cfg_path=cfg_path)
+    _validate_schema_version(proj_tbl.get("schema_version"), where="[project]", cfg_path=cfg_path)
 
     proj_dir = cfg_path.parent.resolve()
     proj_name = str(proj_tbl.get("name") or proj_dir.name)
@@ -2941,19 +3092,52 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
             "or 'top' (pure-RTL top module)."
         )
 
+    proj_frontend = str(proj_tbl.get("frontend", "yosys")).strip().lower()
+    if proj_frontend not in _VALID_PROJECT_FRONTENDS:
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: [project].frontend={proj_frontend!r} in {cfg_path} "
+            f"(expected one of {sorted(_VALID_PROJECT_FRONTENDS)})"
+        )
+    proj_mode = str(proj_tbl.get("mode", "auto")).strip().lower()
+    if proj_mode not in _VALID_PROJECT_MODES:
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: [project].mode={proj_mode!r} in {cfg_path} "
+            f"(expected one of {sorted(_VALID_PROJECT_MODES)})"
+        )
+
     raw_profiles = parsed.get("profiles")
     profiles: dict[str, ProjectProfile] = {}
+    if raw_profiles is not None and not isinstance(raw_profiles, dict):
+        raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: [profiles] in {cfg_path} must be a table")
     if isinstance(raw_profiles, dict):
         for pname, pdata in raw_profiles.items():
             if not isinstance(pdata, dict):
                 raise ProjectError(
                     f"RTLJ_PROJECT_CONFIG_INVALID: [profiles.{pname}] must be a table"
                 )
+            _validate_toml_keys(
+                pdata,
+                PROJECT_TOML_PROFILE_KEYS,
+                section=f"[profiles.{pname}]",
+                hint_group="profiles",
+                cfg_path=cfg_path,
+            )
             backend = str(pdata.get("backend", "auto")).strip().lower()
             if backend not in ("auto", "gpu", "cpu"):
                 raise ProjectError(
                     f"RTLJ_PROJECT_CONFIG_INVALID: [profiles.{pname}].backend={backend!r} "
                     "(expected 'auto', 'gpu', or 'cpu')"
+                )
+            prof_mode = str(pdata["mode"]).strip().lower() if pdata.get("mode") is not None else None
+            if prof_mode is not None and prof_mode not in _VALID_PROJECT_MODES:
+                raise ProjectError(
+                    f"RTLJ_PROJECT_CONFIG_INVALID: [profiles.{pname}].mode={prof_mode!r} "
+                    f"(expected one of {sorted(_VALID_PROJECT_MODES)})"
+                )
+            raw_params = pdata.get("params")
+            if raw_params is not None and not isinstance(raw_params, dict):
+                raise ProjectError(
+                    f"RTLJ_PROJECT_CONFIG_INVALID: [profiles.{pname}.params] must be a table"
                 )
             max_regs = pdata.get("max_registers", "auto")
             if isinstance(max_regs, str) and max_regs.lower() == "none":
@@ -2966,7 +3150,7 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
                 cycles=_as_opt_int(pdata.get("cycles", 200), field_name=f"profiles.{pname}.cycles") or 200,
                 frames=_as_opt_int(pdata.get("frames"), field_name=f"profiles.{pname}.frames"),
                 seed=_as_opt_int(pdata.get("seed", 1), field_name=f"profiles.{pname}.seed") or 1,
-                mode=str(pdata["mode"]) if pdata.get("mode") is not None else None,
+                mode=prof_mode,
                 arch=str(pdata.get("arch", "auto")),
                 kway=_as_opt_int(pdata.get("kway", 2), field_name=f"profiles.{pname}.kway") or 2,
                 block_size=_as_opt_int(pdata.get("block_size"), field_name=f"profiles.{pname}.block_size"),
@@ -2980,6 +3164,7 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
                 )
                 or 0,
                 out_dir=str(pdata["out_dir"]) if pdata.get("out_dir") is not None else None,
+                params=dict(raw_params) if isinstance(raw_params, dict) else {},
                 raw=dict(pdata),
             )
 
@@ -2998,6 +3183,13 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
     if raw_bench is not None:
         if not isinstance(raw_bench, dict):
             raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: [benchmark] in {cfg_path} must be a table")
+        _validate_toml_keys(
+            raw_bench,
+            PROJECT_TOML_BENCHMARK_KEYS,
+            section="[benchmark]",
+            hint_group="benchmark",
+            cfg_path=cfg_path,
+        )
         bench_cfg = ProjectBenchmarkConfig(
             gpu_instances=_as_opt_int(raw_bench.get("gpu_instances", 16384), field_name="benchmark.gpu_instances")
             or 16384,
@@ -3011,6 +3203,39 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
             seed=_as_opt_int(raw_bench.get("seed"), field_name="benchmark.seed"),
         )
 
+    has_proj_plugins_key = "plugins" in proj_tbl
+    raw_proj_plugins = proj_tbl.get("plugins")
+    if raw_proj_plugins is None:
+        proj_plugins: tuple[str, ...] = ()
+    elif isinstance(raw_proj_plugins, list) and all(isinstance(x, str) for x in raw_proj_plugins):
+        proj_plugins = tuple(raw_proj_plugins)
+    else:
+        raise ProjectError("RTLJ_PROJECT_CONFIG_INVALID: 'project.plugins' must be a list of strings")
+    raw_plugins = parsed.get("plugins")
+    if entry is None and (has_proj_plugins_key or raw_plugins is not None):
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: plugins in {cfg_path} are only supported for Bench projects "
+            "(set `[project].entry = \"tb/bench.py\"`)."
+        )
+    plugin_configs: dict[str, dict[str, Any]] = {}
+    if raw_plugins is not None:
+        if not isinstance(raw_plugins, dict):
+            raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: [plugins] in {cfg_path} must be a table")
+        declared_plugins = frozenset(proj_plugins)
+        _validate_toml_keys(
+            raw_plugins,
+            declared_plugins,
+            section="[plugins]",
+            hint_group="plugins",
+            cfg_path=cfg_path,
+        )
+        for pname, pcfg in raw_plugins.items():
+            if not isinstance(pcfg, dict):
+                raise ProjectError(
+                    f"RTLJ_PROJECT_CONFIG_INVALID: [plugins.{pname}] in {cfg_path} must be a table"
+                )
+            plugin_configs[pname] = dict(pcfg)
+
     return ProjectConfig(
         config_path=cfg_path,
         project_dir=proj_dir,
@@ -3023,11 +3248,13 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
         filelists_rel=_as_str_tuple(proj_tbl.get("filelists_rel"), field_name="project.filelists_rel"),
         include_dirs=_as_str_tuple(proj_tbl.get("include_dirs"), field_name="project.include_dirs"),
         defines=_as_str_tuple(proj_tbl.get("defines"), field_name="project.defines"),
-        frontend=str(proj_tbl.get("frontend", "yosys")),
-        mode=str(proj_tbl.get("mode", "auto")),
+        frontend=proj_frontend,
+        mode=proj_mode,
         reset_cycles=_as_opt_int(proj_tbl.get("reset_cycles", 2), field_name="project.reset_cycles") or 2,
         profiles=profiles,
         benchmark=bench_cfg,
+        plugins=proj_plugins,
+        plugin_configs=plugin_configs,
     )
 
 
@@ -3145,6 +3372,9 @@ def run_project(
     if cfg.entry is not None:
         entry_path = _resolve_project_path(cfg.project_dir, cfg.entry)
         tb = _load_bench_from_entry(entry_path, project_dir=cfg.project_dir, profile=prof)
+        if cfg.plugins:
+            toml_plugins = load_plugins_from_names(cfg.plugins, cfg.plugin_configs)
+            tb._plugins = (*toml_plugins, *tb._plugins)
         eff_mode = mode if mode is not None else prof.mode
         if eff_mode is not None:
             tb.mode = eff_mode
@@ -3434,41 +3664,49 @@ def benchmark_project(
     if cfg.entry is not None:
         entry_path = _resolve_project_path(cfg.project_dir, cfg.entry)
         tb = _load_bench_from_entry(entry_path, project_dir=cfg.project_dir, profile=prof)
+        if cfg.plugins:
+            toml_plugins = load_plugins_from_names(cfg.plugins, cfg.plugin_configs)
+            tb._plugins = (*toml_plugins, *tb._plugins)
         eff_mode_b = mode if mode is not None else prof.mode
         if eff_mode_b is not None:
             tb.mode = eff_mode_b
         eff_bs_b = block_size if block_size is not None else prof.block_size
         if eff_bs_b is not None:
             tb.block_size = eff_bs_b
-        vir = tb.lower()
 
-        # 1. Build/cache Verilator CPU binary (and capture CPU parity outputs if enabled)
+        # 1. Compile Verilator CPU binary via unified Bench.compile() (and capture parity outputs if enabled)
         par_inst = max(1, min(eff_par_inst, eff_gpu_inst))
         par_cyc = max(1, min(eff_par_cyc, eff_cycles))
         do_parity = (not skip_parity) and (not cpu_only)
 
         t_cpu0 = time.perf_counter()
-        cpu_probe = tb.run(
-            instances=par_inst if do_parity else 1,
-            cycles=par_cyc if do_parity else min(eff_cycles, 16),
-            seed=eff_seed,
-            out_dir=eff_out / "cpu",
+        cb_cpu = tb.compile(
             backend="cpu",
-            return_sigs=do_parity,
+            out_dir=eff_out / "cpu",
         )
-        cpu_compile_s = max(0.0, (time.perf_counter() - t_cpu0) - (cpu_probe.elapsed_ms / 1000.0))
-        cpu_manifest = json.loads(cpu_probe.manifest_path.read_text(encoding="utf-8"))
-        cpu_exe = str(cpu_manifest["cpu_exe_path"])
+        cpu_compile_s = time.perf_counter() - t_cpu0
+        cpu_probe = (
+            cb_cpu.run(
+                instances=par_inst,
+                cycles=par_cyc,
+                seed=eff_seed,
+                return_sigs=True,
+                plugins=tb.plugins,
+                _orig_bench=tb,
+            )
+            if do_parity
+            else None
+        )
 
-        # 2. Compile GPU, run 0-Diff parity check, and run full-speed warmed GPU benchmark
+        # 2. Compile GPU via unified Bench.compile(), run 0-Diff parity check, and run warmed GPU benchmark
         gpu_compile_s: float | None = None
         parity_passed: bool | None = None
         gpu_side: BenchmarkSideResult | None = None
 
         if not cpu_only:
             t_gpu0 = time.perf_counter()
-            cb = tb._compile_bench(
-                vir=vir,
+            cb_gpu = tb.compile(
+                backend="gpu",
                 kway=prof.kway,
                 out_dir=eff_out / "gpu",
                 arch=eff_arch,
@@ -3478,9 +3716,8 @@ def benchmark_project(
             gpu_compile_s = time.perf_counter() - t_gpu0
             with CudaContext(device_id=eff_device) as ctx:
                 if do_parity:
-                    gpu_probe = tb._execute_compiled_on_ctx(
-                        cb,
-                        ctx,
+                    assert cpu_probe is not None
+                    gpu_probe = cb_gpu.run(
                         instances=par_inst,
                         cycles=par_cyc,
                         seed=eff_seed,
@@ -3488,11 +3725,14 @@ def benchmark_project(
                         device_id=eff_device,
                         warmup=False,
                         return_sigs=True,
+                        cuda_ctx=ctx,
+                        plugins=tb.plugins,
                     )
                     parity_passed = (
                         gpu_probe.passed == cpu_probe.passed
                         and gpu_probe.output_sigs == cpu_probe.output_sigs
                         and gpu_probe.coverage == cpu_probe.coverage
+                        and gpu_probe.actor_metrics == cpu_probe.actor_metrics
                     )
                     if not parity_passed:
                         raise ProjectError(
@@ -3501,9 +3741,7 @@ def benchmark_project(
                             f"sigs_match={gpu_probe.output_sigs == cpu_probe.output_sigs})."
                         )
 
-                gpu_res = tb._execute_compiled_on_ctx(
-                    cb,
-                    ctx,
+                gpu_res = cb_gpu.run(
                     instances=eff_gpu_inst,
                     cycles=eff_cycles,
                     seed=eff_seed,
@@ -3511,6 +3749,8 @@ def benchmark_project(
                     device_id=eff_device,
                     warmup=True,
                     return_sigs=False,
+                    cuda_ctx=ctx,
+                    plugins=tb.plugins,
                 )
             gpu_side = BenchmarkSideResult(
                 label=f"RTLJet GPU ({gpu_res.mode})",
@@ -3526,45 +3766,49 @@ def benchmark_project(
                 jit_spill_bytes=gpu_res.jit_spill_bytes,
             )
 
-        # 3. Verilator CPU 1T & all-T single-process dynamic work-stealing benchmarks (zero compile time)
-        with tempfile.TemporaryDirectory(prefix="rtljet_bench_cpu_") as td:
-            td_p = Path(td)
-            t1 = time.perf_counter()
-            ok_1t = _run_bench_cpu_slice(
-                cpu_exe, 0, eff_cpu_inst, eff_cycles, eff_seed, td_p / "c1.json", num_threads=1
-            )
-            dt_1t_ms = (time.perf_counter() - t1) * 1000.0
-            cpu_1t = BenchmarkSideResult(
-                label="RTLJet CPU (Verilator+LLVM, 1T)",
-                backend="cpu_1t",
-                threads=1,
-                instances=eff_cpu_inst,
+        # 3. Verilator CPU 1T & all-T single-process dynamic work-stealing benchmarks via CompiledBench.run()
+        cpu_res_1t = cb_cpu.run(
+            instances=eff_cpu_inst,
+            cycles=eff_cycles,
+            seed=eff_seed,
+            num_threads=1,
+            plugins=tb.plugins,
+            _orig_bench=tb,
+        )
+        cpu_1t = BenchmarkSideResult(
+            label="RTLJet CPU (Verilator+LLVM, 1T)",
+            backend="cpu_1t",
+            threads=1,
+            instances=eff_cpu_inst,
+            cycles=eff_cycles,
+            elapsed_ms=cpu_res_1t.elapsed_ms,
+            passed=cpu_res_1t.passed,
+            device_name="RTLJet CPU (Verilator+LLVM, 1 thread)",
+            mode="cpu",
+        )
+
+        cpu_mt: BenchmarkSideResult | None = None
+        if eff_threads > 1:
+            mt_insts = eff_cpu_inst * eff_threads
+            cpu_res_mt = cb_cpu.run(
+                instances=mt_insts,
                 cycles=eff_cycles,
-                elapsed_ms=dt_1t_ms,
-                passed=ok_1t,
-                device_name="RTLJet CPU (Verilator+LLVM, 1 thread)",
+                seed=eff_seed,
+                num_threads=eff_threads,
+                plugins=tb.plugins,
+                _orig_bench=tb,
+            )
+            cpu_mt = BenchmarkSideResult(
+                label=f"RTLJet CPU (Verilator+LLVM, {eff_threads}T)",
+                backend="cpu_mt",
+                threads=eff_threads,
+                instances=mt_insts,
+                cycles=eff_cycles,
+                elapsed_ms=cpu_res_mt.elapsed_ms,
+                passed=cpu_res_mt.passed,
+                device_name=f"RTLJet CPU (Verilator+LLVM, {eff_threads} threads)",
                 mode="cpu",
             )
-
-            cpu_mt: BenchmarkSideResult | None = None
-            if eff_threads > 1:
-                mt_insts = eff_cpu_inst * eff_threads
-                t_mt = time.perf_counter()
-                ok_mt = _run_bench_cpu_slice(
-                    cpu_exe, 0, mt_insts, eff_cycles, eff_seed, td_p / "cmt.json", num_threads=eff_threads
-                )
-                dt_mt_ms = (time.perf_counter() - t_mt) * 1000.0
-                cpu_mt = BenchmarkSideResult(
-                    label=f"RTLJet CPU (Verilator+LLVM, {eff_threads}T)",
-                    backend="cpu_mt",
-                    threads=eff_threads,
-                    instances=mt_insts,
-                    cycles=eff_cycles,
-                    elapsed_ms=dt_mt_ms,
-                    passed=ok_mt,
-                    device_name=f"RTLJet CPU (Verilator+LLVM, {eff_threads} threads)",
-                    mode="cpu",
-                )
 
         return ProjectBenchmarkResult(
             project_name=cfg.name,
@@ -3737,6 +3981,11 @@ __all__ = [
     "BUILTIN_TEMPLATES",
     "DEFAULT_TEMPLATE_NAME",
     "PROJECT_CONFIG_FILENAME",
+    "PROJECT_TOML_BENCHMARK_KEYS",
+    "PROJECT_TOML_PROFILE_KEYS",
+    "PROJECT_TOML_PROJECT_KEYS",
+    "PROJECT_TOML_SCHEMA_VERSION",
+    "PROJECT_TOML_TOP_KEYS",
     "BenchmarkSideResult",
     "BuiltinTemplate",
     "CpuInfo",

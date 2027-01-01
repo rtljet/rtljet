@@ -13,12 +13,14 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from rtljet.compiler.nvptx import check_llvm_toolchain_versions, compute_source_hashes, strip_llvm_module_headers
 from rtljet.compiler.prng import SIG_INIT
@@ -66,8 +68,19 @@ from rtljet.verify.actor import (
     ActorModel,
     namespace_llvm_module,
 )
-from rtljet.verify.expr import BinaryOp, Expr, IntLit, PortRef, PrevRef, UnaryOp, _expr_is_signed, collect_ports
-from rtljet.verify.ir import VerificationIR, audit_and_parse_ref_llvm
+from rtljet.verify.expr import (
+    EXPR_BITWISE_OPS,
+    EXPR_CMP_OPS,
+    BinaryOp,
+    Expr,
+    IntLit,
+    PortRef,
+    PrevRef,
+    UnaryOp,
+    _expr_is_signed,
+    collect_ports,
+)
+from rtljet.verify.ir import MetricLayout, VerificationIR, audit_and_parse_ref_llvm, pack_runtime_params
 from rtljet.verify.word_adapter import (
     StimulusPlan,
     WordVerifyAdapter,
@@ -497,7 +510,7 @@ def _emit_expr_cpp_typed(
             return f"((({lhs}) == UINT64_C(0) || ({rhs}) != UINT64_C(0)) ? UINT64_C(1) : UINT64_C(0))", 1
         ls = _expr_is_signed(expr.left, port_signed)
         rs = _expr_is_signed(expr.right, port_signed)
-        if expr.op in ("==", "!=", "<", "<=", ">", ">="):
+        if expr.op in EXPR_CMP_OPS:
             if ls or rs:
                 l_s = f"static_cast<__int128>({_cpp_sext_i64(lhs, lw)})" if ls else f"static_cast<__int128>({_cpp_mask_expr(lhs, lw)})"
                 r_s = f"static_cast<__int128>({_cpp_sext_i64(rhs, rw)})" if rs else f"static_cast<__int128>({_cpp_mask_expr(rhs, rw)})"
@@ -506,7 +519,7 @@ def _emit_expr_cpp_typed(
         w = max(lw, rw)
         l_ext = _cpp_mask_expr(_cpp_sext_i64(lhs, lw), w) if (ls and lw < w) else _cpp_mask_expr(lhs, w)
         r_ext = _cpp_mask_expr(_cpp_sext_i64(rhs, rw), w) if (rs and rw < w) else _cpp_mask_expr(rhs, w)
-        if expr.op in ("&", "|", "^", "+", "-", "*"):
+        if expr.op in EXPR_BITWISE_OPS:
             return _cpp_mask_expr(f"(({l_ext}) {expr.op} ({r_ext}))", w), w
         raise ValueError(f"Unsupported binary op {expr.op!r} in CPU expr")
     raise TypeError(f"Unsupported expr node {type(expr).__name__} in CPU backend")
@@ -684,11 +697,17 @@ def _generate_cpu_bench_cpp(
     # 1. Extern C declarations for Host .o Actors & RefModel wrappers
     extern_decls: list[str] = []
     seen_ext: set[str] = set()
-    for sym in actor_syms:
+    for art, sym in zip(adapter_meta._actor_rt, actor_syms):
+        has_rt = int(art.get("rt_param_count", 0)) > 0
+        step_sig = (
+            f'int32_t {sym["step"]}(void*, const void*, const void*, const uint32_t*);'
+            if has_rt
+            else f'int32_t {sym["step"]}(void*, const void*, const void*);'
+        )
         for fn_name, sig in (
             (sym["init"], f'void {sym["init"]}(void*, uint64_t);'),
             (sym["drive"], f'void {sym["drive"]}(void*, void*);'),
-            (sym["step"], f'int32_t {sym["step"]}(void*, const void*, const void*);'),
+            (sym["step"], step_sig),
         ):
             if fn_name not in seen_ext:
                 seen_ext.add(fn_name)
@@ -810,6 +829,7 @@ def _generate_cpu_bench_cpp(
     seq_indices: list[int] = []
     ml = adapter_meta.metric_layout
     ac_slot_cursor = ml.actor_check_base_offset
+    am_slot_cursor = ml.actor_metric_base_offset
 
     for art in adapter_meta._actor_rt:
         ai = art["idx"]
@@ -878,16 +898,34 @@ def _generate_cpu_bench_cpp(
         act_step_lines.append(f"      }} else if (!act_done_{ai}) {{")
         if meta.uses_debug_log:
             act_step_lines.append("        g_cur_cyc = cyc; g_cur_inst = inst_id;")
-        act_step_lines.append(f"        int32_t _rc = {sym['step']}(act_ctx_{ai}, act_in_{ai}, act_out_{ai});")
-        if meta.has_std_header and meta.check_sites:
-            assert meta.check_hits_offset is not None
+        rt_cnt = int(art.get("rt_param_count", 0))
+        if rt_cnt > 0:
+            rt_off = int(art["rt_param_offset"])
+            act_step_lines.append(
+                f"        int32_t _rc = {sym['step']}(act_ctx_{ai}, act_in_{ai}, act_out_{ai}, rt_params.data() + {rt_off}u);"
+            )
+        else:
+            act_step_lines.append(f"        int32_t _rc = {sym['step']}(act_ctx_{ai}, act_in_{ai}, act_out_{ai});")
+        has_chk = bool(meta.has_std_header and meta.check_sites)
+        has_met = bool(meta.has_std_header and getattr(meta, "metric_names", ()))
+        if has_chk or has_met:
             act_step_lines.append("        if (is_active) {")
-            for k in range(len(meta.check_sites)):
-                act_step_lines.append(
-                    f"          {{ uint32_t _h = 0; std::memcpy(&_h, act_ctx_{ai} + {meta.check_hits_offset + 4 * k}, 4); "
-                    f"metrics[{ac_slot_cursor}] += uint64_t(_h); }}"
-                )
-                ac_slot_cursor += 1
+            if has_chk:
+                assert meta.check_hits_offset is not None
+                for k in range(len(meta.check_sites)):
+                    act_step_lines.append(
+                        f"          {{ uint32_t _h = 0; std::memcpy(&_h, act_ctx_{ai} + {meta.check_hits_offset + 4 * k}, 4); "
+                        f"metrics[{ac_slot_cursor}] += uint64_t(_h); }}"
+                    )
+                    ac_slot_cursor += 1
+            if has_met:
+                assert meta.metric_deltas_offset is not None
+                for m in range(len(meta.metric_names)):
+                    act_step_lines.append(
+                        f"          {{ uint64_t _d = 0; std::memcpy(&_d, act_ctx_{ai} + {meta.metric_deltas_offset + 8 * m}, 8); "
+                        f"metrics[{am_slot_cursor}] += _d; }}"
+                    )
+                    am_slot_cursor += 1
             act_step_lines.append("        }")
         act_step_lines.append(f"        if (_rc == 1) {{ act_done_{ai} = true; }}")
         act_step_lines.append("        else if (_rc < 0 && is_active) {")
@@ -1238,6 +1276,21 @@ int main(int argc, char** argv) {{
   const uint32_t wave_inst = (argc >= 8) ? static_cast<uint32_t>(std::strtoul(argv[7], nullptr, 10)) : 0u;
   const char* tape_bin_path = (argc >= 9 && !is_empty_arg(argv[8])) ? argv[8] : "";
   const uint32_t req_threads = (argc >= 10) ? static_cast<uint32_t>(std::strtoul(argv[9], nullptr, 10)) : 1u;
+  const char* rt_params_path = (argc >= 11 && !is_empty_arg(argv[10])) ? argv[10] : "";
+  std::vector<uint32_t> rt_params({max(1, adapter_meta.total_runtime_params_u32)}u, 0u);
+  if (rt_params_path[0] != '\\0' && {adapter_meta.total_runtime_params_u32}u > 0u) {{
+    std::FILE* rf = std::fopen(rt_params_path, "rb");
+    if (!rf) {{
+      std::fprintf(stderr, "Failed to open runtime_params file: %s\\n", rt_params_path);
+      return 2;
+    }}
+    const size_t nread = std::fread(rt_params.data(), sizeof(uint32_t), {adapter_meta.total_runtime_params_u32}u, rf);
+    std::fclose(rf);
+    if (nread != {adapter_meta.total_runtime_params_u32}u) {{
+      std::fprintf(stderr, "Short read on runtime_params file: got %zu expected %u\\n", nread, {adapter_meta.total_runtime_params_u32}u);
+      return 2;
+    }}
+  }}
 
   const uint32_t total_cyc = num_cycles + RESET_CYCLES;
   std::vector<uint32_t> sigs(inst_count, 0u);
@@ -1433,57 +1486,69 @@ int main(int argc, char** argv) {{
 
 
 # =============================================================================
-# Public CPU Runner Entry Points (run_bench_cpu & reproduce_cpu_fail/witness)
+# Public CPU Runner Entry Points (compile_bench_cpu, execute_compiled_cpu, run_bench_cpu & repro)
 # =============================================================================
 
 
-def run_bench_cpu(
+@dataclass(frozen=True)
+class CpuCompiledArtifact:
+    """Pure picklable CPU compilation artifact (safe across multiprocessing 'spawn')."""
+
+    top: str
+    vir: VerificationIR
+    exe_path: Path
+    exe_hash: str
+    manifest_path: Path
+    out_root: Path
+    trace_fmt: Literal["vcd", "fst"] | None
+    clk_name: str | None
+    random_init: bool
+    unreset_dffs_fp: str
+    clock_aliases: tuple[tuple[str, str], ...]
+    reset_aliases: tuple[tuple[str, str], ...]
+    tape_schema: tuple[dict[str, int | str], ...]
+    tape_words_per_cycle: int
+    checkers_meta: tuple[Any, ...]
+    checker_payload_specs: Mapping[int, tuple[bool, bool, int]]
+    metric_layout: MetricLayout
+    runtime_param_layout: tuple[dict[str, int | str], ...]
+    total_runtime_params_u32: int
+    run_matrix: Any
+    ff_bits: int
+    comb_cells: int
+    cache_hit: bool
+
+
+def compile_bench_cpu(
     bench: Any,
     vir: VerificationIR,
     *,
-    instances: int,
-    cycles: int,
-    seed: int,
     out_dir: str | Path,
-    waveform: str | Path | None = None,
-    waveform_instance: int = 0,
-    inst_start: int = 0,
-    tape_out: str | Path | None = None,
-    num_threads: int = 1,
+    trace_fmt: Literal["vcd", "fst"] | None = None,
     deadline: float | None = None,
-) -> tuple[Any, bool]:
-    """Compile (via cache) and execute a Bench on Host CPU with Verilator.
-
-    Returns (BenchResult, verilator_cache_hit).
-    """
+    inspect_before_compile: bool = False,
+    plugin_fingerprints: Sequence[tuple[str, str]] = (),
+) -> CpuCompiledArtifact:
+    """Compile (via cache) a Bench into a reusable, spawn-picklable CpuCompiledArtifact."""
+    from rtljet.frontend.inspect import inspect_netlist
     from rtljet.toolchain import find_verilator
-    from rtljet.verify.bench import (
-        _FAIL_SUBCODES,
-        BenchFailRecord,
-        BenchResult,
-        CoverageWitness,
-        EffectivenessReport,
-    )
+    from rtljet.verify.bench import InspectBlockedError
 
     verilator = find_verilator()
     if not verilator:
         raise FileNotFoundError("verilator not found in PATH or managed toolchain for backend='cpu'")
-
+    if trace_fmt not in (None, "vcd", "fst"):
+        raise ValueError(f"Unsupported trace_fmt {trace_fmt!r}; expected None, 'vcd', or 'fst'")
     if any(Path(s).suffix.lower() == ".json" for s in bench.sources):
         raise ValueError(
             "RTLJ_CPU_UNSUPPORTED_FEATURE: backend='cpu' requires original Verilog/SV source files "
             "(JSON netlists cannot be compiled by Verilator)."
-        )
-    if waveform is not None and not (inst_start <= waveform_instance < inst_start + instances):
-        raise ValueError(
-            f"waveform_instance={waveform_instance} is out of range [{inst_start}, {inst_start + instances})"
         )
 
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     validate_top_identifier(bench.top)
 
-    # Synthesize immutable content-addressed word netlist (stripping $print for CPU allow_rtl_formal=False)
     _dl_kw = {"deadline": deadline} if deadline is not None else {}
     synth_res = synthesize_design(
         bench.sources,
@@ -1509,6 +1574,22 @@ def run_bench_cpu(
         clock_aliases=bench.clock_aliases or None,
         reset_aliases=bench.reset_aliases or None,
     )
+    if inspect_before_compile:
+        rep = inspect_netlist(
+            netlist,
+            clock_port=bench.clock_port,
+            reset_port=bench.reset_port,
+            reset_active_low=bench.reset_active_low,
+            clock_aliases=bench.clock_aliases or None,
+            reset_aliases=bench.reset_aliases or None,
+            block_size=bench.block_size,
+            frontend_used=synth_res.recipe.frontend_used,
+            slang_version=synth_res.recipe.slang_version,
+            filelists=tuple(str(f) for f in getattr(bench, "filelist_paths", ())),
+        )
+        if not rep.simulatable:
+            raise InspectBlockedError(rep)
+
     nl_stats = netlist.stats()
     for p in (*netlist.input_ports, *netlist.output_ports):
         validate_cpp_identifier(p.name, kind="port")
@@ -1536,28 +1617,20 @@ def run_bench_cpu(
     plan = build_stimulus_plan(vir, netlist, clk_name, rst_name, rst_low)
 
     unreset_manifest: list[dict] = []
-    if bench.random_init:
+    if vir.random_init:
         unreset_manifest, _ = netlist.unreset_dff_plan()
 
     manifest_stub = {
         "module": bench.top,
-        "random_init": bench.random_init,
+        "random_init": vir.random_init,
         "unreset_dffs": unreset_manifest,
     }
-    if bench.random_init:
-        # Fail-closed if unreset DFFs are not publicly injectable
+    if vir.random_init:
         try:
             resolve_injectable_unreset_dffs(manifest_stub)
         except ValueError as exc:
             raise ValueError(f"RTLJ_CPU_UNSUPPORTED_FEATURE: {exc}") from exc
 
-    wf_path = Path(waveform).resolve() if waveform is not None else None
-    trace_fmt: str | None = None
-    if wf_path is not None:
-        trace_fmt = "fst" if wf_path.suffix.lower() == ".fst" else "vcd"
-
-    # Verify Verilator's live dependency graph matches the synthesis frontend's resolved_deps
-    # BEFORE building or executing CPU simulation (fails closed on include-order divergence).
     rec_flags, rec_defs = derive_verilator_flags(
         synth_res.recipe, mode="cpu", user_defines=bench.defines
     )
@@ -1594,7 +1667,7 @@ def run_bench_cpu(
             "Use frontend='slang' for unified -I-first include resolution or disambiguate colliding header names."
         )
 
-    with tempfile.TemporaryDirectory(prefix="rtljet_cpu_run_") as td:
+    with tempfile.TemporaryDirectory(prefix="rtljet_cpu_build_") as td:
         td_p = Path(td)
         host_obj, actor_syms, ref_syms, art_digests = compile_host_models_object(
             vir, netlist, td_p / "host_obj", deadline=deadline
@@ -1632,113 +1705,189 @@ def run_bench_cpu(
             deadline=deadline,
         )
 
-        # Immutable path-independent CPU artifact_hash:
-        # Preserves ALL behavioral fields + non-path EffectiveCompileRecipe semantics, replacing
-        # path-keyed source_hashes with ordered source_content_digests & logical resolved_dep_digests
-        # (absolute paths are isolated in manifest["provenance"] outside artifact_basis).
-        checker_payload_specs: dict[int, tuple[bool, bool, int]] = {
-            int(m.checker_id): (m.actual_signed, m.expected_signed, m.payload_width)
-            for m in adapter_meta.checkers
-        }
-        recipe = synth_res.recipe
-        logical_dep_digests = sorted(
-            [str(d["logical_name"]), str(d["sha256"])] for d in recipe.resolved_deps
-        )
-        recipe_semantic_basis = {
-            "schema_version": recipe.schema_version,
-            "frontend_used": recipe.frontend_used,
-            "yosys_version": recipe.yosys_version,
-            "slang_version": recipe.slang_version,
-            "sv_std": recipe.sv_std,
-            "synthesis_define": recipe.synthesis_define,
-            "formal_define": recipe.formal_define,
-            "ignore_timing": recipe.ignore_timing,
-            "ignore_assertions": recipe.ignore_assertions,
-            "single_unit": recipe.single_unit,
-        }
-        artifact_basis = {
-            "module": bench.top,
-            "mode": "cpu",
-            "backend": "cpu",
-            "host_digests": list(art_digests),
-            "stimulus_plan": repr(plan),
-            "vir_repr": repr(vir),
-            "clock_port": clk_name,
-            "clock_aliases": dict(netlist.clock_aliases),
-            "reset_port": rst_name,
-            "reset_aliases": dict(netlist.reset_aliases),
-            "reset_active_low": rst_low,
-            "reset_cycles": vir.reset_cycles,
-            "mid_reset_prob": vir.mid_reset_prob,
-            "default_undriven": vir.default_undriven,
-            "stop_on_all_done": vir.stop_on_all_done,
-            "random_init": bench.random_init,
-            "unreset_dffs": unreset_manifest,
-            "init_plan_hash": _unreset_dffs_fingerprint(manifest_stub),
-            "checker_payload_specs": {str(k): list(v) for k, v in checker_payload_specs.items()},
-            "tape_schema": adapter_meta.tape_schema,
-            "defines": list(bench.defines),
-            "inputs": [{"name": p.name, "width": p.width, "signed": p.signed} for p in sorted(netlist.input_ports, key=lambda x: x.name)],
-            "outputs": [{"name": p.name, "width": p.width, "signed": p.signed} for p in sorted(netlist.output_ports, key=lambda x: x.name)],
-            "recipe_semantics": recipe_semantic_basis,
-            "source_content_digests": list(recipe.source_content_digests),
-            "resolved_dep_digests": logical_dep_digests,
-        }
-        exe_hash = hashlib.sha256(
-            json.dumps(artifact_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:16]
-        run_matrix = bench._build_run_stream_matrix(vir, netlist, rst_name)
-        fl_paths = [str(f) for f in getattr(bench, "filelist_paths", ())]
-        fl_hashes = dict(getattr(bench, "filelist_hashes", {}))
-        fl_digest = str(getattr(bench, "filelist_digest", ""))
-        fe_req = str(getattr(bench, "frontend", "yosys"))
-        provenance_block = {
-            "frontend_requested": fe_req,
-            "sources": [str(p) for p in bench.sources],
-            "include_dirs": [str(d) for d in bench.include_dirs],
-            "filelists": fl_paths,
-            "filelist_hashes": fl_hashes,
-            "filelist_digest": fl_digest,
-        }
-        manifest_core = {
-            **artifact_basis,
-            "artifact_hash": exe_hash,
-            "frontend_requested": fe_req,
-            "frontend_used": recipe.frontend_used,
-            "ignore_assertions": recipe.ignore_assertions,
-            "sources": provenance_block["sources"],
-            "source_hashes": pre_hashes,
-            "include_dirs": provenance_block["include_dirs"],
-            "filelists": fl_paths,
-            "filelist_hashes": fl_hashes,
-            "filelist_digest": fl_digest,
-            "effective_recipe": recipe.to_dict(),
-            "provenance": provenance_block,
-            "artifacts": {"netlist_json": str(word_json)},
-            "stream_matrix": run_matrix.to_manifest_list(),
-        }
-        mhash = hashlib.sha256(json.dumps(manifest_core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
-        manifest_payload = {**manifest_core, "cpu_exe_path": str(exe_path)}
-        manifest_path = out_root / f"{bench.top}.bench.{mhash}.manifest.json"
-        need_write_manifest = not manifest_path.exists()
-        if not need_write_manifest:
-            try:
-                existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if existing_manifest.get("cpu_exe_path") != str(exe_path):
-                    need_write_manifest = True
-            except (OSError, ValueError, TypeError):
+    checker_payload_specs: dict[int, tuple[bool, bool, int]] = {
+        int(m.checker_id): (m.actual_signed, m.expected_signed, m.payload_width)
+        for m in adapter_meta.checkers
+    }
+    recipe = synth_res.recipe
+    logical_dep_digests = sorted(
+        [str(d["logical_name"]), str(d["sha256"])] for d in recipe.resolved_deps
+    )
+    recipe_semantic_basis = {
+        "schema_version": recipe.schema_version,
+        "frontend_used": recipe.frontend_used,
+        "yosys_version": recipe.yosys_version,
+        "slang_version": recipe.slang_version,
+        "sv_std": recipe.sv_std,
+        "synthesis_define": recipe.synthesis_define,
+        "formal_define": recipe.formal_define,
+        "ignore_timing": recipe.ignore_timing,
+        "ignore_assertions": recipe.ignore_assertions,
+        "single_unit": recipe.single_unit,
+    }
+    unreset_fp = _unreset_dffs_fingerprint(manifest_stub)
+    artifact_basis = {
+        "module": bench.top,
+        "mode": "cpu",
+        "backend": "cpu",
+        "host_digests": list(art_digests),
+        "stimulus_plan": repr(plan),
+        "vir_repr": repr(vir),
+        "clock_port": clk_name,
+        "clock_aliases": dict(netlist.clock_aliases),
+        "reset_port": rst_name,
+        "reset_aliases": dict(netlist.reset_aliases),
+        "reset_active_low": rst_low,
+        "reset_cycles": vir.reset_cycles,
+        "mid_reset_prob": vir.mid_reset_prob,
+        "default_undriven": vir.default_undriven,
+        "stop_on_all_done": vir.stop_on_all_done,
+        "random_init": vir.random_init,
+        "unreset_dffs": unreset_manifest,
+        "init_plan_hash": unreset_fp,
+        "checker_payload_specs": {str(k): list(v) for k, v in checker_payload_specs.items()},
+        "tape_schema": adapter_meta.tape_schema,
+        "defines": list(bench.defines),
+        "inputs": [{"name": p.name, "width": p.width, "signed": p.signed} for p in sorted(netlist.input_ports, key=lambda x: x.name)],
+        "outputs": [{"name": p.name, "width": p.width, "signed": p.signed} for p in sorted(netlist.output_ports, key=lambda x: x.name)],
+        "recipe_semantics": recipe_semantic_basis,
+        "source_content_digests": list(recipe.source_content_digests),
+        "resolved_dep_digests": logical_dep_digests,
+    }
+    exe_hash = hashlib.sha256(
+        json.dumps(artifact_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    run_matrix = bench._build_run_stream_matrix(vir, netlist, rst_name)
+    fl_paths = [str(f) for f in getattr(bench, "filelist_paths", ())]
+    fl_hashes = dict(getattr(bench, "filelist_hashes", {}))
+    fl_digest = str(getattr(bench, "filelist_digest", ""))
+    fe_req = str(getattr(bench, "frontend", "yosys"))
+    provenance_block = {
+        "frontend_requested": fe_req,
+        "sources": [str(p) for p in bench.sources],
+        "include_dirs": [str(d) for d in bench.include_dirs],
+        "filelists": fl_paths,
+        "filelist_hashes": fl_hashes,
+        "filelist_digest": fl_digest,
+    }
+    plugins_manifest = [{"name": n, "fingerprint": fp} for n, fp in plugin_fingerprints]
+    manifest_core = {
+        **artifact_basis,
+        "artifact_hash": exe_hash,
+        "frontend_requested": fe_req,
+        "frontend_used": recipe.frontend_used,
+        "ignore_assertions": recipe.ignore_assertions,
+        "sources": provenance_block["sources"],
+        "source_hashes": pre_hashes,
+        "include_dirs": provenance_block["include_dirs"],
+        "filelists": fl_paths,
+        "filelist_hashes": fl_hashes,
+        "filelist_digest": fl_digest,
+        "effective_recipe": recipe.to_dict(),
+        "provenance": provenance_block,
+        "artifacts": {"netlist_json": str(word_json)},
+        "stream_matrix": run_matrix.to_manifest_list(),
+        "metric_layout": adapter_meta.metric_layout.to_dict(),
+        "runtime_param_layout": list(adapter_meta.runtime_param_layout),
+        "total_runtime_params_u32": adapter_meta.total_runtime_params_u32,
+        "plugins": plugins_manifest,
+    }
+    mhash = hashlib.sha256(
+        json.dumps(manifest_core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    manifest_payload = {**manifest_core, "cpu_exe_path": str(exe_path)}
+    manifest_path = out_root / f"{bench.top}.bench.{mhash}.manifest.json"
+    need_write_manifest = not manifest_path.exists()
+    if not need_write_manifest:
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if existing_manifest.get("cpu_exe_path") != str(exe_path):
                 need_write_manifest = True
-        if need_write_manifest:
-            m_stage = out_root / f".{bench.top}.bench.{mhash}.{os.getpid()}.manifest.json"
-            m_stage.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
-            m_stage.replace(manifest_path)
+        except (OSError, ValueError, TypeError):
+            need_write_manifest = True
+    if need_write_manifest:
+        m_stage = out_root / f".{bench.top}.bench.{mhash}.{os.getpid()}.manifest.json"
+        m_stage.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+        m_stage.replace(manifest_path)
 
+    return CpuCompiledArtifact(
+        top=bench.top,
+        vir=vir,
+        exe_path=Path(exe_path),
+        exe_hash=exe_hash,
+        manifest_path=manifest_path,
+        out_root=out_root,
+        trace_fmt=trace_fmt,
+        clk_name=clk_name,
+        random_init=bool(vir.random_init),
+        unreset_dffs_fp=unreset_fp,
+        clock_aliases=tuple(sorted(netlist.clock_aliases.items())),
+        reset_aliases=tuple(sorted(netlist.reset_aliases.items())),
+        tape_schema=tuple(adapter_meta.tape_schema),
+        tape_words_per_cycle=adapter_meta.tape_words_per_cycle,
+        checkers_meta=tuple(adapter_meta.checkers),
+        checker_payload_specs=checker_payload_specs,
+        metric_layout=adapter_meta.metric_layout,
+        runtime_param_layout=tuple(adapter_meta.runtime_param_layout),
+        total_runtime_params_u32=adapter_meta.total_runtime_params_u32,
+        run_matrix=run_matrix,
+        ff_bits=int(nl_stats.ff_bits),
+        comb_cells=int(nl_stats.comb_cells),
+        cache_hit=bool(cache_hit),
+    )
+
+
+def execute_compiled_cpu(
+    cpu_art: CpuCompiledArtifact,
+    *,
+    instances: int,
+    cycles: int,
+    seed: int,
+    waveform: str | Path | None = None,
+    waveform_instance: int = 0,
+    inst_start: int = 0,
+    tape_out: str | Path | None = None,
+    num_threads: int = 1,
+    runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
+    orig_bench: Any = None,
+) -> Any:
+    """Execute a precompiled `CpuCompiledArtifact` and decode `BenchResult`."""
+    from rtljet.verify.bench import (
+        _FAIL_SUBCODES,
+        BenchFailRecord,
+        BenchResult,
+        CoverageWitness,
+        EffectivenessReport,
+    )
+
+    if waveform is not None and not (inst_start <= waveform_instance < inst_start + instances):
+        raise ValueError(
+            f"waveform_instance={waveform_instance} is out of range [{inst_start}, {inst_start + instances})"
+        )
+    wf_path = Path(waveform).resolve() if waveform is not None else None
+    if wf_path is not None:
+        req_fmt = "fst" if wf_path.suffix.lower() == ".fst" else "vcd"
+        if cpu_art.trace_fmt != req_fmt:
+            raise ValueError(
+                f"CompiledBench(backend='cpu', trace_fmt={cpu_art.trace_fmt!r}) cannot capture {req_fmt!r} waveform "
+                f"'{wf_path.name}'; compile with Bench.compile(backend='cpu', trace_fmt={req_fmt!r})."
+            )
+
+    flat_rp, by_actor_rp = pack_runtime_params(
+        cpu_art.runtime_param_layout,
+        runtime_params,
+        total_u32=cpu_art.total_runtime_params_u32,
+    )
+
+    vir = cpu_art.vir
+    with tempfile.TemporaryDirectory(prefix="rtljet_cpu_exec_") as td:
+        td_p = Path(td)
         res_json = td_p / "cpu_res.json"
         tape_bin = (td_p / "cpu_tape.bin") if tape_out is not None else None
         if wf_path is not None:
             wf_path.parent.mkdir(parents=True, exist_ok=True)
         run_cmd = [
-            str(exe_path),
+            str(cpu_art.exe_path),
             str(inst_start),
             str(instances),
             str(cycles),
@@ -1749,68 +1898,68 @@ def run_bench_cpu(
             str(tape_bin) if tape_bin is not None else "-",
             str(max(1, int(num_threads))),
         ]
+        if cpu_art.total_runtime_params_u32 > 0:
+            rt_bin = td_p / "rt_params.bin"
+            rt_bin.write_bytes(struct.pack(f"<{len(flat_rp)}I", *flat_rp))
+            run_cmd.append(str(rt_bin))
+
         t0 = time.perf_counter()
         proc = subprocess.run(run_cmd, capture_output=True, text=True)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if proc.returncode != 0:
             raise RuntimeError(f"CPU Verilator runner failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}")
         if proc.stderr:
-            # Forward debug_log lines to stderr
-            import sys
             sys.stderr.write(proc.stderr)
 
         data = json.loads(res_json.read_text(encoding="utf-8"))
 
-        # Optional .tape v2 export (body already zero-padded to total_cycles * wpc!)
         if tape_out is not None and tape_bin is not None:
             raw_bytes = tape_bin.read_bytes()
             n_words = len(raw_bytes) // 4
-            import struct
             words = list(struct.unpack(f"<{n_words}I", raw_bytes)) if n_words else []
             schema = tuple(
                 TapePortSchema(name=str(e["name"]), width=int(e["width"]), limbs=int(e["limbs"]))
-                for e in adapter_meta.tape_schema
+                for e in cpu_art.tape_schema
             )
             sig_for_tape = int(data["sigs"][0]) if data["sigs"] else 0
             hdr = TapeHeader(
-                artifact_hash=exe_hash,
-                module=bench.top,
+                artifact_hash=cpu_art.exe_hash,
+                module=cpu_art.top,
                 mode="cpu",
                 seed=seed,
                 instance_id=waveform_instance,
                 cycles=cycles,
                 reset_cycles=vir.reset_cycles,
                 total_cycles=cycles + vir.reset_cycles,
-                clock_port=clk_name,
-                words_per_cycle=adapter_meta.tape_words_per_cycle,
+                clock_port=cpu_art.clk_name,
+                words_per_cycle=cpu_art.tape_words_per_cycle,
                 port_schema=schema,
                 gpu_sig=sig_for_tape,
                 version=TAPE_VERSION,
-                init_policy="random_init" if bench.random_init else "zero",
-                init_plan_hash=_unreset_dffs_fingerprint(manifest_stub),
+                init_policy="random_init" if cpu_art.random_init else "zero",
+                init_plan_hash=cpu_art.unreset_dffs_fp,
                 effective_active_cycles=int(data["effective_active_cycles"]),
-                clock_aliases=tuple(sorted(netlist.clock_aliases.items())),
-                reset_aliases=tuple(sorted(netlist.reset_aliases.items())),
+                clock_aliases=cpu_art.clock_aliases,
+                reset_aliases=cpu_art.reset_aliases,
             )
             write_tape(tape_out, hdr, words)
 
-    # Decode first_fail
     failed_instances = int(data["failed_instances"])
     first_fail: BenchFailRecord | None = None
     if data["first_fail"] is not None:
         ff = data["first_fail"]
         cid = int(ff["checker_id"])
         subcode = int(ff["subcode"])
-        pspec = checker_payload_specs.get(cid)
+        pspec = cpu_art.checker_payload_specs.get(cid)
         act_v, exp_v = decode_fail_payload(ff["act"], ff["exp"], pspec, subcode)
-        meta_c = next((m for m in adapter_meta.checkers if m.checker_id == cid), None)
+        meta_c = next((m for m in cpu_art.checkers_meta if m.checker_id == cid), None)
         cname = meta_c.name if meta_c else f"checker_{cid}"
         ckind = meta_c.kind if meta_c else ""
         detail = meta_c.detail if meta_c else cname
         sub_txt = _FAIL_SUBCODES.get(subcode, f"subcode_{subcode}")
         reason = f"{detail} ({sub_txt})" if subcode != 0 else detail
         first_fail = BenchFailRecord(
-            artifact_hash=exe_hash,
+            artifact_hash=cpu_art.exe_hash,
             instance_id=int(ff["instance_id"]),
             seed=seed,
             fail_cycle=int(ff["fail_cycle"]),
@@ -1820,17 +1969,18 @@ def run_bench_cpu(
             actual=act_v,
             expected=exp_v,
             reason=reason,
-            manifest_path=manifest_path,
+            manifest_path=cpu_art.manifest_path,
             device_id=0,
             cycles=cycles,
             backend="cpu",
             checker_payload_spec=pspec,
             checker_kind=ckind,
-            _cpu_bench=bench,
-            _cpu_out_dir=out_root,
+            runtime_params=flat_rp,
+            _vir=vir,
+            _cpu_bench=orig_bench,
+            _cpu_out_dir=cpu_art.out_root,
         )
 
-    # Decode coverage & witnesses
     cov_counts = data["cov_counts"]
     cov_wit = data["cov_witness"]
     cov_result: dict[str, dict[str, int]] = {}
@@ -1849,20 +1999,21 @@ def run_bench_cpu(
                     cycle=wc,
                     instance_id=wi,
                     seed=seed,
-                    artifact_hash=exe_hash,
+                    artifact_hash=cpu_art.exe_hash,
                     mode="cpu",
-                    manifest_path=manifest_path,
+                    manifest_path=cpu_art.manifest_path,
                     cycles=cycles,
                     backend="cpu",
-                    _cpu_bench=bench,
-                    _cpu_out_dir=out_root,
+                    runtime_params=flat_rp,
+                    _vir=vir,
+                    _cpu_bench=orig_bench,
+                    _cpu_out_dir=cpu_art.out_root,
                 )
             cursor += 1
         cov_result[cov.name] = bmap
 
-    # Decode EffectivenessReport
     metrics_host = [int(x) for x in data["metrics"]]
-    ml = adapter_meta.metric_layout
+    ml = cpu_art.metric_layout
     eff_assertions: dict[str, dict[str, int | bool]] = {}
     eff_compares: dict[str, dict[str, int | bool]] = {}
     red_flags: list[str] = []
@@ -1897,6 +2048,11 @@ def run_bench_cpu(
         if en_cnt == 0:
             red_flags.append(f"actor check '{key}' was never_enabled (0 hits across all valid instances/cycles)")
 
+    actor_metrics: dict[str, dict[str, int]] = {}
+    for aname, mname, slot_idx in ml.actor_metric_offsets:
+        val = metrics_host[slot_idx] if slot_idx < len(metrics_host) else 0
+        actor_metrics.setdefault(aname, {})[mname] = val
+
     effectiveness = EffectivenessReport(
         assertions=eff_assertions,
         compares=eff_compares,
@@ -1906,10 +2062,10 @@ def run_bench_cpu(
     )
 
     sigs_tuple = tuple(int(x) for x in data["sigs"])
-    res = BenchResult(
-        module=bench.top,
+    return BenchResult(
+        module=cpu_art.top,
         mode="cpu",
-        artifact_hash=exe_hash,
+        artifact_hash=cpu_art.exe_hash,
         passed=(failed_instances == 0),
         total_instances=instances,
         total_cycles=instances * cycles,
@@ -1918,20 +2074,74 @@ def run_bench_cpu(
         failed_instances=failed_instances,
         first_fail=first_fail,
         coverage=cov_result,
-        manifest_path=manifest_path,
+        manifest_path=cpu_art.manifest_path,
         gpu_name="cpu (verilator)",
         jit_registers=0,
         jit_spill_bytes=0,
         valid_samples=True,
-        prng_streams=run_matrix.consumption_report(instances, cycles),
+        prng_streams=cpu_art.run_matrix.consumption_report(instances, cycles),
         effectiveness=effectiveness,
         witnesses=witnesses_result,
         backend="cpu",
         output_sigs=sigs_tuple,
-        ff_bits=int(nl_stats.ff_bits),
-        comb_cells=int(nl_stats.comb_cells),
+        ff_bits=cpu_art.ff_bits,
+        comb_cells=cpu_art.comb_cells,
+        actor_metrics=actor_metrics,
+        runtime_params=by_actor_rp,
+        _vir=vir,
     )
-    return res, cache_hit
+
+
+def run_bench_cpu(
+    bench: Any,
+    vir: VerificationIR,
+    *,
+    instances: int,
+    cycles: int,
+    seed: int,
+    out_dir: str | Path,
+    waveform: str | Path | None = None,
+    waveform_instance: int = 0,
+    inst_start: int = 0,
+    tape_out: str | Path | None = None,
+    num_threads: int = 1,
+    deadline: float | None = None,
+    runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
+    inspect_before_compile: bool = False,
+    plugin_fingerprints: Sequence[tuple[str, str]] = (),
+) -> tuple[Any, bool]:
+    """Compile (via cache) and execute a Bench on Host CPU with Verilator.
+
+    Returns (BenchResult, verilator_cache_hit).
+    """
+    wf_path = Path(waveform).resolve() if waveform is not None else None
+    trace_fmt: Literal["vcd", "fst"] | None = None
+    if wf_path is not None:
+        trace_fmt = "fst" if wf_path.suffix.lower() == ".fst" else "vcd"
+
+    cpu_art = compile_bench_cpu(
+        bench,
+        vir,
+        out_dir=out_dir,
+        trace_fmt=trace_fmt,
+        deadline=deadline,
+        inspect_before_compile=inspect_before_compile,
+        plugin_fingerprints=plugin_fingerprints,
+    )
+    res = execute_compiled_cpu(
+        cpu_art,
+        instances=instances,
+        cycles=cycles,
+        seed=seed,
+        waveform=waveform,
+        waveform_instance=waveform_instance,
+        inst_start=inst_start,
+        tape_out=tape_out,
+        num_threads=num_threads,
+        runtime_params=runtime_params,
+        orig_bench=bench,
+    )
+    return res, cpu_art.cache_hit
 
 
 def _prepare_relocated_cpu_bench(
@@ -1962,9 +2172,32 @@ def _prepare_relocated_cpu_bench(
         ordered_filelists=ordered_filelists,
         label=label,
     )
-    cloned = copy.copy(orig_bench)
-    cloned.clock_aliases = dict(orig_bench.clock_aliases)
-    cloned.reset_aliases = dict(orig_bench.reset_aliases)
+    if orig_bench is not None:
+        cloned = copy.copy(orig_bench)
+        cloned.clock_aliases = dict(orig_bench.clock_aliases)
+        cloned.reset_aliases = dict(orig_bench.reset_aliases)
+    else:
+        from rtljet.verify.bench import Bench
+
+        cloned = Bench(
+            sources=eff_sources,
+            top=str(manifest["module"]),
+            include_dirs=eff_incdirs,
+            defines=list(eff_defines),
+            clock_port=manifest.get("clock_port"),
+            clock_aliases=manifest.get("clock_aliases") or None,
+            reset_port=manifest.get("reset_port"),
+            reset_aliases=manifest.get("reset_aliases") or None,
+            reset_active_low=manifest.get("reset_active_low"),
+            reset_cycles=int(manifest.get("reset_cycles", 2)),
+            mid_reset_prob=float(manifest.get("mid_reset_prob", 0.0)),
+            random_init=bool(manifest.get("random_init", False)),
+            default_undriven=str(manifest.get("default_undriven", "random")),
+            stop_on_all_done=bool(manifest.get("stop_on_all_done", False)),
+        )
+        cloned.filelist_paths = tuple(Path(p) for p in manifest.get("filelists", ()))
+        cloned.filelist_hashes = dict(manifest.get("filelist_hashes", {}))
+        cloned.filelist_digest = str(manifest.get("filelist_digest", ""))
     cloned.sources = eff_sources
     cloned.include_dirs = eff_incdirs
     cloned.defines = list(eff_defines)
@@ -2007,9 +2240,15 @@ def reproduce_cpu_fail(
     """Re-run single failing instance on cached CPU Verilator binary, verifying provenance & exact fail tuple
     before publishing VCD/FST waveform and .tape v2 (zero CUDA dependency)."""
     orig_bench = getattr(fail_rec, "_cpu_bench", None)
+    manifest_path = getattr(fail_rec, "manifest_path", None)
     out_dir = getattr(fail_rec, "_cpu_out_dir", None)
-    if orig_bench is None or out_dir is None:
-        raise ValueError("CPU repro requires a BenchFailRecord produced by Bench.run(backend='cpu')")
+    vir_snap = getattr(fail_rec, "_vir", None)
+    if out_dir is None and manifest_path is not None:
+        out_dir = Path(manifest_path).resolve().parent
+    if (orig_bench is None and (vir_snap is None or manifest_path is None)) or out_dir is None:
+        raise ValueError(
+            "CPU repro requires a BenchFailRecord produced by Bench.run(backend='cpu') or CompiledBench.run()"
+        )
     bench, rtl_prov_ok = _prepare_relocated_cpu_bench(
         orig_bench,
         getattr(fail_rec, "manifest_path", None),
@@ -2027,7 +2266,8 @@ def reproduce_cpu_fail(
     with tempfile.TemporaryDirectory(prefix="rtljet_cpurepro_") as td:
         staged_wf = Path(td) / wf_path.name
         staged_tape = Path(td) / tpath.name
-        vir = bench.lower()
+        vir = getattr(fail_rec, "_vir", None) or bench.lower()
+        rp_snap = getattr(fail_rec, "runtime_params", ())
         rep_res, _ = run_bench_cpu(
             bench,
             vir,
@@ -2039,6 +2279,7 @@ def reproduce_cpu_fail(
             waveform_instance=fail_rec.instance_id,
             inst_start=fail_rec.instance_id,
             tape_out=staged_tape,
+            runtime_params=rp_snap if rp_snap else None,
         )
         if rep_res.artifact_hash != fail_rec.artifact_hash:
             raise RuntimeError(
@@ -2096,9 +2337,15 @@ def reproduce_cpu_witness(
     """Re-run single witness instance on cached CPU Verilator binary, verifying provenance & exact (cycle, instance_id)
     before publishing VCD/FST waveform and .tape v2 (zero CUDA dependency)."""
     orig_bench = getattr(witness, "_cpu_bench", None)
+    manifest_path = getattr(witness, "manifest_path", None)
     out_dir = getattr(witness, "_cpu_out_dir", None)
-    if orig_bench is None or out_dir is None:
-        raise ValueError("CPU witness repro requires a CoverageWitness produced by Bench.run(backend='cpu')")
+    vir_snap = getattr(witness, "_vir", None)
+    if out_dir is None and manifest_path is not None:
+        out_dir = Path(manifest_path).resolve().parent
+    if (orig_bench is None and (vir_snap is None or manifest_path is None)) or out_dir is None:
+        raise ValueError(
+            "CPU witness repro requires a CoverageWitness produced by Bench.run(backend='cpu') or CompiledBench.run()"
+        )
     bench, rtl_prov_ok = _prepare_relocated_cpu_bench(
         orig_bench,
         getattr(witness, "manifest_path", None),
@@ -2120,7 +2367,8 @@ def reproduce_cpu_witness(
     with tempfile.TemporaryDirectory(prefix="rtljet_cpuwit_") as td:
         staged_wf = Path(td) / wf_path.name
         staged_tape = Path(td) / tpath.name
-        vir = bench.lower()
+        vir = getattr(witness, "_vir", None) or bench.lower()
+        rp_snap = getattr(witness, "runtime_params", ())
         rep_res, _ = run_bench_cpu(
             bench,
             vir,
@@ -2132,6 +2380,7 @@ def reproduce_cpu_witness(
             waveform_instance=witness.instance_id,
             inst_start=witness.instance_id,
             tape_out=staged_tape,
+            runtime_params=rp_snap if rp_snap else None,
         )
         if rep_res.artifact_hash != witness.artifact_hash:
             raise RuntimeError(

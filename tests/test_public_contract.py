@@ -30,6 +30,45 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         )
         assert hasattr(rtljet, sym), f"Exported symbol {sym!r} is missing from rtljet"
 
+    # Slim top-level Tier-1 surface (35 symbols): keep low-level structs/helpers in submodules
+    assert set(exported) == {
+        "ActorModel",
+        "Array",
+        "Bench",
+        "RefModel",
+        "State",
+        "__version__",
+        "await_until",
+        "bfm",
+        "check",
+        "check_eq",
+        "compile",
+        "compiler",
+        "debug_log",
+        "detect_gpu",
+        "frontend",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "inspect_design",
+        "kernel",
+        "repro",
+        "run",
+        "runtime",
+        "seq_helper",
+        "sequencer",
+        "stdlib",
+        "tick",
+        "toolchain",
+        "u1",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "verify",
+    }
+
     assert set(frontend.__all__) == {
         "FrontendSynthesisError",
         "InspectReport",
@@ -130,10 +169,13 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "Bench",
         "BenchFailRecord",
         "BenchResult",
+        "CompiledBench",
         "CoverHandle",
         "CoverageWitness",
+        "CudaScratchPool",
         "EffectivenessReport",
         "FullRandom",
+        "InspectBlockedError",
         "KernelRef",
         "Mask",
         "RandomBits",
@@ -156,6 +198,7 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "i32",
         "i64",
         "kernel",
+        "record_metric",
         "seq_helper",
         "sequencer",
         "tick",
@@ -165,6 +208,23 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "u32",
         "u64",
     }
+    import rtljet.plugins as plugins_mod
+
+    assert set(plugins_mod.__all__) == {
+        "PLUGIN_API_VERSION",
+        "PLUGIN_ENTRY_POINT_GROUP",
+        "BasePlugin",
+        "PluginContext",
+        "PluginOrder",
+        "PluginTarget",
+        "RTLJetPlugin",
+        "discover_plugins",
+        "implements_transform_netlist",
+        "load_plugins_from_names",
+        "resolve_plugins",
+    }
+    assert plugins_mod.PLUGIN_API_VERSION == 1
+    assert plugins_mod.PLUGIN_ENTRY_POINT_GROUP == "rtljet.plugins"
     for excluded in ("Awgn", "BLECodedPhy", "Bsc", "RewardVector", "VerifySpec", "GoldenIR", "run_verify"):
         assert not hasattr(verify, excluded), f"Excluded symbol {excluded!r} leaked into rtljet.verify"
         assert not hasattr(rtljet, excluded), f"Excluded symbol {excluded!r} leaked into rtljet"
@@ -222,3 +282,400 @@ def test_cli_entrypoint_version() -> None:
     proc = subprocess.run([str(cli_exe), "--version"], capture_output=True, text=True, check=False)
     assert proc.returncode == 0
     assert f"rtljet {rtljet.__version__}" in proc.stdout
+
+
+def test_cli_stability_surface_contract() -> None:
+    """Lock public CLI commands, aliases, uniform core flags, and sync with docs/stability-contract.md."""
+    import argparse
+
+    from rtljet.cli import build_parser
+
+    contract_path = PACKAGE_ROOT / "docs" / "stability-contract.md"
+    assert contract_path.is_file(), "Public docs/stability-contract.md must be present"
+    contract_text = contract_path.read_text(encoding="utf-8")
+
+    parser = build_parser()
+    sub_actions = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    assert len(sub_actions) == 1
+    cmds = sub_actions[0].choices
+
+    required_cmds = {
+        "init",
+        "info",
+        "inspect",
+        "compile",
+        "run",
+        "benchmark",
+        "bench",
+        "repro",
+        "diff",
+        "minimize",
+        "toolchain",
+    }
+    assert required_cmds.issubset(set(cmds.keys()))
+
+    # Bidirectional check: every live top-level command must be documented in stability-contract.md
+    for cname in sorted(cmds.keys()):
+        if cname == "bench":
+            assert "`bench`" in contract_text, "CLI alias `bench` missing from docs/stability-contract.md"
+        else:
+            assert f"`rtljet {cname}`" in contract_text, (
+                f"CLI command `rtljet {cname}` missing from docs/stability-contract.md"
+            )
+
+    def _opt_strings(subparser: argparse.ArgumentParser) -> set[str]:
+        opts: set[str] = set()
+        for act in subparser._actions:
+            opts.update(act.option_strings)
+        return opts
+
+    # Uniform `-o` / `--out-dir` on directory-emitting commands
+    for cname in ("compile", "run", "benchmark"):
+        opts = _opt_strings(cmds[cname])
+        assert {"-o", "--out-dir"}.issubset(opts), f"`rtljet {cname}` missing -o/--out-dir"
+
+    # Uniform frontend clock/reset flags on inspect & compile
+    for cname in ("inspect", "compile"):
+        opts = _opt_strings(cmds[cname])
+        assert {
+            "--top",
+            "-f",
+            "--filelist",
+            "-F",
+            "--filelist-rel",
+            "--frontend",
+            "--clock",
+            "--clock-alias",
+            "--reset",
+            "--reset-alias",
+            "--reset-active-low",
+            "--reset-active-high",
+        }.issubset(opts), f"`rtljet {cname}` missing core frontend clock/reset flags"
+
+    # Uniform `--wave` / `--waveform` on waveform-emitting commands
+    for cname in ("run", "repro"):
+        opts = _opt_strings(cmds[cname])
+        assert {"--wave", "--waveform"}.issubset(opts), f"`rtljet {cname}` missing --wave/--waveform"
+
+    # Uniform `--json` (stdout) across ALL 9 non-toolchain top-level commands
+    for cname in ("init", "info", "inspect", "compile", "run", "benchmark", "repro", "diff", "minimize"):
+        assert "--json" in _opt_strings(cmds[cname]), f"`rtljet {cname}` missing --json"
+
+    # `--json-out` (file) on execution/benchmark commands
+    for cname in ("run", "benchmark"):
+        assert "--json-out" in _opt_strings(cmds[cname]), f"`rtljet {cname}` missing --json-out"
+
+    # Toolchain subcommands bidirectional check
+    tc_subs = [a for a in cmds["toolchain"]._actions if isinstance(a, argparse._SubParsersAction)]
+    assert len(tc_subs) == 1
+    tc_cmds = tc_subs[0].choices
+    assert {"install", "status", "env"}.issubset(set(tc_cmds.keys()))
+    for sub_name in sorted(tc_cmds.keys()):
+        assert f"`{sub_name}`" in contract_text, (
+            f"CLI subcommand `rtljet toolchain {sub_name}` missing from docs/stability-contract.md"
+        )
+    assert "--json" in _opt_strings(tc_cmds["install"])
+    assert "--json" in _opt_strings(tc_cmds["status"])
+
+
+def test_toml_schema_and_actor_abi_contract_in_sync() -> None:
+    """Ensure rtljet.toml schema whitelists and Actor C-ABI constants match docs/stability-contract.md."""
+    from rtljet.project import (
+        PROJECT_TOML_BENCHMARK_KEYS,
+        PROJECT_TOML_PROFILE_KEYS,
+        PROJECT_TOML_PROJECT_KEYS,
+        PROJECT_TOML_SCHEMA_VERSION,
+        PROJECT_TOML_TOP_KEYS,
+    )
+    from rtljet.verify.actor import (
+        ACTOR_CTX_ALIGN,
+        ACTOR_FAULT_BAD_STATE,
+        ACTOR_FAULT_CHECK_BASE,
+        ACTOR_FAULT_OOB,
+        ACTOR_FAULT_TIMEOUT,
+        ACTOR_RC_DONE,
+        ACTOR_RC_OK,
+        ACTOR_STD_HEADER_BYTES,
+    )
+
+    contract_path = PACKAGE_ROOT / "docs" / "stability-contract.md"
+    contract_text = contract_path.read_text(encoding="utf-8")
+
+    # 1. rtljet.toml schema version & every whitelisted key must be documented
+    assert f"schema_version = {PROJECT_TOML_SCHEMA_VERSION}" in contract_text
+    all_toml_keys = (
+        PROJECT_TOML_TOP_KEYS
+        | PROJECT_TOML_PROJECT_KEYS
+        | PROJECT_TOML_PROFILE_KEYS
+        | PROJECT_TOML_BENCHMARK_KEYS
+    )
+    missing_keys = sorted(k for k in all_toml_keys if f"`{k}`" not in contract_text)
+    assert not missing_keys, f"Undocumented rtljet.toml keys in docs/stability-contract.md: {missing_keys}"
+
+    # 2. Actor C-ABI constants locked against accidental breakage
+    assert ACTOR_STD_HEADER_BYTES == 48
+    assert ACTOR_CTX_ALIGN == 16
+    assert (ACTOR_RC_OK, ACTOR_RC_DONE) == (0, 1)
+    assert (ACTOR_FAULT_OOB, ACTOR_FAULT_TIMEOUT, ACTOR_FAULT_BAD_STATE, ACTOR_FAULT_CHECK_BASE) == (-1, -2, -3, -16)
+    for const_tok in (
+        "ACTOR_STD_HEADER_BYTES = 48",
+        "ACTOR_CTX_ALIGN = 16",
+        "ACTOR_RC_OK",
+        "ACTOR_RC_DONE",
+        "ACTOR_FAULT_OOB",
+        "ACTOR_FAULT_TIMEOUT",
+        "ACTOR_FAULT_BAD_STATE",
+        "ACTOR_FAULT_CHECK_BASE",
+    ):
+        assert const_tok in contract_text, f"Actor ABI constant {const_tok!r} missing from stability-contract.md"
+
+    # 3. Monorepo mirror sync gate: docs/reference/stability-contract.md must be byte-identical if present
+    monorepo_mirror = PACKAGE_ROOT.parent / "docs" / "reference" / "stability-contract.md"
+    if monorepo_mirror.is_file():
+        assert monorepo_mirror.read_text(encoding="utf-8") == contract_text, (
+            "docs/reference/stability-contract.md drifted from public/docs/stability-contract.md"
+        )
+
+
+def test_diagnostic_code_namespace_contract_across_package() -> None:
+    """Every RTLJ_* diagnostic code emitted anywhere in src/rtljet/**/*.py must belong to a
+    registered prefix in docs/stability-contract.md."""
+    contract_text = (PACKAGE_ROOT / "docs" / "stability-contract.md").read_text(encoding="utf-8")
+    registered_prefixes = set(re.findall(r"`(RTLJ_[A-Z0-9]+_)`", contract_text))
+    assert len(registered_prefixes) >= 20, "Failed to parse registered RTLJ_* prefixes from stability-contract.md"
+
+    src_root = PACKAGE_ROOT / "src" / "rtljet"
+    all_codes: set[str] = set()
+    for pyf in src_root.rglob("*.py"):
+        all_codes.update(re.findall(r"\bRTLJ_[A-Z0-9_]+\b", pyf.read_text(encoding="utf-8")))
+
+    unregistered = sorted(
+        code for code in all_codes if not any(code.startswith(pfx) for pfx in registered_prefixes)
+    )
+    assert not unregistered, (
+        f"Unregistered RTLJ_* diagnostic code prefixes found in src/rtljet: {unregistered}"
+    )
+
+
+def test_compile_and_repro_cli_json_schema(monkeypatch, capsys, tmp_path: Path) -> None:
+    """Verify `rtljet compile --json` and `rtljet repro --json` emit stable top-level JSON schemas."""
+    import json
+
+    import rtljet.cli as cli_mod
+    from rtljet.cli import main as cli_main
+    from rtljet.compiler import CompileArtifacts
+    from rtljet.repro import ParityReport, ReproResult
+
+    # 1. `rtljet compile --json`
+    fake_art = CompileArtifacts(
+        top="demo_ip",
+        mode="word",
+        arch="sm_89",
+        kernel_name="rtljet_batch",
+        netlist_json=tmp_path / "demo.json",
+        llvm_ir=tmp_path / "demo.ll",
+        llvm_opt_ir=tmp_path / "demo_O3.ll",
+        ptx=tmp_path / "demo.ptx",
+        cubin=None,
+        manifest=tmp_path / "demo.manifest.json",
+        stats={"comb_cells": 10, "dff_cells": 4, "ff_bits": 8, "mem_cells": 0, "pack_words": 1, "uniform_pack_words": 1, "shmem_bytes": 0, "clock_port": "clk", "reset_port": "rst_n", "reset_active_low": True},
+    )
+    monkeypatch.setattr(cli_mod, "compile_design", lambda *a, **kw: fake_art)
+    assert cli_main(["compile", "demo.sv", "--top", "demo_ip", "-o", str(tmp_path), "--json"]) == 0
+    comp_json = json.loads(capsys.readouterr().out)
+    assert {"top", "mode", "arch", "kernel_name", "ptx", "cubin", "manifest", "stats"}.issubset(comp_json.keys())
+    assert comp_json["top"] == "demo_ip"
+
+    # 2. `rtljet repro --json` (single-seed)
+    fake_repro = ReproResult(
+        module="demo_ip",
+        mode="word",
+        instance_id=3,
+        seed=42,
+        cycles=128,
+        verilator_sig=0x12345678,
+        gpu_sig=0x12345678,
+        parity_ok=True,
+        waveform_path=tmp_path / "fail.vcd",
+    )
+    monkeypatch.setattr(cli_mod, "reproduce_seed", lambda *a, **kw: fake_repro)
+    assert cli_main(["repro", "demo.manifest.json", "--waveform", str(tmp_path / "fail.vcd"), "--json"]) == 0
+    rep_json = json.loads(capsys.readouterr().out)
+    assert rep_json["command"] == "repro"
+    assert {
+        "command",
+        "module",
+        "mode",
+        "instance_id",
+        "seed",
+        "cycles",
+        "verilator_sig",
+        "gpu_sig",
+        "parity_ok",
+        "waveform",
+        "rtl_provenance_verified",
+    }.issubset(rep_json.keys())
+
+    # 3. `rtljet repro --verify-parity --json`
+    fake_par = ParityReport(
+        module="demo_ip",
+        mode="word",
+        checked_instances=16,
+        cycles=64,
+        seed=7,
+        mismatches=[],
+    )
+    monkeypatch.setattr(cli_mod, "verify_parity", lambda *a, **kw: fake_par)
+    assert cli_main(["repro", "demo.manifest.json", "--verify-parity", "--json"]) == 0
+    par_json = json.loads(capsys.readouterr().out)
+    assert par_json["command"] == "verify_parity"
+    assert par_json["passed"] is True
+    assert {
+        "command",
+        "module",
+        "mode",
+        "passed",
+        "checked_instances",
+        "cycles",
+        "seed",
+        "mismatches",
+        "rtl_provenance_verified",
+    }.issubset(par_json.keys())
+
+
+def test_tier1_python_api_signatures_contract() -> None:
+    """Lock Tier 1 Python API parameter names, keyword-only discipline, and contract doc presence."""
+    import inspect
+
+    from rtljet.verify import (
+        ActorModel,
+        Bench,
+        BenchFailRecord,
+        BenchResult,
+        CoverageWitness,
+        RefModel,
+        await_until,
+        bfm,
+        check,
+        check_eq,
+        debug_log,
+        kernel,
+        seq_helper,
+        sequencer,
+        tick,
+    )
+
+    # rtljet.compile & rtljet.run keyword-only stability
+    sig_compile = inspect.signature(rtljet.compile)
+    for kw in ("top", "out_dir", "mode", "arch", "frontend", "filelists", "filelists_rel", "reset_cycles"):
+        assert kw in sig_compile.parameters
+        assert sig_compile.parameters[kw].kind is inspect.Parameter.KEYWORD_ONLY
+
+    sig_rtl_run = inspect.signature(rtljet.run)
+    for kw in ("instances", "cycles", "seed", "mode", "block_size", "max_registers", "device_id", "warmup"):
+        assert kw in sig_rtl_run.parameters
+        assert sig_rtl_run.parameters[kw].kind is inspect.Parameter.KEYWORD_ONLY
+
+    # Bench.__init__ & core methods
+    sig_bench = inspect.signature(Bench.__init__)
+    for kw in ("sources", "top", "mode", "reset_cycles", "stop_on_all_done", "default_undriven", "plugins"):
+        assert kw in sig_bench.parameters
+        assert sig_bench.parameters[kw].kind is inspect.Parameter.KEYWORD_ONLY
+
+    sig_compile_bench = inspect.signature(Bench.compile)
+    for kw in (
+        "backend",
+        "kway",
+        "out_dir",
+        "arch",
+        "device_id",
+        "gpu_info",
+        "fast_compile",
+        "deadline",
+        "inspect_before_compile",
+        "trace_fmt",
+    ):
+        assert kw in sig_compile_bench.parameters
+        assert sig_compile_bench.parameters[kw].kind is inspect.Parameter.KEYWORD_ONLY
+
+    sig_run = inspect.signature(Bench.run)
+    for kw in ("instances", "cycles", "seed", "backend", "out_dir", "waveform", "warmup", "runtime_params"):
+        assert kw in sig_run.parameters
+        assert sig_run.parameters[kw].kind is inspect.Parameter.KEYWORD_ONLY
+
+    for meth in (
+        "attach",
+        "seq",
+        "drive_stream",
+        "drive_ready",
+        "drive_const",
+        "constrain_input",
+        "compare",
+        "assert_always",
+        "cover",
+        "cross",
+        "lower",
+    ):
+        assert callable(getattr(Bench, meth)), f"Bench.{meth} missing"
+
+    # DSL decorators & primitives
+    assert inspect.signature(await_until).parameters["timeout"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert "drive_ports" in inspect.signature(sequencer).parameters
+    assert "observe_ports" in inspect.signature(sequencer).parameters
+    for fn in (bfm, seq_helper, kernel, tick, check, check_eq, debug_log):
+        assert callable(fn)
+    for factory in (RefModel.from_c, ActorModel.from_c, ActorModel.from_llvm, ActorModel.from_sidecar):
+        assert callable(factory)
+
+    # Tier 1 result dataclass fields locked against accidental removal/renaming
+    assert {
+        "passed",
+        "failed_instances",
+        "total_instances",
+        "total_cycles",
+        "elapsed_ms",
+        "mode",
+        "gpu_name",
+        "seed",
+        "first_fail",
+        "coverage",
+        "effectiveness",
+        "manifest_path",
+        "jit_registers",
+        "jit_spill_bytes",
+        "witnesses",
+        "actor_metrics",
+        "plugin_outputs",
+        "runtime_params",
+    }.issubset(set(BenchResult.__dataclass_fields__.keys()))
+    assert hasattr(BenchResult, "gcycles_per_sec") and callable(BenchResult.repro)
+
+    assert {
+        "artifact_hash",
+        "instance_id",
+        "seed",
+        "fail_cycle",
+        "checker_id",
+        "checker_name",
+        "checker_kind",
+        "subcode",
+        "reason",
+        "actual",
+        "expected",
+        "manifest_path",
+        "runtime_params",
+    }.issubset(set(BenchFailRecord.__dataclass_fields__.keys()))
+    assert callable(BenchFailRecord.repro)
+
+    assert {
+        "cover_name",
+        "bin_name",
+        "bin_index",
+        "cycle",
+        "instance_id",
+        "seed",
+        "artifact_hash",
+        "mode",
+        "runtime_params",
+    }.issubset(set(CoverageWitness.__dataclass_fields__.keys()))
+    assert callable(CoverageWitness.to_repro_key) and callable(CoverageWitness.repro)

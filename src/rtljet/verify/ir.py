@@ -710,11 +710,77 @@ class AttachedActorIR:
             )
 
 
+def pack_runtime_params(
+    layout: Sequence[Mapping[str, object]],
+    runtime_params: Mapping[str, Sequence[int]] | Sequence[int] | None,
+    *,
+    total_u32: int | None = None,
+) -> tuple[tuple[int, ...], dict[str, tuple[int, ...]]]:
+    """Validate and pack actor runtime_params into `(flat_u32, by_actor)` with RTLJ_PARAM_LEN_MISMATCH errors."""
+    norm_layout: list[tuple[str, int, int]] = []
+    computed_total = 0
+    for entry in layout:
+        aname = str(entry["actor"])
+        off = int(entry["offset"])  # type: ignore[arg-type]
+        cnt = int(entry["count"])  # type: ignore[arg-type]
+        norm_layout.append((aname, off, cnt))
+        computed_total = max(computed_total, off + cnt)
+    total = computed_total if total_u32 is None else int(total_u32)
+
+    def _check_u32_seq(vals: Sequence[int], label: str, expected_len: int) -> tuple[int, ...]:
+        if isinstance(vals, (str, bytes)):
+            raise ValueError(
+                f"RTLJ_PARAM_LEN_MISMATCH: runtime_params for {label} must be a sequence of u32 ints, got {type(vals).__name__}"
+            )
+        seq = list(vals)
+        if len(seq) != expected_len:
+            raise ValueError(
+                f"RTLJ_PARAM_LEN_MISMATCH: runtime_params for {label} length {len(seq)} != expected {expected_len}"
+            )
+        out: list[int] = []
+        for idx, v in enumerate(seq):
+            if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v <= 0xFFFFFFFF):
+                raise ValueError(
+                    f"RTLJ_PARAM_LEN_MISMATCH: runtime_params for {label}[{idx}] must be u32 in [0, 0xFFFFFFFF], got {v!r}"
+                )
+            out.append(v)
+        return tuple(out)
+
+    if runtime_params is None:
+        flat = (0,) * total
+        by_actor = {aname: (0,) * cnt for aname, _, cnt in norm_layout}
+        return flat, by_actor
+
+    if isinstance(runtime_params, Mapping):
+        known = {aname: (off, cnt) for aname, off, cnt in norm_layout}
+        unknown = sorted(set(runtime_params.keys()) - set(known.keys()))
+        if unknown:
+            raise ValueError(
+                f"RTLJ_PARAM_LEN_MISMATCH: runtime_params references unknown or non-parameterized actor(s): {unknown} "
+                f"(declared: {sorted(known.keys())})"
+            )
+        buf = [0] * total
+        by_actor: dict[str, tuple[int, ...]] = {}
+        for aname, off, cnt in norm_layout:
+            if aname in runtime_params:
+                checked = _check_u32_seq(runtime_params[aname], f"actor '{aname}'", cnt)
+            else:
+                checked = (0,) * cnt
+            buf[off : off + cnt] = checked
+            by_actor[aname] = checked
+        return tuple(buf), by_actor
+
+    # Flat sequence form (e.g. from BenchFailRecord.runtime_params / CoverageWitness.runtime_params)
+    flat = _check_u32_seq(runtime_params, "flat buffer", total)
+    by_actor = {aname: flat[off : off + cnt] for aname, off, cnt in norm_layout}
+    return flat, by_actor
+
+
 @dataclass(frozen=True)
 class MetricLayout:
     """Shared order-preserving layout of %metric_counts (i64 slots) across GPU and CPU backends.
 
-    Order: [assertions | compares | stream_drivers | rtl_asserts | actor_checks]
+    Order: [assertions | compares | stream_drivers | rtl_asserts | actor_checks | actor_metrics]
     """
 
     measures_offset: int
@@ -725,6 +791,8 @@ class MetricLayout:
     actor_check_base_offset: int
     total_metric_slots: int
     actor_check_offsets: tuple[tuple[str, str, int], ...] = ()  # ((actor_name, check_name, slot_idx), ...)
+    actor_metric_base_offset: int = 0
+    actor_metric_offsets: tuple[tuple[str, str, int], ...] = ()  # ((actor_name, metric_name, slot_idx), ...)
 
     @classmethod
     def from_vir(cls, vir: VerificationIR, num_rtl_asserts: int = 0) -> MetricLayout:
@@ -742,6 +810,14 @@ class MetricLayout:
                 for site_name in meta.check_sites:
                     ac_entries.append((att.name, site_name, cursor))
                     cursor += 1
+        am_off = cursor
+        am_entries: list[tuple[str, str, int]] = []
+        for att in vir.actors:
+            meta = getattr(att.model, "meta", None)
+            if meta is not None and meta.has_std_header:
+                for mname in getattr(meta, "metric_names", ()):
+                    am_entries.append((att.name, mname, cursor))
+                    cursor += 1
         return cls(
             measures_offset=m_off,
             assertions_offset=a_off,
@@ -751,7 +827,27 @@ class MetricLayout:
             actor_check_base_offset=ac_off,
             total_metric_slots=cursor,
             actor_check_offsets=tuple(ac_entries),
+            actor_metric_base_offset=am_off,
+            actor_metric_offsets=tuple(am_entries),
         )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "measures_offset": self.measures_offset,
+            "assertions_offset": self.assertions_offset,
+            "compares_offset": self.compares_offset,
+            "stream_drivers_offset": self.stream_drivers_offset,
+            "rtl_asserts_offset": self.rtl_asserts_offset,
+            "actor_check_base_offset": self.actor_check_base_offset,
+            "actor_metric_base_offset": self.actor_metric_base_offset,
+            "total_metric_slots": self.total_metric_slots,
+            "actor_check_offsets": [
+                {"actor": a, "check": c, "slot": s} for a, c, s in self.actor_check_offsets
+            ],
+            "actor_metric_offsets": [
+                {"actor": a, "metric": m, "slot": s} for a, m, s in self.actor_metric_offsets
+            ],
+        }
 
 
 @dataclass(frozen=True)
@@ -776,6 +872,8 @@ class VerificationIR:
     def __post_init__(self) -> None:
         if isinstance(self.reset_cycles, bool) or not (0 <= self.reset_cycles <= 0x7FFFFFFF):
             raise ValueError(f"reset_cycles must be in [0, 0x7FFFFFFF], got {self.reset_cycles!r}")
+        if isinstance(self.mid_reset_prob, bool) or not (0.0 <= float(self.mid_reset_prob) < 1.0):
+            raise ValueError(f"mid_reset_prob must be in [0.0, 1.0), got {self.mid_reset_prob!r}")
         if not isinstance(self.default_undriven, str) or self.default_undriven not in ("random", "zero"):
             raise ValueError(
                 f"default_undriven must be 'random' or 'zero', got {self.default_undriven!r}"

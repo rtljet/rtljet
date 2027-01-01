@@ -39,6 +39,13 @@ class BinaryOp(Expr):
     right: Expr
 
 
+EXPR_UNARY_OPS: frozenset[str] = frozenset({"!", "~", "-"})
+EXPR_LOGIC_OPS: frozenset[str] = frozenset({"&&", "||", "->"})
+EXPR_CMP_OPS: frozenset[str] = frozenset({"==", "!=", "<", "<=", ">", ">="})
+EXPR_BITWISE_OPS: frozenset[str] = frozenset({"&", "|", "^"})
+EXPR_BINARY_OPS: frozenset[str] = EXPR_LOGIC_OPS | EXPR_CMP_OPS | EXPR_BITWISE_OPS
+
+
 _TOKEN_SPECS = (
     ("&&", "AND"),
     ("||", "OR"),

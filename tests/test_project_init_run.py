@@ -707,12 +707,125 @@ def test_run_project_forwards_mode_block_size_and_bench_cpu_num_threads(
 
     captured_nt: list[int] = []
 
-    def _fake_run_bench_cpu(*args, **kwargs):
-        captured_nt.append(int(kwargs.get("num_threads", -1)))
-        fake = type("FakeBenchRes", (), {"passed": True, "output_sigs": None})()
-        return fake, True
+    def _fake_compile_bench_cpu(*args, **kwargs):
+        return type(
+            "FakeCpuArt",
+            (),
+            {
+                "manifest_path": tmp_path / "m.json",
+                "exe_hash": "deadbeef00000000",
+                "exe_path": tmp_path / "fake_cpu_exe",
+                "runtime_param_layout": (),
+                "total_runtime_params_u32": 0,
+                "ff_bits": 0,
+                "comb_cells": 0,
+            },
+        )()
 
-    monkeypatch.setattr(tb, "lower", lambda: object())
-    monkeypatch.setattr(cpu_runner_mod, "run_bench_cpu", _fake_run_bench_cpu)
+    def _fake_execute_compiled_cpu(*args, **kwargs):
+        captured_nt.append(int(kwargs.get("num_threads", -1)))
+        return type("FakeBenchRes", (), {"passed": True, "output_sigs": None})()
+
+    monkeypatch.setattr(cpu_runner_mod, "compile_bench_cpu", _fake_compile_bench_cpu)
+    monkeypatch.setattr(cpu_runner_mod, "execute_compiled_cpu", _fake_execute_compiled_cpu)
     tb.run(backend="cpu", instances=4, cycles=8, num_threads=4, return_sigs=True)
     assert captured_nt == [4]
+
+
+def test_rtljet_toml_strict_key_validation_and_profile_params(tmp_path: Path) -> None:
+    # 1. Valid schema_version=1 and [profiles.<name>.params]
+    good = tmp_path / "good"
+    good.mkdir()
+    (good / "rtljet.toml").write_text(
+        'schema_version = 1\n'
+        '[project]\nname = "good"\nentry = "tb/bench.py"\n\n'
+        '[profiles.default]\nbackend = "auto"\ninstances = 16\ncycles = 32\n\n'
+        '[profiles.default.params]\nbug_en = true\nmode_tag = "fast"\n\n'
+        '[benchmark]\ngpu_instances = 65536\ncpu_instances = 128\ncycles = 32\n',
+        encoding="utf-8",
+    )
+    cfg = load_project_config(good)
+    assert cfg.profiles["default"].params == {"bug_en": True, "mode_tag": "fast"}
+    assert cfg.benchmark.gpu_instances == 65536
+
+    # 2. Common typo in [benchmark]: `instances` instead of `gpu_instances` -> crisp suggestion
+    bad_bench = tmp_path / "bad_bench"
+    bad_bench.mkdir()
+    (bad_bench / "rtljet.toml").write_text(
+        '[project]\nname = "b"\nentry = "tb/bench.py"\n[benchmark]\ninstances = 65536\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ProjectError, match=r"RTLJ_PROJECT_CONFIG_INVALID.*'instances'.*gpu_instances"):
+        load_project_config(bad_bench)
+
+    # 3. Unknown key in [profiles.default] suggests using [profiles.<name>.params]
+    bad_prof = tmp_path / "bad_prof"
+    bad_prof.mkdir()
+    (bad_prof / "rtljet.toml").write_text(
+        '[project]\nname = "p"\nentry = "tb/bench.py"\n[profiles.default]\nwave = "a.vcd"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ProjectError, match=r"RTLJ_PROJECT_CONFIG_INVALID.*'wave'.*waveform.*params"):
+        load_project_config(bad_prof)
+
+    # 4. Unknown top-level section & unsupported schema_version
+    bad_top = tmp_path / "bad_top"
+    bad_top.mkdir()
+    (bad_top / "rtljet.toml").write_text(
+        '[project]\nname = "t"\nentry = "tb/bench.py"\n[bench]\ngpu_instances = 1024\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ProjectError, match=r"RTLJ_PROJECT_CONFIG_INVALID.*'bench'.*benchmark"):
+        load_project_config(bad_top)
+
+    bad_ver = tmp_path / "bad_ver"
+    bad_ver.mkdir()
+    (bad_ver / "rtljet.toml").write_text(
+        'schema_version = 99\n[project]\nname = "v"\nentry = "tb/bench.py"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ProjectError, match=r"RTLJ_PROJECT_CONFIG_INVALID.*schema_version"):
+        load_project_config(bad_ver)
+
+    # 5. Built-in dma-ctrl example uses [profiles.bug.params]
+    dma_dir = tmp_path / "dma_params_check"
+    init_project(dma_dir, template="dma-ctrl")
+    dma_cfg = load_project_config(dma_dir)
+    assert dma_cfg.profiles["bug"].params.get("bug_stall_corrupt") is True
+
+
+def test_cli_uniform_out_dir_and_json_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from rtljet.cli import build_parser
+
+    parser = build_parser()
+    # 1. `-o` and `--out-dir` accepted consistently by compile, run, and benchmark (plus `--out` on compile)
+    a_c1 = parser.parse_args(["compile", "a.sv", "--top", "t", "-o", "out1"])
+    a_c2 = parser.parse_args(["compile", "a.sv", "--top", "t", "--out-dir", "out2"])
+    a_c3 = parser.parse_args(["compile", "a.sv", "--top", "t", "--out", "out3"])
+    assert (a_c1.out, a_c2.out, a_c3.out) == ("out1", "out2", "out3")
+
+    a_r1 = parser.parse_args(["run", "-o", "r1", "--json"])
+    a_r2 = parser.parse_args(["run", "--out-dir", "r2", "--json-out", "rep.json"])
+    assert (a_r1.out_dir, a_r1.json) == ("r1", True)
+    assert (a_r2.out_dir, a_r2.json_out) == ("r2", "rep.json")
+
+    a_b1 = parser.parse_args(["benchmark", "-o", "b1", "--json"])
+    a_b2 = parser.parse_args(["bench", "--out-dir", "b2", "--json-out", "bench.json"])
+    assert (a_b1.out_dir, a_b1.json) == ("b1", True)
+    assert (a_b2.out_dir, a_b2.json_out) == ("b2", "bench.json")
+
+    # 2. `rtljet info --json` outputs valid structured JSON
+    assert cli_main(["info", "--json"]) == 0
+    info_data = json.loads(capsys.readouterr().out)
+    assert info_data["version"]
+    assert "yosys" in info_data["tools"]
+    assert "cpu" in info_data
+
+    # 3. `rtljet run <proj> --list-profiles --json` outputs valid structured JSON
+    proj = tmp_path / "lp_proj"
+    init_project(proj, template="starter")
+    capsys.readouterr()
+    assert cli_main(["run", str(proj), "--list-profiles", "--json"]) == 0
+    lp_data = json.loads(capsys.readouterr().out)
+    assert lp_data["default_profile"] == "default"
+    assert "default" in lp_data["profiles"]
