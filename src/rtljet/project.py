@@ -3547,7 +3547,7 @@ def _run_bench_cpu_slice(
     return int(data.get("failed_instances", 0)) == 0
 
 
-def _run_raw_verilator_slice(
+def _run_raw_verilator_slice_timed(
     cpu_exe: str,
     inst_start: int,
     count: int,
@@ -3556,7 +3556,7 @@ def _run_raw_verilator_slice(
     out_txt: Path,
     *,
     num_threads: int = 1,
-) -> list[int]:
+) -> tuple[list[int], float | None]:
     proc = subprocess.run(
         [
             cpu_exe,
@@ -3578,9 +3578,20 @@ def _run_raw_verilator_slice(
         )
     sigs: list[int] = [0] * count
     seen = 0
+    sim_elapsed_ms: float | None = None
     for line in out_txt.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
+            continue
+        if line.startswith("#"):
+            parts = line[1:].strip().split()
+            if len(parts) == 2 and parts[0] == "sim_elapsed_ms":
+                try:
+                    val = float(parts[1])
+                    if val > 0.0:
+                        sim_elapsed_ms = val
+                except ValueError:
+                    pass
             continue
         id_s, sig_hex = line.split()
         idx = int(id_s) - inst_start
@@ -3591,6 +3602,22 @@ def _run_raw_verilator_slice(
         raise ProjectError(
             f"RTLJ_BENCHMARK_CPU_FAILED: incomplete Verilator output ({seen}/{count} instances)"
         )
+    return sigs, sim_elapsed_ms
+
+
+def _run_raw_verilator_slice(
+    cpu_exe: str,
+    inst_start: int,
+    count: int,
+    cycles: int,
+    seed: int,
+    out_txt: Path,
+    *,
+    num_threads: int = 1,
+) -> list[int]:
+    sigs, _ = _run_raw_verilator_slice_timed(
+        cpu_exe, inst_start, count, cycles, seed, out_txt, num_threads=num_threads
+    )
     return sigs
 
 
@@ -3925,8 +3952,11 @@ def benchmark_project(
             )
 
         t1 = time.perf_counter()
-        _run_raw_verilator_slice(cpu_exe, 0, eff_cpu_inst, eff_cycles, eff_seed, td_p / "c1.txt", num_threads=1)
-        dt_1t_ms = (time.perf_counter() - t1) * 1000.0
+        _, sim_1t_ms = _run_raw_verilator_slice_timed(
+            cpu_exe, 0, eff_cpu_inst, eff_cycles, eff_seed, td_p / "c1.txt", num_threads=1
+        )
+        wall_1t_ms = (time.perf_counter() - t1) * 1000.0
+        dt_1t_ms = sim_1t_ms if (sim_1t_ms is not None and sim_1t_ms > 0.0) else wall_1t_ms
         cpu_1t = BenchmarkSideResult(
             label="Verilator CPU (1T)",
             backend="cpu_1t",
@@ -3943,10 +3973,11 @@ def benchmark_project(
         if eff_threads > 1:
             mt_insts = eff_cpu_inst * eff_threads
             t_mt = time.perf_counter()
-            _run_raw_verilator_slice(
+            _, sim_mt_ms = _run_raw_verilator_slice_timed(
                 cpu_exe, 0, mt_insts, eff_cycles, eff_seed, td_p / "cmt.txt", num_threads=eff_threads
             )
-            dt_mt_ms = (time.perf_counter() - t_mt) * 1000.0
+            wall_mt_ms = (time.perf_counter() - t_mt) * 1000.0
+            dt_mt_ms = sim_mt_ms if (sim_mt_ms is not None and sim_mt_ms > 0.0) else wall_mt_ms
             cpu_mt = BenchmarkSideResult(
                 label=f"Verilator CPU ({eff_threads}T)",
                 backend="cpu_mt",

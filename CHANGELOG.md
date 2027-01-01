@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Added real-time `stderr` progress reporting to `rtljet benchmark` (both built-in suite mode and single-project mode), suppressed automatically when `--json` is passed.
 
+### Fixed
+- **Symmetric CPU/GPU Benchmark Timing (`cpu_runner.py`, `repro/verilator.py`, `project.py`)**: Instrumented both Verilator C++ harnesses (`Bench` CPU mode and raw-RTL CPU mode) with in-process `std::chrono::steady_clock` timing around the worker simulation loop only (`sim_elapsed_ms`), excluding OS process startup (`CreateProcess` / `fork+exec`), pre-allocation, and result-file I/O so CPU timings match GPU's pure kernel execution timing methodology.
+
 ### Changed
 - Translated bundled `docs/stability-contract.md` and `docs/verify-spec.md` to English as the primary public specifications (aligned with `https://docs.rtljet.com`).
 

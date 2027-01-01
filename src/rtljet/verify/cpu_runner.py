@@ -1185,6 +1185,7 @@ def _generate_cpu_bench_cpp(
     r06_hdr = f'#include "V{top}___024root.h"' if public_unreset else ""
     return f"""// RTLJet CPU Bench Harness (default_undriven={vir.default_undriven})
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1407,6 +1408,7 @@ int main(int argc, char** argv) {{
     }}
   }};
 
+  const auto sim_t0 = std::chrono::steady_clock::now();
   if (eff_threads == 1u) {{
     run_worker(0u);
   }} else {{
@@ -1418,6 +1420,9 @@ int main(int argc, char** argv) {{
     run_worker(0u);
     for (auto& t : threads) t.join();
   }}
+  const auto sim_t1 = std::chrono::steady_clock::now();
+  const double sim_elapsed_ms =
+      std::chrono::duration<double, std::milli>(sim_t1 - sim_t0).count();
 
   std::vector<uint32_t> cov_counts(TOTAL_COV_BINS, 0u);
   std::vector<uint64_t> cov_witness(TOTAL_COV_BINS, UINT64_MAX);
@@ -1454,6 +1459,7 @@ int main(int argc, char** argv) {{
   if (!jf) return 11;
   std::fprintf(jf, "{{\\n");
   std::fprintf(jf, "  \\"eff_threads\\": %u,\\n", eff_threads);
+  std::fprintf(jf, "  \\"sim_elapsed_ms\\": %.6f,\\n", sim_elapsed_ms);
   std::fprintf(jf, "  \\"failed_instances\\": %u,\\n", failed_instances);
   std::fprintf(jf, "  \\"effective_active_cycles\\": %u,\\n", recorded_eff_active);
   if (failed_instances > 0) {{
@@ -1905,13 +1911,19 @@ def execute_compiled_cpu(
 
         t0 = time.perf_counter()
         proc = subprocess.run(run_cmd, capture_output=True, text=True)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        wall_elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if proc.returncode != 0:
             raise RuntimeError(f"CPU Verilator runner failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}")
         if proc.stderr:
             sys.stderr.write(proc.stderr)
 
         data = json.loads(res_json.read_text(encoding="utf-8"))
+        raw_sim_ms = data.get("sim_elapsed_ms")
+        elapsed_ms = (
+            float(raw_sim_ms)
+            if (isinstance(raw_sim_ms, (int, float)) and not isinstance(raw_sim_ms, bool) and float(raw_sim_ms) > 0.0)
+            else wall_elapsed_ms
+        )
 
         if tape_out is not None and tape_bin is not None:
             raw_bytes = tape_bin.read_bytes()
