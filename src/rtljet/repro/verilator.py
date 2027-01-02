@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -858,6 +857,7 @@ int main(int argc, char** argv) {{
 
 _VERILATOR_VERSION_CACHE: dict[str, str] = {}
 _CXX_VERSION_CACHE: dict[str, str] = {}
+_VERILATOR_WARN_FLAG_CACHE: dict[tuple[str, str], bool] = {}
 _INCLUDE_EXTS = {".v", ".sv", ".vh", ".svh", ".h", ".hpp", ".inc"}
 _BUILD_ENV_KEYS = ("CXX", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "VERILATOR_ROOT", "MAKEFLAGS")
 
@@ -880,6 +880,32 @@ def _verilator_version(verilator_exe: str, *, deadline: float | None = None) -> 
     ver = f"{resolved}|{(proc.stdout or proc.stderr).strip()}"
     _VERILATOR_VERSION_CACHE[fp] = ver
     return ver
+
+
+def _verilator_supports_warn_flag(
+    verilator_exe: str, flag: str, *, deadline: float | None = None
+) -> bool:
+    """Probe whether `verilator_exe` recognizes a `-Wno-*` warning flag (cached per binary)."""
+    resolved = str(Path(verilator_exe).resolve())
+    try:
+        st = Path(resolved).stat()
+        fp = f"{resolved}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        fp = resolved
+    key = (fp, flag)
+    cached = _VERILATOR_WARN_FLAG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from rtljet.compiler.subprocess_util import run_with_deadline
+
+    proc = run_with_deadline(
+        [verilator_exe, flag, "--version"],
+        deadline=deadline,
+        label=f"verilator {flag} --version",
+    )
+    ok = proc.returncode == 0
+    _VERILATOR_WARN_FLAG_CACHE[key] = ok
+    return ok
 
 
 def _cxx_version(*, deadline: float | None = None) -> str:
@@ -1170,8 +1196,9 @@ def _build_cached_verilator_binary(
     eff_defines = [*(d for d in recipe_defines if d.split("=", 1)[0].strip() not in user_keys), *defines]
 
     verilator_ver_str = _verilator_version(verilator_exe, deadline=deadline)
-    ver_major_m = re.search(r"Verilator\s+(\d+)\.", verilator_ver_str)
-    ver_major = int(ver_major_m.group(1)) if ver_major_m else 0
+    supports_usebeforedecl = _verilator_supports_warn_flag(
+        verilator_exe, "-Wno-USEBEFOREDECL", deadline=deadline
+    )
 
     base_flags: list[str] = [
         "--cc",
@@ -1184,7 +1211,7 @@ def _build_cached_verilator_binary(
         "--x-assign",
         "0",
         *merged_extra_flags,
-        *(("-Wno-USEBEFOREDECL",) if ver_major >= 5 else ()),
+        *(("-Wno-USEBEFOREDECL",) if supports_usebeforedecl else ()),
         "-Wno-fatal",
         "--top-module",
         top,
