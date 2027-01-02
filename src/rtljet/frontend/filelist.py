@@ -1146,8 +1146,11 @@ def is_verilator_tool_dep(
                     return True
             vlibexec_dirs = {
                 vexe.parent,
+                (vroot / "bin").resolve(),
                 (vroot / "libexec").resolve(),
+                (vroot / "opt" / "oss-cad-suite" / "bin").resolve(),
                 (vroot / "opt" / "oss-cad-suite" / "libexec").resolve(),
+                (vroot / "opt" / "ucrt64" / "bin").resolve(),
                 (vroot / "opt" / "ucrt64" / "libexec").resolve(),
             }
             if resolved.parent in vlibexec_dirs and resolved.name.lower() in verilator_bin_names:

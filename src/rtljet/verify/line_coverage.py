@@ -268,44 +268,10 @@ _PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 
 
 def _unescape_verilator_cov_string(raw: str) -> str:
-    """Unescape Verilator `coverage.dat` backslash escapes (e.g. `\\x01`) and `%XX` percent-escapes (e.g. `%25`)."""
-    out: list[str] = []
-    i = 0
-    n = len(raw)
-    while i < n:
-        ch = raw[i]
-        if ch == "\\" and i + 1 < n:
-            nxt = raw[i + 1]
-            if nxt == "x" and i + 3 < n:
-                hex_part = raw[i + 2 : i + 4]
-                try:
-                    out.append(chr(int(hex_part, 16)))
-                    i += 4
-                    continue
-                except ValueError:
-                    pass
-            if nxt == "n":
-                out.append("\n")
-                i += 2
-                continue
-            if nxt == "r":
-                out.append("\r")
-                i += 2
-                continue
-            if nxt == "t":
-                out.append("\t")
-                i += 2
-                continue
-            if nxt in ("\\", "'", '"'):
-                out.append(nxt)
-                i += 2
-                continue
-        out.append(ch)
-        i += 1
-    unescaped = "".join(out)
-    if "%" in unescaped:
-        unescaped = _PCT_HEX_RE.sub(lambda m: chr(int(m.group(1), 16)), unescaped)
-    return unescaped
+    """Unescape Verilator `coverage.dat` `%XX` percent-escapes without mangling Windows backslashes."""
+    if "%" in raw:
+        return _PCT_HEX_RE.sub(lambda m: chr(int(m.group(1), 16)), raw)
+    return raw
 
 
 def _parse_verilator_line_set(primary_line: str | None, extra_lines: str | None) -> list[int]:
