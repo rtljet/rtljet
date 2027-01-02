@@ -33,7 +33,12 @@ from rtljet.repro.tape import (
     reproduce_from_tape,
 )
 from rtljet.repro.verilator import resolve_repro_overrides
-from rtljet.runtime.cuda import CudaContext, detect_gpu
+from rtljet.runtime.cuda import (
+    CudaContext,
+    check_vram_budget,
+    compute_gmem_wave_instances,
+    detect_gpu,
+)
 from rtljet.runtime.runner import _validate_max_registers, parse_jit_stats, select_max_registers_for_l2
 from rtljet.verify.actor import (
     DEFAULT_GPU_HARD_TOTAL_ACTOR_BYTES,
@@ -161,6 +166,36 @@ class CudaScratchPool:
             if cur[0].value:
                 self._ctx.free(cur[0])
         buf = self._ctx.alloc_u64(need)
+        self._bufs[key] = (buf, need)
+        return buf
+
+    def ensure_bytes(
+        self,
+        key: str,
+        num_bytes: int,
+        *,
+        bytes_per_inst: int = 0,
+        instances: int = 1,
+        block_size: int = 128,
+    ) -> ctypes.c_uint64:
+        need = max(1, int(num_bytes))
+        cur = self._bufs.get(key)
+        if cur is not None and cur[1] >= need:
+            return cur[0]
+        existing_bytes = cur[1] if cur is not None else 0
+        check_vram_budget(
+            self._ctx,
+            need,
+            bytes_per_inst=bytes_per_inst or need,
+            instances=instances,
+            block_size=block_size,
+            existing_bytes=existing_bytes,
+        )
+        if cur is not None:
+            self._bufs.pop(key, None)
+            if cur[0].value:
+                self._ctx.free(cur[0])
+        buf = self._ctx.alloc_bytes(need)
         self._bufs[key] = (buf, need)
         return buf
 
@@ -529,6 +564,7 @@ class CompiledBench:
     rtl_cover_names: tuple[str, ...] = ()
     rtl_print_names: tuple[str, ...] = ()
     max_total_actor_bytes: int = DEFAULT_GPU_MAX_TOTAL_ACTOR_BYTES
+    gmem_mem_bytes_per_inst: int = 0
     # CPU-specific fields (None when backend == "gpu")
     cpu_exe_path: Path | None = None
     cpu_artifact: Any = None
@@ -1447,6 +1483,8 @@ class Bench:
             "block_size": resolved_bs,
             "kway": kway_meta.get("kway", 1),
             "shmem_bytes": emit.shmem_bytes,
+            "gmem_mem_bytes_per_inst": emit.gmem_mem_bytes_per_inst,
+            "mem_placements": list(emit.mem_placements),
             "clock_port": emit.clock_port,
             "clock_aliases": dict(emit.clock_aliases),
             "reset_port": emit.reset_port,
@@ -1544,6 +1582,7 @@ class Bench:
             rtl_cover_names=tuple(name for name, _ in rtl_covers_c),
             rtl_print_names=tuple(name for name, _ in rtl_prints_c),
             max_total_actor_bytes=self._max_total_actor_bytes,
+            gmem_mem_bytes_per_inst=emit.gmem_mem_bytes_per_inst,
         )
 
     @staticmethod
@@ -1954,8 +1993,18 @@ def _execute_compiled_gpu_on_ctx(
     n_cov = max(1, cov_u32_count)
     n_metrics = max(1, total_metric_slots)
     n_thresh = max(1, cb.total_runtime_params_u32)
-    grid_x = _grid_x_for_cb(cb, instances)
-    fail_alloc_u32 = (grid_x * fail_u32) if cb.fail_buf_layout == "per_block" else fail_u32
+    wave_inst = (
+        compute_gmem_wave_instances(
+            instances,
+            resolved_bs,
+            cb.gmem_mem_bytes_per_inst,
+            gpu_info.l2_cache_bytes,
+        )
+        if (cb.gmem_mem_bytes_per_inst > 0 and chosen_mode == "word")
+        else instances
+    )
+    wave_grid_x = _grid_x_for_cb(cb, wave_inst)
+    fail_alloc_u32 = (wave_grid_x * fail_u32) if cb.fail_buf_layout == "per_block" else fail_u32
 
     local_budget = (
         max(cb.max_total_actor_bytes, DEFAULT_GPU_HARD_TOTAL_ACTOR_BYTES)
@@ -1965,6 +2014,8 @@ def _execute_compiled_gpu_on_ctx(
     mod: ctypes.c_void_p | None = None
     jit_stats: dict[str, int] = {}
     owned_bufs: list[ctypes.c_uint64] = []
+    failed_instances = 0
+    fail_host: list[int] | None = None
     try:
         mod, jit_stats = Bench._load_bench_module(
             ctx,
@@ -1995,46 +2046,95 @@ def _execute_compiled_gpu_on_ctx(
             d_metrics = ctx.alloc_u64(n_metrics)
             owned_bufs.append(d_metrics)
 
-        a0 = ctypes.c_uint32(instances)
-        a1 = ctypes.c_uint32(cycles)
-        a2 = ctypes.c_uint32(seed & 0xFFFFFFFF)
-        a3 = ctypes.c_uint64(d_sig.value)
-        a4 = ctypes.c_uint64(d_fail.value)
-        a5 = ctypes.c_uint64(d_cov.value)
-        a6 = ctypes.c_uint32(0)
-        a7 = ctypes.c_uint32(0xFFFFFFFF)
-        a8 = ctypes.c_uint64(0)
-        a9 = ctypes.c_uint64(d_thresh.value)
-        a10 = ctypes.c_uint64(d_metrics.value)
-        arg_ptrs = (
-            ctypes.addressof(a0),
-            ctypes.addressof(a1),
-            ctypes.addressof(a2),
-            ctypes.addressof(a3),
-            ctypes.addressof(a4),
-            ctypes.addressof(a5),
-            ctypes.addressof(a6),
-            ctypes.addressof(a7),
-            ctypes.addressof(a8),
-            ctypes.addressof(a9),
-            ctypes.addressof(a10),
-        )
+        d_gmem = ctypes.c_uint64(0)
+        if cb.gmem_mem_bytes_per_inst > 0:
+            wave_gmem_bytes = wave_grid_x * resolved_bs * cb.gmem_mem_bytes_per_inst
+            if scratch_pool is not None:
+                d_gmem = scratch_pool.ensure_bytes(
+                    "gmem_mem",
+                    wave_gmem_bytes,
+                    bytes_per_inst=cb.gmem_mem_bytes_per_inst,
+                    instances=wave_inst,
+                    block_size=resolved_bs,
+                )
+            else:
+                check_vram_budget(
+                    ctx,
+                    wave_gmem_bytes,
+                    bytes_per_inst=cb.gmem_mem_bytes_per_inst,
+                    instances=wave_inst,
+                    block_size=resolved_bs,
+                )
+                d_gmem = ctx.alloc_bytes(wave_gmem_bytes)
+                owned_bufs.append(d_gmem)
+
+        def _launch_bench_wave(inst_offset: int, wave_n: int) -> tuple[float, int]:
+            w_grid = _grid_x_for_cb(cb, wave_n)
+            w_fail_u32 = (w_grid * fail_u32) if cb.fail_buf_layout == "per_block" else fail_u32
+            ctx.zero_u32(d_fail, w_fail_u32)
+            if cb.gmem_mem_bytes_per_inst > 0:
+                w_gmem = w_grid * resolved_bs * cb.gmem_mem_bytes_per_inst
+                ctx.zero_bytes(d_gmem, w_gmem)
+            wa0 = ctypes.c_uint32(inst_offset + wave_n)
+            wa1 = ctypes.c_uint32(cycles)
+            wa2 = ctypes.c_uint32(seed & 0xFFFFFFFF)
+            wa3 = ctypes.c_uint64(d_sig.value + inst_offset * 4)
+            wa4 = ctypes.c_uint64(d_fail.value)
+            wa5 = ctypes.c_uint64(d_cov.value)
+            wa6 = ctypes.c_uint32(inst_offset)
+            wa7 = ctypes.c_uint32(0xFFFFFFFF)
+            wa8 = ctypes.c_uint64(0)
+            wa9 = ctypes.c_uint64(d_thresh.value)
+            wa10 = ctypes.c_uint64(d_metrics.value)
+            w_arg_list = [
+                ctypes.addressof(wa0),
+                ctypes.addressof(wa1),
+                ctypes.addressof(wa2),
+                ctypes.addressof(wa3),
+                ctypes.addressof(wa4),
+                ctypes.addressof(wa5),
+                ctypes.addressof(wa6),
+                ctypes.addressof(wa7),
+                ctypes.addressof(wa8),
+                ctypes.addressof(wa9),
+                ctypes.addressof(wa10),
+            ]
+            if cb.gmem_mem_bytes_per_inst > 0:
+                wa11 = ctypes.c_uint64(d_gmem.value)
+                w_arg_list.append(ctypes.addressof(wa11))
+            w_ms = ctx.launch_and_time(fn, w_grid, resolved_bs, tuple(w_arg_list))
+            return w_ms, w_grid
 
         ctx.zero_u32(d_thresh, n_thresh)
         if flat_rp:
             ctx.htod_u32(d_thresh, flat_rp)
         if warmup:
-            ctx.zero_u32(d_fail, fail_alloc_u32)
             Bench._init_cov_buf(ctx, d_cov, total_cov_bins, witness_u32_offset, cov_u32_count)
             ctx.zero_u64(d_metrics, n_metrics)
-            ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
+            _launch_bench_wave(0, min(instances, wave_inst))
 
-        ctx.zero_u32(d_fail, fail_alloc_u32)
         Bench._init_cov_buf(ctx, d_cov, total_cov_bins, witness_u32_offset, cov_u32_count)
         ctx.zero_u64(d_metrics, n_metrics)
-        elapsed_ms = ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
+        elapsed_ms = 0.0
+        best_fail_key: int | None = None
+        for inst_offset in range(0, instances, wave_inst):
+            wave_n = min(wave_inst, instances - inst_offset)
+            w_ms, w_grid = _launch_bench_wave(inst_offset, wave_n)
+            elapsed_ms += w_ms
+            w_fail_u32 = (w_grid * fail_u32) if cb.fail_buf_layout == "per_block" else fail_u32
+            raw_fail_w = ctx.dtoh_u32(d_fail, w_fail_u32)
+            if cb.fail_buf_layout == "per_block":
+                w_failed, w_rec = _reduce_block_fail_recs(raw_fail_w, w_grid, fail_u32)
+            else:
+                w_failed = int(raw_fail_w[0]) if raw_fail_w else 0
+                w_rec = raw_fail_w if w_failed > 0 else None
+            failed_instances += w_failed
+            if w_rec is not None and len(w_rec) >= 4:
+                w_key = ((int(w_rec[3]) & 0xFFFFFFFF) << 32) | (int(w_rec[2]) & 0xFFFFFFFF)
+                if best_fail_key is None or w_key < best_fail_key:
+                    best_fail_key = w_key
+                    fail_host = w_rec
 
-        raw_fail_host = ctx.dtoh_u32(d_fail, fail_alloc_u32)
         cov_host = ctx.dtoh_u32(d_cov, cov_u32_count) if total_cov_bins else []
         metrics_host = ctx.dtoh_u64(d_metrics, n_metrics) if total_metric_slots > 0 else []
         sigs_host: tuple[int, ...] | None = (
@@ -2053,11 +2153,6 @@ def _execute_compiled_gpu_on_ctx(
             except Exception:
                 pass
 
-    if cb.fail_buf_layout == "per_block":
-        failed_instances, fail_host = _reduce_block_fail_recs(raw_fail_host, grid_x, fail_u32)
-    else:
-        failed_instances = int(raw_fail_host[0]) if raw_fail_host else 0
-        fail_host = raw_fail_host
     first_fail = (
         _decode_gpu_first_fail_record(
             cb,

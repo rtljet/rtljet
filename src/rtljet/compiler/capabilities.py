@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, Sequence
 
 SUPPORTED_WORD_COMB_TYPES = frozenset({
     "$lut", "$pos", "$neg", "$add", "$sub", "$mul", "$and", "$or", "$xor", "$xnor",
@@ -140,3 +140,68 @@ def validate_backend_features(mode: str, features: Iterable[str]) -> None:
 
 def capability_matrix_dict() -> dict[str, dict[str, bool]]:
     return {mode: caps.to_dict() for mode, caps in BACKEND_CAPABILITIES.items()}
+
+
+CUDA_STATIC_SMEM_LIMIT_BYTES = 49152  # 48 KiB
+
+
+def mem_elem_bytes(width: int) -> int:
+    """Return compact storage element size in bytes (1, 2, or 4) for a $mem_v2 width <= 32."""
+    if width <= 8:
+        return 1
+    if width <= 16:
+        return 2
+    return 4
+
+
+@dataclass(frozen=True)
+class MemStoragePlan:
+    storage: str  # "smem" or "gmem"
+    elem_bytes: int  # 1, 2, or 4
+    smem_bytes: int  # >0 if storage == "smem", else 0
+    gmem_byte_offset: int  # per-instance byte offset in GMEM scratch (4-byte aligned), 0 if smem
+    gmem_bytes_per_inst: int  # size * elem_bytes if storage == "gmem", else 0
+
+
+def plan_mem_v2_storage(
+    mem_sizes_and_widths: Sequence[tuple[int, int]],
+    *,
+    block_size: int,
+    base_shmem_bytes: int = 0,
+    smem_budget_bytes: int = CUDA_STATIC_SMEM_LIMIT_BYTES,
+) -> tuple[list[MemStoragePlan], int, int]:
+    """SMEM-first (smallest-first greedy) + GMEM spill planner for $mem_v2 cells.
+
+    Returns (plans_in_mem_order, total_mem_shmem_bytes, gmem_mem_bytes_per_inst).
+    """
+    n = len(mem_sizes_and_widths)
+    if n == 0:
+        return [], 0, 0
+
+    elem_sizes = [mem_elem_bytes(w) for _, w in mem_sizes_and_widths]
+    # Round each SMEM global up to 8-byte alignment to conservatively account for inter-global SMEM padding
+    cand_smem = [((sz * block_size * eb) + 7) & ~7 for (sz, _), eb in zip(mem_sizes_and_widths, elem_sizes)]
+
+    used_smem = (base_shmem_bytes + 7) & ~7 if base_shmem_bytes > 0 else 0
+    storage_choice = ["gmem"] * n
+    for idx in sorted(range(n), key=lambda i: (cand_smem[i], i)):
+        if used_smem + cand_smem[idx] <= smem_budget_bytes:
+            storage_choice[idx] = "smem"
+            used_smem += cand_smem[idx]
+
+    gmem_cursor = 0
+    plans: list[MemStoragePlan] = []
+    total_mem_shmem = 0
+    for i, (sz, _w) in enumerate(mem_sizes_and_widths):
+        eb = elem_sizes[i]
+        if storage_choice[i] == "smem":
+            total_mem_shmem += cand_smem[i]
+            plans.append(MemStoragePlan("smem", eb, cand_smem[i], 0, 0))
+        else:
+            gmem_cursor = (gmem_cursor + 3) & ~3
+            raw_bytes = sz * eb
+            plans.append(MemStoragePlan("gmem", eb, 0, gmem_cursor, raw_bytes))
+            gmem_cursor += raw_bytes
+
+    gmem_bytes_per_inst = ((gmem_cursor + 3) & ~3) if gmem_cursor > 0 else 0
+    return plans, total_mem_shmem, gmem_bytes_per_inst

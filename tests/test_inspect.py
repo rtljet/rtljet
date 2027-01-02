@@ -365,7 +365,8 @@ def test_inspect_negedge_clock_reset_conflicts_and_mem_v2_hints(tmp_path: Path) 
     assert any("Negative-edge clocked" in h for h in rep_neg.hints)
     assert not any("pass '--clock " in h for h in rep_neg.hints)
 
-    # 2) Sole internal synchronous reset (no primary reset at all) -> MUST emit internal-reset hint!
+    # 2) Legal internal synchronous reset (e.g. `if (r0 & r1) q <= 0;`) MUST NOT emit a false
+    #    internal-reset alarm (only internally-driven ASYNC reset ARST is illegal in RTLJet).
     sv_sync_int = tmp_path / "sole_int_sync_rst.sv"
     sv_sync_int.write_text(
         "module sole_int_sync_rst(\n"
@@ -379,7 +380,8 @@ def test_inspect_negedge_clock_reset_conflicts_and_mem_v2_hints(tmp_path: Path) 
         encoding="utf-8",
     )
     rep_sr = inspect_design([sv_sync_int], top="sole_int_sync_rst")
-    assert any("Internal/generated or non-scalar reset" in h for h in rep_sr.hints)
+    assert rep_sr.simulatable is True
+    assert not any("Internal/generated or non-scalar reset" in h for h in rep_sr.hints)
     assert not any("pass '--reset " in h for h in rep_sr.hints)
 
     # 3) Single primary-input reset used with conflicting polarities -> MUST emit polarity conflict hint!
@@ -466,8 +468,9 @@ def test_inspect_negedge_clock_reset_conflicts_and_mem_v2_hints(tmp_path: Path) 
         inspect_design([sv_missing], top="missing_sub", frontend="yosys")
     assert exc_miss.value.hint is not None and "-f/-F filelist" in exc_miss.value.hint
 
-    # 6) Active-low primary-input reset inverted into $mem_v2 RD_SRST MUST NOT emit false internal reset hint,
-    #    while genuine compound internal reset logic on RD_SRST MUST still emit the internal reset hint.
+    # 6) Active-low primary-input reset inverted into $mem_v2 RD_SRST and compound internal RD_SRST
+    #    are both legal synchronous resets and MUST NOT emit false internal reset hints,
+    #    while internal RD_ARST MUST emit the internal reset hint.
     sv_mem_al = tmp_path / "mem_active_low_rst.sv"
     sv_mem_al.write_text(
         "module mem_active_low_rst(\n"
@@ -485,8 +488,8 @@ def test_inspect_negedge_clock_reset_conflicts_and_mem_v2_hints(tmp_path: Path) 
     assert rep_mem_al.mem_cells == 1
     assert not any("Internal/generated or non-scalar reset" in h for h in rep_mem_al.hints)
 
-    nl_mem_int_rst = Netlist(
-        module_name="mem_compound_rst",
+    nl_mem_int_srst = Netlist(
+        module_name="mem_compound_srst",
         ports={
             "clk": PortInfo("clk", "input", [2], False),
             "rst_n": PortInfo("rst_n", "input", [3], False),
@@ -498,7 +501,7 @@ def test_inspect_negedge_clock_reset_conflicts_and_mem_v2_hints(tmp_path: Path) 
         dff_cells=[],
         mem_cells=[
             CellInfo(
-                "$ram_int_rst",
+                "$ram_int_srst",
                 "$mem_v2",
                 {
                     "WIDTH": 8, "WR_PORTS": 1, "RD_PORTS": 1, "ABITS": 4, "SIZE": 16,
@@ -509,5 +512,134 @@ def test_inspect_negedge_clock_reset_conflicts_and_mem_v2_hints(tmp_path: Path) 
             )
         ],
     )
-    rep_mem_int = inspect_netlist(nl_mem_int_rst)
-    assert any("Internal/generated or non-scalar reset" in h for h in rep_mem_int.hints)
+    rep_mem_srst = inspect_netlist(nl_mem_int_srst)
+    assert rep_mem_srst.simulatable is True
+    assert not any("Internal/generated or non-scalar reset" in h for h in rep_mem_srst.hints)
+
+    nl_mem_int_arst = Netlist(
+        module_name="mem_compound_arst",
+        ports={
+            "clk": PortInfo("clk", "input", [2], False),
+            "rst_n": PortInfo("rst_n", "input", [3], False),
+            "sw_clr": PortInfo("sw_clr", "input", [4], False),
+        },
+        comb_cells=[
+            CellInfo("$or_rst", "$logic_or", {}, {"A": [3], "B": [4], "Y": [10]}),
+        ],
+        dff_cells=[],
+        mem_cells=[
+            CellInfo(
+                "$ram_int_arst",
+                "$mem_v2",
+                {
+                    "WIDTH": 8, "WR_PORTS": 1, "RD_PORTS": 1, "ABITS": 4, "SIZE": 16,
+                    "WR_CLK_ENABLE": "1", "WR_CLK_POLARITY": "1",
+                    "RD_CLK_ENABLE": "1", "RD_CLK_POLARITY": "1",
+                },
+                {"WR_CLK": [2], "RD_CLK": [2], "RD_ARST": [10]},
+            )
+        ],
+    )
+    rep_mem_arst = inspect_netlist(nl_mem_int_arst)
+    assert rep_mem_arst.simulatable is False
+    assert any("Internal/generated or non-scalar reset" in h for h in rep_mem_arst.hints)
+
+
+# ---------------------------------------------------------------------------
+# 7. W5-05-quickwins: Selective Small-Array memory_map, Vacuous Warning,
+#    Auto-Frontend $readmemh Fallback, and Structured JSON CLI Error
+# ---------------------------------------------------------------------------
+
+
+def test_w5_05_quickwins_small_mem_map_vacuous_and_json_err(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1) Tiny unsupported register array (4x64b = 256b <= 1024b, WR_PORTS=2, WIDTH=64, async-read)
+    #    is selectively mapped to DFFs and becomes cleanly simulatable.
+    sv_tiny = tmp_path / "tiny_multi_wr_wide.sv"
+    sv_tiny.write_text(
+        "module tiny_multi_wr_wide(\n"
+        "  input logic clk, input logic we0, input logic we1,\n"
+        "  input logic [1:0] wa0, input logic [1:0] wa1,\n"
+        "  input logic [63:0] wd0, input logic [63:0] wd1,\n"
+        "  input logic [1:0] ra, output logic [63:0] rd\n"
+        ");\n"
+        "  logic [63:0] arr [0:3];\n"
+        "  always_ff @(posedge clk) begin\n"
+        "    if (we0) arr[wa0] <= wd0;\n"
+        "    if (we1) arr[wa1] <= wd1;\n"
+        "  end\n"
+        "  assign rd = arr[ra];\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    rep_tiny = inspect_design([sv_tiny], top="tiny_multi_wr_wide", frontend="yosys")
+    assert rep_tiny.simulatable is True, rep_tiny.issues
+    assert rep_tiny.mem_cells == 0
+    assert rep_tiny.ff_bits >= 256
+
+    # 2) Large unsupported array (64x32b = 2048b > 1024b, async-read) stays $mem_v2 and is still rejected.
+    sv_big = tmp_path / "big_async_ram.sv"
+    sv_big.write_text(
+        "module big_async_ram(\n"
+        "  input logic clk, input logic we,\n"
+        "  input logic [5:0] wa, input logic [31:0] wd,\n"
+        "  input logic [5:0] ra, output logic [31:0] rd\n"
+        ");\n"
+        "  logic [31:0] mem [0:63];\n"
+        "  always_ff @(posedge clk) if (we) mem[wa] <= wd;\n"
+        "  assign rd = mem[ra];\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    rep_big = inspect_design([sv_big], top="big_async_ram", frontend="yosys")
+    assert rep_big.simulatable is False
+    assert rep_big.mem_cells == 1
+    assert any("asynchronous read" in iss for iss in rep_big.issues)
+
+    # 3) Vacuous 0-cell netlist emits a loud warning.
+    nl_empty = Netlist(
+        module_name="empty_shell",
+        ports={"a": PortInfo("a", "input", [2], False), "y": PortInfo("y", "output", [2], False)},
+        comb_cells=[],
+        dff_cells=[],
+        mem_cells=[],
+    )
+    rep_empty = inspect_netlist(nl_empty)
+    assert rep_empty.simulatable is True
+    assert any("Vacuous netlist" in w for w in rep_empty.warnings)
+
+    # 4) `rtljet inspect --json` on synthesis failure returns rc=1 with structured JSON (no traceback).
+    bad_v = tmp_path / "bad_synth.v"
+    bad_v.write_text("module bad_synth(input clk, output reg y); always @(posedge clk) y <= ???; endmodule\n", encoding="utf-8")
+    rc = cli_main(["inspect", str(bad_v), "--top", "bad_synth", "--frontend", "yosys", "--json"])
+    out = capsys.readouterr()
+    assert rc == 1
+    assert "Traceback" not in out.err
+    payload = json.loads(out.out)
+    assert payload["simulatable"] is False
+    assert payload["error_code"] == "RTLJ_SYNTHESIS_FAILED"
+    assert payload["module"] == "bad_synth"
+    assert payload["issues"]
+
+    # 5) `frontend="auto"` falls back to `slang` on native Yosys `$readmemh` un-overridden default param error.
+    if _HAS_SLANG:
+        hex_f = tmp_path / "real_rom.hex"
+        hex_f.write_text("AA\n55\n0F\nF0\n", encoding="utf-8")
+        rom_v = tmp_path / "param_readmem_top.v"
+        rom_v.write_text(
+            "module rom_leaf #(parameter MEMFILE = \"nonexistent_default.hex\")(\n"
+            "  input clk, input [1:0] a, output reg [7:0] q\n"
+            ");\n"
+            "  reg [7:0] mem [0:3];\n"
+            "  initial $readmemh(MEMFILE, mem);\n"
+            "  always @(posedge clk) q <= mem[a];\n"
+            "endmodule\n"
+            "module param_readmem_top(input clk, input [1:0] a, output [7:0] q);\n"
+            f"  rom_leaf #(.MEMFILE(\"{hex_f.as_posix()}\")) u0(.clk(clk), .a(a), .q(q));\n"
+            "endmodule\n",
+            encoding="utf-8",
+        )
+        rep_auto = inspect_design([rom_v], top="param_readmem_top", frontend="auto")
+        assert rep_auto.simulatable is True, rep_auto.issues
+        assert rep_auto.frontend_used == "slang"

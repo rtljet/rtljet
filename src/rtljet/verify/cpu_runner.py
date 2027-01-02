@@ -80,7 +80,16 @@ from rtljet.verify.expr import (
     _expr_is_signed,
     collect_ports,
 )
-from rtljet.verify.ir import MetricLayout, VerificationIR, audit_and_parse_ref_llvm, pack_runtime_params
+from rtljet.verify.ir import (
+    FullRandom,
+    Mask,
+    MetricLayout,
+    Range,
+    VerificationIR,
+    Weighted,
+    audit_and_parse_ref_llvm,
+    pack_runtime_params,
+)
 from rtljet.verify.word_adapter import (
     StimulusPlan,
     WordVerifyAdapter,
@@ -615,16 +624,15 @@ def validate_cpu_support_matrix(
             f"RTLJ_CPU_UNSUPPORTED_FEATURE: backend='cpu' does not support mode={bench.mode!r}; "
             "use mode='auto' or mode='word'."
         )
-    if vir.stream_drivers:
-        raise ValueError("RTLJ_CPU_UNSUPPORTED_FEATURE: StreamDriverIR is GPU-only on backend='cpu'.")
+    for drv in vir.stream_drivers:
+        if isinstance(drv.sampler, Range) and drv.width > 128:
+            raise ValueError(
+                f"RTLJ_CPU_UNSUPPORTED_FEATURE: StreamDriver '{drv.name}' Range sampler "
+                f"width={drv.width} > 128 is not supported on backend='cpu'."
+            )
     if vir.crosses:
         raise ValueError("RTLJ_CPU_UNSUPPORTED_FEATURE: CrossIR is GPU-only on backend='cpu'.")
     for cmp_ir in vir.compares:
-        if cmp_ir.align == "ordered":
-            raise ValueError(
-                f"RTLJ_CPU_UNSUPPORTED_FEATURE: Compare '{cmp_ir.name}' align='ordered' is GPU-only on backend='cpu'; "
-                "use align='same_cycle' or 'fixed' on backend='cpu'."
-            )
         for p in (*cmp_ir.model.input_ports, *cmp_ir.model.output_ports):
             if p in netlist.ports and netlist.ports[p].width > 64:
                 raise ValueError(
@@ -946,7 +954,241 @@ def _generate_cpu_bench_cpp(
         act_step_lines.append("        }")
         act_step_lines.append("      }")
 
-    # 7. Priority 2: Compares (same_cycle & fixed)
+    # 6b. StreamDriverIR Phase A (drive) & Phase B (handshake update & metrics)
+    drv_alloc_lines: list[str] = []
+    drv_drive_lines: list[str] = []
+    drv_step_lines: list[str] = []
+    for di, drv in enumerate(vir.stream_drivers):
+        w = drv.width
+        n_limbs = (w + 31) // 32
+        d_slot = ml.stream_drivers_offset + di * 2
+        drv_alloc_lines.append(f"    bool drv_{di}_hold = false;")
+        if w <= 64:
+            drv_alloc_lines.append(f"    uint64_t drv_{di}_hdata = 0ULL;")
+            drv_alloc_lines.append(f"    uint64_t drv_{di}_cur_d = 0ULL;")
+        else:
+            drv_alloc_lines.append(f"    uint32_t drv_{di}_hdata[{n_limbs}] = {{}};")
+            drv_alloc_lines.append(f"    uint32_t drv_{di}_cur_d[{n_limbs}] = {{}};")
+        drv_alloc_lines.append(f"    bool drv_{di}_hlast = false, drv_{di}_hfirst = false;")
+        drv_alloc_lines.append(f"    uint32_t drv_{di}_hidx = 0u, drv_{di}_widx = 0u, drv_{di}_fidx = 0u;")
+        drv_alloc_lines.append(f"    bool drv_{di}_cur_v = false, drv_{di}_cur_l = false, drv_{di}_cur_f = false;")
+        drv_alloc_lines.append(f"    uint32_t drv_{di}_cur_i = 0u;")
+
+        # Phase A: PRNG + sampler + bubble + hold mux + DUT port drive
+        drv_drive_lines.append("      {")
+        if w <= 64:
+            mask_w = (1 << w) - 1
+            raw_w = max(w, 32) if isinstance(drv.sampler, (Weighted, Range)) else w
+            if raw_w <= 32:
+                s0 = ((drv.stream_id + 1) * 0x9E3779B9) & 0xFFFFFFFF
+                raw_mask = f" & 0x{((1 << raw_w) - 1):x}u" if raw_w < 32 else ""
+                drv_drive_lines.append(
+                    f"        uint64_t _raw = uint64_t(rtljet_philox4x32_10(drv_{di}_fidx, drv_{di}_widx ^ {s0}u, base_seed, inst_id){raw_mask});"
+                )
+            else:
+                s0 = ((drv.stream_id + 1) * 0x9E3779B9) & 0xFFFFFFFF
+                s1 = ((drv.stream_id + 1009 + 1) * 0x9E3779B9) & 0xFFFFFFFF
+                rem = raw_w - 32
+                m1 = (1 << rem) - 1
+                drv_drive_lines.append(
+                    f"        uint64_t _rlo = uint64_t(rtljet_philox4x32_10(drv_{di}_fidx, drv_{di}_widx ^ {s0}u, base_seed, inst_id));"
+                )
+                drv_drive_lines.append(
+                    f"        uint64_t _rhi = uint64_t(rtljet_philox4x32_10(drv_{di}_fidx, drv_{di}_widx ^ {s1}u, base_seed, inst_id) & 0x{m1:x}u);"
+                )
+                drv_drive_lines.append("        uint64_t _raw = _rlo | (_rhi << 32);")
+
+            if isinstance(drv.sampler, FullRandom):
+                m_str = f" & UINT64_C(0x{mask_w:x})" if w < 64 else ""
+                drv_drive_lines.append(f"        uint64_t _new_d = _raw{m_str};")
+            elif isinstance(drv.sampler, Mask):
+                m_val = drv.sampler.mask & mask_w
+                f_val = drv.sampler.fixed_ones & mask_w
+                drv_drive_lines.append(
+                    f"        uint64_t _new_d = ((_raw & UINT64_C(0x{m_val:x})) | UINT64_C(0x{f_val:x})) & UINT64_C(0x{mask_w:x});"
+                )
+            elif isinstance(drv.sampler, Range):
+                lo = drv.sampler.lo & mask_w
+                hi = drv.sampler.hi & mask_w
+                if lo == hi:
+                    drv_drive_lines.append(f"        uint64_t _new_d = UINT64_C(0x{lo:x});")
+                elif (hi - lo + 1) == (1 << w):
+                    m_str = f" & UINT64_C(0x{mask_w:x})" if w < 64 else ""
+                    drv_drive_lines.append(f"        uint64_t _new_d = _raw{m_str};")
+                else:
+                    span = hi - lo + 1
+                    m_str = f" & UINT64_C(0x{mask_w:x})" if w < 64 else ""
+                    drv_drive_lines.append(
+                        f"        uint64_t _new_d = ((_raw % UINT64_C(0x{span:x})) + UINT64_C(0x{lo:x})){m_str};"
+                    )
+            elif isinstance(drv.sampler, Weighted):
+                total_w = sum(wt for _, wt in drv.sampler.entries)
+                drv_drive_lines.append(f"        uint32_t _pick = uint32_t(_raw & 0xFFFFFFFFULL) % {total_w}u;")
+                drv_drive_lines.append(f"        uint64_t _new_d = UINT64_C(0x{(drv.sampler.entries[-1][0] & mask_w):x});")
+                cum = 0
+                for ei, (val, wt) in enumerate(drv.sampler.entries[:-1]):
+                    cum += wt
+                    kw = "if" if ei == 0 else "else if"
+                    drv_drive_lines.append(
+                        f"        {kw} (_pick < {cum}u) _new_d = UINT64_C(0x{(val & mask_w):x});"
+                    )
+            else:
+                raise TypeError(f"Unsupported StreamDriver sampler on CPU: {drv.sampler!r}")
+        else:
+            drv_drive_lines.append(f"        uint32_t _new_d[{n_limbs}] = {{}};")
+            if isinstance(drv.sampler, FullRandom):
+                for li in range(n_limbs):
+                    sc = ((drv.stream_id + li * 1009 + 1) * 0x9E3779B9) & 0xFFFFFFFF
+                    rem = min(32, w - li * 32)
+                    m = (1 << rem) - 1
+                    drv_drive_lines.append(
+                        f"        _new_d[{li}] = rtljet_philox4x32_10(drv_{di}_fidx, drv_{di}_widx ^ {sc}u, base_seed, inst_id) & 0x{m:x}u;"
+                    )
+            elif isinstance(drv.sampler, Mask):
+                for li in range(n_limbs):
+                    sc = ((drv.stream_id + li * 1009 + 1) * 0x9E3779B9) & 0xFFFFFFFF
+                    rem = min(32, w - li * 32)
+                    m = (1 << rem) - 1
+                    ml_v = (drv.sampler.mask >> (li * 32)) & m
+                    fl_v = (drv.sampler.fixed_ones >> (li * 32)) & m
+                    drv_drive_lines.append(
+                        f"        _new_d[{li}] = ((rtljet_philox4x32_10(drv_{di}_fidx, drv_{di}_widx ^ {sc}u, base_seed, inst_id) & 0x{ml_v:x}u) | 0x{fl_v:x}u) & 0x{m:x}u;"
+                    )
+            elif isinstance(drv.sampler, Weighted):
+                s0 = ((drv.stream_id + 1) * 0x9E3779B9) & 0xFFFFFFFF
+                total_w = sum(wt for _, wt in drv.sampler.entries)
+                drv_drive_lines.append(
+                    f"        uint32_t _pick = rtljet_philox4x32_10(drv_{di}_fidx, drv_{di}_widx ^ {s0}u, base_seed, inst_id) % {total_w}u;"
+                )
+                def _assign_wide(val_int: int) -> str:
+                    parts = []
+                    for li in range(n_limbs):
+                        rem = min(32, w - li * 32)
+                        lv = (val_int >> (li * 32)) & ((1 << rem) - 1)
+                        parts.append(f"_new_d[{li}] = 0x{lv:x}u;")
+                    return " ".join(parts)
+                cum = 0
+                for ei, (val, wt) in enumerate(drv.sampler.entries[:-1]):
+                    cum += wt
+                    kw = "if" if ei == 0 else "else if"
+                    drv_drive_lines.append(f"        {kw} (_pick < {cum}u) {{ {_assign_wide(val)} }}")
+                if len(drv.sampler.entries) > 1:
+                    drv_drive_lines.append(f"        else {{ {_assign_wide(drv.sampler.entries[-1][0])} }}")
+                else:
+                    drv_drive_lines.append(f"        {{ {_assign_wide(drv.sampler.entries[0][0])} }}")
+            elif isinstance(drv.sampler, Range):
+                mask_w = (1 << w) - 1
+                lo = drv.sampler.lo & mask_w
+                hi = drv.sampler.hi & mask_w
+                drv_drive_lines.append("        unsigned __int128 _raw128 = 0;")
+                for li in range(n_limbs):
+                    sc = ((drv.stream_id + li * 1009 + 1) * 0x9E3779B9) & 0xFFFFFFFF
+                    rem = min(32, w - li * 32)
+                    m = (1 << rem) - 1
+                    drv_drive_lines.append(
+                        f"        _raw128 |= (static_cast<unsigned __int128>(rtljet_philox4x32_10(drv_{di}_fidx, drv_{di}_widx ^ {sc}u, base_seed, inst_id) & 0x{m:x}u) << {li * 32});"
+                    )
+                if lo == hi:
+                    lo_lo = lo & 0xFFFFFFFFFFFFFFFF
+                    lo_hi = (lo >> 64) & 0xFFFFFFFFFFFFFFFF
+                    drv_drive_lines.append(
+                        f"        unsigned __int128 _res128 = (static_cast<unsigned __int128>(UINT64_C(0x{lo_hi:x})) << 64) | UINT64_C(0x{lo_lo:x});"
+                    )
+                elif (hi - lo + 1) == (1 << w):
+                    drv_drive_lines.append("        unsigned __int128 _res128 = _raw128;")
+                else:
+                    span = hi - lo + 1
+                    sp_lo = span & 0xFFFFFFFFFFFFFFFF
+                    sp_hi = (span >> 64) & 0xFFFFFFFFFFFFFFFF
+                    lo_lo = lo & 0xFFFFFFFFFFFFFFFF
+                    lo_hi = (lo >> 64) & 0xFFFFFFFFFFFFFFFF
+                    drv_drive_lines.append(
+                        f"        unsigned __int128 _span128 = (static_cast<unsigned __int128>(UINT64_C(0x{sp_hi:x})) << 64) | UINT64_C(0x{sp_lo:x});"
+                    )
+                    drv_drive_lines.append(
+                        f"        unsigned __int128 _lo128 = (static_cast<unsigned __int128>(UINT64_C(0x{lo_hi:x})) << 64) | UINT64_C(0x{lo_lo:x});"
+                    )
+                    drv_drive_lines.append("        unsigned __int128 _res128 = (_raw128 % _span128) + _lo128;")
+                for li in range(n_limbs):
+                    rem = min(32, w - li * 32)
+                    m = (1 << rem) - 1
+                    drv_drive_lines.append(f"        _new_d[{li}] = static_cast<uint32_t>(_res128 >> {li * 32}) & 0x{m:x}u;")
+            else:
+                raise TypeError(f"Unsupported StreamDriver sampler on CPU: {drv.sampler!r}")
+
+        drv_drive_lines.append(f"        bool _new_l = (drv_{di}_widx == {drv.last_index}u);")
+        drv_drive_lines.append(f"        bool _new_f = (drv_{di}_widx == 0u);")
+        if drv.bubble_prob > 0.0:
+            b_thresh = min(0xFFFFFFFF, max(1, int(round(drv.bubble_prob * 4294967296.0))))
+            b_sconst = ((drv.stream_id + 7919 + 1) * 0x9E3779B9) & 0xFFFFFFFF
+            drv_drive_lines.append(
+                f"        bool _fresh_v = !(rtljet_philox4x32_10(cyc, 305419896u ^ {b_sconst}u, base_seed, inst_id) < {b_thresh}u);"
+            )
+        else:
+            drv_drive_lines.append("        bool _fresh_v = true;")
+
+        drv_drive_lines.append(f"        drv_{di}_cur_v = is_active && (drv_{di}_hold || _fresh_v);")
+        drv_drive_lines.append(f"        drv_{di}_cur_l = drv_{di}_cur_v && (drv_{di}_hold ? drv_{di}_hlast : _new_l);")
+        drv_drive_lines.append(f"        drv_{di}_cur_f = drv_{di}_cur_v && (drv_{di}_hold ? drv_{di}_hfirst : _new_f);")
+        drv_drive_lines.append(f"        drv_{di}_cur_i = drv_{di}_cur_v ? (drv_{di}_hold ? drv_{di}_hidx : drv_{di}_widx) : 0u;")
+        if w <= 64:
+            drv_drive_lines.append(f"        drv_{di}_cur_d = drv_{di}_cur_v ? (drv_{di}_hold ? drv_{di}_hdata : _new_d) : 0ULL;")
+            drv_drive_lines.append(f"        dut->{drv.port} = drv_{di}_cur_d;")
+        else:
+            for li in range(n_limbs):
+                drv_drive_lines.append(
+                    f"        drv_{di}_cur_d[{li}] = drv_{di}_cur_v ? (drv_{di}_hold ? drv_{di}_hdata[{li}] : _new_d[{li}]) : 0u;"
+                )
+                drv_drive_lines.append(f"        dut->{drv.port}[{li}] = drv_{di}_cur_d[{li}];")
+        if drv.valid_port is not None:
+            drv_drive_lines.append(f"        dut->{drv.valid_port} = drv_{di}_cur_v ? 1 : 0;")
+        for sb_port, sb_kind in drv.sideband:
+            if sb_kind == "last":
+                drv_drive_lines.append(f"        dut->{sb_port} = drv_{di}_cur_l ? 1 : 0;")
+            elif sb_kind == "first":
+                drv_drive_lines.append(f"        dut->{sb_port} = drv_{di}_cur_f ? 1 : 0;")
+            else:
+                sb_w = port_widths[sb_port]
+                if sb_w <= 64:
+                    m_sb = f" & UINT64_C(0x{((1 << sb_w) - 1):x})" if sb_w < 64 else ""
+                    drv_drive_lines.append(f"        dut->{sb_port} = uint64_t(drv_{di}_cur_i){m_sb};")
+                else:
+                    drv_drive_lines.append(f"        dut->{sb_port}[0] = drv_{di}_cur_i;")
+                    for li in range(1, (sb_w + 31) // 32):
+                        drv_drive_lines.append(f"        dut->{sb_port}[{li}] = 0u;")
+        drv_drive_lines.append("      }")
+
+        # Phase B: post-comb ready sampling, stall hold, frame/word counters, effectiveness metrics
+        drv_step_lines.append("      {")
+        if drv.ready_port is not None:
+            drv_step_lines.append(f"        bool _rdy = (uint64_t(dut->{drv.ready_port}) & 1ULL) != 0ULL;")
+        else:
+            drv_step_lines.append("        bool _rdy = true;")
+        drv_step_lines.append(f"        bool _fire = drv_{di}_cur_v && _rdy;")
+        drv_step_lines.append(f"        bool _stall = drv_{di}_cur_v && !_rdy;")
+        drv_step_lines.append(f"        drv_{di}_hold = is_active && _stall;")
+        drv_step_lines.append("        if (_stall) {")
+        if w <= 64:
+            drv_step_lines.append(f"          drv_{di}_hdata = drv_{di}_cur_d;")
+        else:
+            drv_step_lines.append(f"          std::memcpy(drv_{di}_hdata, drv_{di}_cur_d, sizeof(drv_{di}_hdata));")
+        drv_step_lines.append(f"          drv_{di}_hlast = drv_{di}_cur_l;")
+        drv_step_lines.append(f"          drv_{di}_hfirst = drv_{di}_cur_f;")
+        drv_step_lines.append(f"          drv_{di}_hidx = drv_{di}_cur_i;")
+        drv_step_lines.append("        }")
+        drv_step_lines.append(f"        uint32_t _winc = drv_{di}_widx + 1u;")
+        drv_step_lines.append(f"        bool _wrap = (_winc == {drv.count}u);")
+        drv_step_lines.append(
+            f"        drv_{di}_widx = is_active ? (_fire ? (_wrap ? 0u : _winc) : drv_{di}_widx) : 0u;"
+        )
+        drv_step_lines.append(
+            f"        drv_{di}_fidx = is_active ? (_fire ? (_wrap ? (drv_{di}_fidx + 1u) : drv_{di}_fidx) : drv_{di}_fidx) : 0u;"
+        )
+        drv_step_lines.append(f"        if (drv_{di}_cur_v) metrics[{d_slot + 0}]++;")
+        drv_step_lines.append(f"        if (_fire) metrics[{d_slot + 1}]++;")
+        drv_step_lines.append("      }")
+
+    # 7. Priority 2: Compares (same_cycle, fixed, ordered)
     cmp_alloc_lines: list[str] = []
     cmp_init_lines: list[str] = []
     cmp_step_lines: list[str] = []
@@ -966,6 +1208,11 @@ def _generate_cpu_bench_cpp(
             lat = cmp_ir.latency
             cmp_alloc_lines.append(f"    bool cmp_srv_{ci}[{lat}] = {{}};")
             cmp_alloc_lines.append(f"    uint64_t cmp_srd_{ci}[{lat}][{n_out}] = {{}};")
+        elif cmp_ir.align == "ordered":
+            depth = cmp_ir.depth
+            cmp_alloc_lines.append(f"    uint32_t q_head_{ci} = 0u, q_tail_{ci} = 0u, q_cnt_{ci} = 0u;")
+            cmp_alloc_lines.append(f"    uint32_t q_cyc_{ci}[{depth}] = {{}};")
+            cmp_alloc_lines.append(f"    uint64_t q_data_{ci}[{depth}][{n_out}] = {{}};")
 
         cmp_init_lines.append(f"    std::memset(rm_st_{ci}, 0, {st_sz});")
         if rst_sym is not None:
@@ -1025,7 +1272,7 @@ def _generate_cpu_bench_cpp(
                 limb_off += n_l
             cmp_step_lines.append(f"          if (_mm) latch_inst_fail(inst_fail, active_cyc, {cid}u, 0u, _al, _el);")
             cmp_step_lines.append("        }")
-        else:
+        elif cmp_ir.align == "fixed":
             lat = cmp_ir.latency
             cmp_step_lines.append(f"        bool _do_cmp = _when_c && cmp_srv_{ci}[{lat - 1}];")
             cmp_step_lines.append("        if (_do_cmp) {")
@@ -1053,8 +1300,97 @@ def _generate_cpu_bench_cpp(
             cmp_step_lines.append(f"        cmp_srv_{ci}[0] = _emit_c;")
             for oi in range(n_out):
                 cmp_step_lines.append(f"        cmp_srd_{ci}[0][{oi}] = is_active ? _rm_out[{oi}] : 0ULL;")
+        else:
+            # Ordered bounded ring buffer (exact mirror of word_adapter.py::_emit_compare_align)
+            depth = cmp_ir.depth
+            cmp_step_lines.append("        bool _do_push = _emit_c;")
+            cmp_step_lines.append("        bool _do_pop = _when_c;")
+            cmp_step_lines.append(f"        bool _cnt_eq0 = (q_cnt_{ci} == 0u);")
+            cmp_step_lines.append(f"        bool _cnt_eqd = (q_cnt_{ci} == {depth}u);")
+            cmp_step_lines.append("        bool _bypass = _do_push && _do_pop && _cnt_eq0;")
+            cmp_step_lines.append("        bool _underflow = _do_pop && _cnt_eq0 && !_do_push;")
+            cmp_step_lines.append("        bool _overflow = _do_push && !_do_pop && _cnt_eqd;")
+            cmp_step_lines.append(f"        uint32_t _head_cyc = q_cyc_{ci}[q_head_{ci}];")
+            cmp_step_lines.append("        uint32_t _pop_cyc = _bypass ? active_cyc : _head_cyc;")
+            cmp_step_lines.append(f"        uint64_t _pop_out[{n_out}] = {{}};")
+            for oi in range(n_out):
+                cmp_step_lines.append(
+                    f"        _pop_out[{oi}] = _bypass ? _rm_out[{oi}] : q_data_{ci}[q_head_{ci}][{oi}];"
+                )
+            cmp_step_lines.append("        uint32_t _dut_al[MAX_FAIL_LIMBS] = {}; uint32_t _pop_el[MAX_FAIL_LIMBS] = {};")
+            cmp_step_lines.append("        bool _pop_mm = false;")
+            limb_off = 0
+            for oi, op in enumerate(rm.output_ports):
+                ow = port_widths[op]
+                mask_s = f" & 0x{((1 << ow) - 1):x}ULL" if ow < 64 else ""
+                cmp_step_lines.append(
+                    f"        uint64_t _d{oi} = uint64_t(dut->{op}){mask_s}; uint64_t _e{oi} = _pop_out[{oi}]{mask_s};"
+                )
+                cmp_step_lines.append(f"        if (_d{oi} != _e{oi}) _pop_mm = true;")
+                n_l = (ow + 31) // 32
+                for li in range(n_l):
+                    cmp_step_lines.append(f"        _dut_al[{limb_off + li}] = uint32_t((_d{oi} >> {li * 32}) & 0xFFFFFFFFu);")
+                    cmp_step_lines.append(f"        _pop_el[{limb_off + li}] = uint32_t((_e{oi} >> {li * 32}) & 0xFFFFFFFFu);")
+                limb_off += n_l
+            # Priority order matching GPU word_adapter.py: underflow(2) -> min_lat(3) -> max_lat(4) -> mismatch(0) -> overflow(1) -> timeout(4)
+            cmp_step_lines.append("        if (_underflow) {")
+            cmp_step_lines.append("          uint32_t _z[MAX_FAIL_LIMBS] = {};")
+            cmp_step_lines.append(f"          latch_inst_fail(inst_fail, active_cyc, {cid}u, 2u, _dut_al, _z);")
+            cmp_step_lines.append("        }")
+            cmp_step_lines.append("        bool _valid_pop = _do_pop && !_underflow;")
+            cmp_step_lines.append("        uint32_t _lat = active_cyc - _pop_cyc;")
+            if cmp_ir.min_latency is not None:
+                cmp_step_lines.append(f"        if (_valid_pop && _lat < {cmp_ir.min_latency}u) {{")
+                cmp_step_lines.append("          uint32_t _al[MAX_FAIL_LIMBS] = {}; uint32_t _el[MAX_FAIL_LIMBS] = {};")
+                cmp_step_lines.append(f"          _al[0] = _lat; _el[0] = {cmp_ir.min_latency}u;")
+                cmp_step_lines.append(f"          latch_inst_fail(inst_fail, active_cyc, {cid}u, 3u, _al, _el);")
+                cmp_step_lines.append("        }")
+            if cmp_ir.max_latency is not None:
+                cmp_step_lines.append(f"        if (_valid_pop && _lat > {cmp_ir.max_latency}u) {{")
+                cmp_step_lines.append("          uint32_t _al[MAX_FAIL_LIMBS] = {}; uint32_t _el[MAX_FAIL_LIMBS] = {};")
+                cmp_step_lines.append(f"          _al[0] = _lat; _el[0] = {cmp_ir.max_latency}u;")
+                cmp_step_lines.append(f"          latch_inst_fail(inst_fail, active_cyc, {cid}u, 4u, _al, _el);")
+                cmp_step_lines.append("        }")
+            cmp_step_lines.append("        if (_valid_pop) {")
+            cmp_step_lines.append(f"          cmp_seen_{ci} = true; metrics[{c_slot + 2}]++;")
+            cmp_step_lines.append(f"          if (_pop_mm) latch_inst_fail(inst_fail, active_cyc, {cid}u, 0u, _dut_al, _pop_el);")
+            cmp_step_lines.append("        }")
+            cmp_step_lines.append("        if (_overflow) {")
+            cmp_step_lines.append("          uint32_t _al[MAX_FAIL_LIMBS] = {}; uint32_t _el[MAX_FAIL_LIMBS] = {};")
+            cmp_step_lines.append(f"          _al[0] = q_cnt_{ci}; _el[0] = {depth}u;")
+            cmp_step_lines.append(f"          latch_inst_fail(inst_fail, active_cyc, {cid}u, 1u, _al, _el);")
+            cmp_step_lines.append("        }")
+            if cmp_ir.max_latency is not None:
+                cmp_step_lines.append(f"        if (is_active && !_do_pop && (q_cnt_{ci} != 0u)) {{")
+                cmp_step_lines.append("          uint32_t _age = active_cyc - _head_cyc;")
+                cmp_step_lines.append(f"          if (_age > {cmp_ir.max_latency}u) {{")
+                cmp_step_lines.append("            uint32_t _al[MAX_FAIL_LIMBS] = {}; uint32_t _el[MAX_FAIL_LIMBS] = {};")
+                cmp_step_lines.append(f"            _al[0] = _age; _el[0] = {cmp_ir.max_latency}u;")
+                cmp_step_lines.append(f"            latch_inst_fail(inst_fail, active_cyc, {cid}u, 4u, _al, _el);")
+                cmp_step_lines.append("          }")
+                cmp_step_lines.append("        }")
+            cmp_step_lines.append("        bool _real_push = _do_push && !_overflow && !_bypass;")
+            cmp_step_lines.append("        bool _real_pop = _valid_pop && !_bypass;")
+            cmp_step_lines.append("        if (!is_active) {")
+            cmp_step_lines.append(f"          q_head_{ci} = 0u; q_tail_{ci} = 0u; q_cnt_{ci} = 0u;")
+            cmp_step_lines.append(f"          std::memset(q_cyc_{ci}, 0, sizeof(q_cyc_{ci}));")
+            cmp_step_lines.append(f"          std::memset(q_data_{ci}, 0, sizeof(q_data_{ci}));")
+            cmp_step_lines.append("        } else {")
+            cmp_step_lines.append("          if (_real_push) {")
+            cmp_step_lines.append(f"            q_cyc_{ci}[q_tail_{ci}] = active_cyc;")
+            for oi in range(n_out):
+                cmp_step_lines.append(f"            q_data_{ci}[q_tail_{ci}][{oi}] = _rm_out[{oi}];")
+            cmp_step_lines.append(f"            q_tail_{ci} = (q_tail_{ci} + 1u == {depth}u) ? 0u : (q_tail_{ci} + 1u);")
+            cmp_step_lines.append("          }")
+            cmp_step_lines.append("          if (_real_pop) {")
+            cmp_step_lines.append(f"            q_head_{ci} = (q_head_{ci} + 1u == {depth}u) ? 0u : (q_head_{ci} + 1u);")
+            cmp_step_lines.append("          }")
+            cmp_step_lines.append(f"          q_cnt_{ci} = q_cnt_{ci} + (_real_push ? 1u : 0u) - (_real_pop ? 1u : 0u);")
+            cmp_step_lines.append("        }")
         cmp_step_lines.append("      }")
 
+        if cmp_ir.align == "ordered":
+            cmp_vac_lines.append(f"    metrics[{c_slot + 3}] += uint64_t(q_cnt_{ci});")
         cmp_vac_lines.append(f"    if (!inst_fail.failed && !cmp_seen_{ci}) {{")
         cmp_vac_lines.append("      uint32_t _z[MAX_FAIL_LIMBS] = {};")
         cmp_vac_lines.append(f"      latch_inst_fail(inst_fail, last_active_cyc, {cid}u, 5u, _z, _z);")
@@ -1340,6 +1676,7 @@ int main(int argc, char** argv) {{
 {trace_decl}
 {trace_open}
 {chr(10).join(prev_decl_lines)}
+{chr(10).join(drv_alloc_lines)}
 {chr(10).join(act_alloc_lines)}
 {chr(10).join(act_init_lines)}
 {chr(10).join(cmp_alloc_lines)}
@@ -1359,6 +1696,7 @@ int main(int argc, char** argv) {{
 
 {clk_lo}
 {chr(10).join(act_drive_lines)}
+{chr(10).join(drv_drive_lines)}
 {chr(10).join(stim_lines)}
         dut->eval();
 
@@ -1371,6 +1709,7 @@ int main(int argc, char** argv) {{
 {chr(10).join(obs_sig_lines)}
             ++active_cyc_count;
           }}
+{chr(10).join(drv_step_lines)}
 {chr(10).join(act_step_lines)}
 {chr(10).join(cmp_step_lines)}
 {chr(10).join(asrt_lines)}
@@ -2042,16 +2381,27 @@ def execute_compiled_cpu(
         c_acc = metrics_host[off + 1] if (off + 1) < len(metrics_host) else 0
         c_cmp = metrics_host[off + 2] if (off + 2) < len(metrics_host) else 0
         c_pend = metrics_host[off + 3] if (off + 3) < len(metrics_host) else 0
+        c_vac = c_cmp == 0
+        c_leak = c_pend > 0 and (c_cmp == 0 or c_pend * 2 >= c_gen)
         eff_compares[cmp_ir.name] = {
             "generated": c_gen,
             "accepted": c_acc,
             "compared": c_cmp,
             "pending": c_pend,
-            "vacuous": c_cmp == 0,
-            "pending_leak": False,
+            "vacuous": c_vac,
+            "pending_leak": c_leak,
         }
-        if c_cmp == 0:
+        if c_vac:
             red_flags.append(f"compare '{cmp_ir.name}' compared=0 (generated={c_gen}, pending={c_pend})")
+        elif c_leak:
+            red_flags.append(f"compare '{cmp_ir.name}' pending queue stuck (pending={c_pend}, generated={c_gen})")
+
+    eff_drivers: dict[str, dict[str, int]] = {}
+    for di, drv in enumerate(vir.stream_drivers):
+        off = ml.stream_drivers_offset + di * 2
+        d_gen = metrics_host[off] if off < len(metrics_host) else 0
+        d_acc = metrics_host[off + 1] if (off + 1) < len(metrics_host) else 0
+        eff_drivers[drv.name] = {"generated": d_gen, "accepted": d_acc}
 
     for aname, site_name, slot_idx in ml.actor_check_offsets:
         en_cnt = metrics_host[slot_idx] if slot_idx < len(metrics_host) else 0
@@ -2068,7 +2418,7 @@ def execute_compiled_cpu(
     effectiveness = EffectivenessReport(
         assertions=eff_assertions,
         compares=eff_compares,
-        drivers={},
+        drivers=eff_drivers,
         has_vacuous=len(red_flags) > 0,
         red_flags=tuple(red_flags),
     )

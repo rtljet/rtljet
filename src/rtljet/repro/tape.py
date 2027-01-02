@@ -32,7 +32,7 @@ from rtljet.repro.verilator import (
     resolve_injectable_unreset_dffs,
     resolve_repro_overrides,
 )
-from rtljet.runtime.cuda import CudaContext
+from rtljet.runtime.cuda import CudaContext, check_vram_budget
 
 FAIL_HEADER_U32 = 8
 TAPE_MAGIC = b"RTLJTAPE"
@@ -965,6 +965,7 @@ def export_gpu_tape(
             f"(max_launched_inst={max_launched_inst})"
         )
 
+    gmem_mem_bytes_per_inst = int(manifest.get("gmem_mem_bytes_per_inst", 0))
     with CudaContext(device_id=device_id) as ctx:
         mod = ctx.load_module(kernel_path)
         assert isinstance(mod, ctypes.c_void_p)
@@ -976,6 +977,7 @@ def export_gpu_tape(
             d_tape = ctypes.c_uint64(0)
             d_thresh = ctypes.c_uint64(0)
             d_metrics = ctypes.c_uint64(0)
+            d_gmem = ctypes.c_uint64(0)
             try:
                 d_sig = ctx.alloc_u32(d_sig_count)
                 d_fail = ctx.alloc_u32(fail_u32_count)
@@ -1020,7 +1022,7 @@ def export_gpu_tape(
                 a8 = ctypes.c_uint64(d_tape.value)  # %tape_out
                 a9 = ctypes.c_uint64(d_thresh.value)
                 a10 = ctypes.c_uint64(d_metrics.value)  # %metric_counts
-                arg_ptrs = (
+                arg_list = [
                     ctypes.addressof(a0),
                     ctypes.addressof(a1),
                     ctypes.addressof(a2),
@@ -1032,7 +1034,21 @@ def export_gpu_tape(
                     ctypes.addressof(a8),
                     ctypes.addressof(a9),
                     ctypes.addressof(a10),
-                )
+                ]
+                if gmem_mem_bytes_per_inst > 0:
+                    total_gmem_bytes = block_size * gmem_mem_bytes_per_inst
+                    check_vram_budget(
+                        ctx,
+                        total_gmem_bytes,
+                        bytes_per_inst=gmem_mem_bytes_per_inst,
+                        instances=1,
+                        block_size=block_size,
+                    )
+                    d_gmem = ctx.alloc_bytes(total_gmem_bytes)
+                    ctx.zero_bytes(d_gmem, total_gmem_bytes)
+                    a11 = ctypes.c_uint64(d_gmem.value)
+                    arg_list.append(ctypes.addressof(a11))
+                arg_ptrs = tuple(arg_list)
                 # Single workgroup launch!
                 ctx.launch_and_time(fn, 1, block_size, arg_ptrs)
 
@@ -1055,7 +1071,7 @@ def export_gpu_tape(
                     )
                     effective_active_cycles = None
             finally:
-                for buf in (d_metrics, d_thresh, d_tape, d_cov, d_fail, d_sig):
+                for buf in (d_gmem, d_metrics, d_thresh, d_tape, d_cov, d_fail, d_sig):
                     if buf.value:
                         try:
                             ctx.free(buf)

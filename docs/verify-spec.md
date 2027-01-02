@@ -188,8 +188,8 @@ int32_t <name>_step (void *ctx, const void *dut_in, const void *dut_out);
 | :--- | :---: | :---: | :---: | :---: |
 | `@bfm` / `@sequencer` / external `ActorModel` | **Yes** | Rejected (`auto`→`word`) | Rejected | **Yes** (`<=64b`) |
 | `@ref_model` / `RefModel` (`same_cycle`/`fixed`) | **Yes** | Rejected (`auto`→`word`) | Yes (Leader) | **Yes** (`<=64b`) |
-| `compare(align="ordered")` (`depth<=16`) | **Yes** | Rejected | Yes | Rejected (`RTLJ_CPU_UNSUPPORTED_FEATURE`) |
-| `StreamDriver` / `ReadyDriver` | **Yes** | Rejected | Yes | Rejected (`RTLJ_CPU_UNSUPPORTED_FEATURE`) |
+| `compare(align="ordered")` (`depth<=16`) | **Yes** | Rejected | Yes | **Yes** (`<=64b`) |
+| `StreamDriver` / `ReadyDriver` | **Yes** | Rejected | Yes | **Yes** |
 | `InputConstraint` / `mid_reset_prob > 0` | **Yes** | Rejected | Rejected | **Yes** |
 | `random_init=True` | **Yes** | **Yes** | Rejected | **Yes** |
 | Assertions/Coverage `prev()` & `>1b` | **Yes** | 1-bit no `prev()` | **Yes** | **Yes** (`<=64b`) |

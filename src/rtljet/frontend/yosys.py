@@ -46,6 +46,14 @@ _YOSYS_SYNTAX_ERR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Broader native-Yosys failure patterns eligible for a one-shot `frontend="auto"` retry via `slang`:
+# includes syntax/parser errors and `$readmemh`/`$readmemb` open failures on un-elaborated default params.
+_YOSYS_AUTO_FALLBACK_ERR_RE = re.compile(
+    r"(?:syntax error|unexpected\s+TOK_|parser error|unexpected\s+token|ERROR:\s*Parser"
+    r"|(?:Can\s*not|Cannot|Failed\s+to)\s+open\s+file\b[^\n]*\$readmem[hb])",
+    re.IGNORECASE,
+)
+
 _ABI_ERR_RE = re.compile(
     r"(?:undefined symbol|symbol lookup error|\bABI\b|version mismatch|incompatible\s+yosys)",
     re.IGNORECASE,
@@ -1035,6 +1043,54 @@ def _source_context_has_sv2012_construct(sources: Sequence[Path], stderr_text: s
 # Core Unified Tcl Synthesis Driver (synthesize_design & synthesize_to_json)
 # ---------------------------------------------------------------------------
 
+# Threshold (in total storage bits) below which unsupported `$mem_v2` cells
+# (multi-write-port, width > 32, or async-read, with zero/x INIT) are selectively
+# lowered to DFFs via `memory_map` in word mode.
+_SMALL_UNSUPPORTED_MEM_MAX_BITS = 1024
+
+
+def _build_selective_small_mem_map_tcl(memlist_path: Path, memdump_path: Path) -> list[str]:
+    """Emit Tcl lines that selectively `memory_map` tiny unsupported `$mem_v2` arrays to DFFs."""
+    ml = _tcl_word(_tcl_path(memlist_path))
+    md = _tcl_word(_tcl_path(memdump_path))
+    return [
+        f"yosys tee -q -o {ml} select -list {{t:$mem_v2}}",
+        f"if {{[file exists {ml}]}} {{",
+        f"  set _rtljet_mfp [open {ml} r]",
+        "  set _rtljet_mcells [split [string trim [read $_rtljet_mfp]] \"\\n\"]",
+        "  close $_rtljet_mfp",
+        "  foreach _rtljet_mc $_rtljet_mcells {",
+        "    set _rtljet_mc [string trim $_rtljet_mc]",
+        "    if {$_rtljet_mc eq \"\"} { continue }",
+        "    if {[regexp {\\s} $_rtljet_mc]} { continue }",
+        f"    yosys tee -q -o {md} dump $_rtljet_mc",
+        f"    if {{![file exists {md}]}} {{ continue }}",
+        f"    set _rtljet_dfp [open {md} r]",
+        "    set _rtljet_dtxt [read $_rtljet_dfp]",
+        "    close $_rtljet_dfp",
+        "    set _w 0; set _s 0; set _wr 0; set _rd 0; set _rde \"\"; set _ini \"\"",
+        "    foreach _ln [split $_rtljet_dtxt \"\\n\"] {",
+        "      if {[regexp {^\\s*parameter\\s+\\\\WIDTH\\s+(\\d+)} $_ln -> _v]} { set _w $_v }",
+        "      if {[regexp {^\\s*parameter\\s+\\\\SIZE\\s+(\\d+)} $_ln -> _v]} { set _s $_v }",
+        "      if {[regexp {^\\s*parameter\\s+\\\\WR_PORTS\\s+(\\d+)} $_ln -> _v]} { set _wr $_v }",
+        "      if {[regexp {^\\s*parameter\\s+\\\\RD_PORTS\\s+(\\d+)} $_ln -> _v]} { set _rd $_v }",
+        "      if {[regexp {^\\s*parameter\\s+\\\\RD_CLK_ENABLE\\s+(\\S+)} $_ln -> _v]} { set _rde $_v }",
+        "      if {[regexp {^\\s*parameter\\s+\\\\INIT\\s+(\\S+)} $_ln -> _v]} { set _ini $_v }",
+        "    }",
+        "    set _ini_bits $_ini",
+        "    if {[regexp {'(.*)$} $_ini -> _b]} { set _ini_bits $_b }",
+        "    set _rde_bits $_rde",
+        "    if {[regexp {'(.*)$} $_rde -> _b]} { set _rde_bits $_b }",
+        "    set _nz_init [expr {[string first \"1\" $_ini_bits] >= 0}]",
+        "    set _async_rd [expr {$_rd > 0 && [string first \"0\" $_rde_bits] >= 0}]",
+        f"    if {{$_s > 0 && $_w > 0 && ($_s * $_w) <= {_SMALL_UNSUPPORTED_MEM_MAX_BITS} && !$_nz_init && ($_wr > 1 || $_w > 32 || $_async_rd)}} {{",
+        "      yosys memory_map $_rtljet_mc",
+        "    }",
+        "  }",
+        "}",
+    ]
+
+
 def _build_pass_lines(
     *,
     top: str,
@@ -1042,6 +1098,8 @@ def _build_pass_lines(
     frontend: str,
     delete_print: bool,
     staging_json: Path,
+    staging_memlist: Path | None = None,
+    staging_memdump: Path | None = None,
 ) -> list[str]:
     lines = [
         f"yosys hierarchy -check -top {_tcl_word(top)}",
@@ -1076,8 +1134,10 @@ def _build_pass_lines(
             "yosys share",
             "yosys memory -nomap",
             "yosys memory_map -rom-only",
-            "yosys opt -fast",
         ])
+        if staging_memlist is not None and staging_memdump is not None:
+            lines.extend(_build_selective_small_mem_map_tcl(staging_memlist, staging_memdump))
+        lines.append("yosys opt -fast")
         if delete_print:
             lines.append(f"yosys delete {_tcl_word('t:$print')}")
         lines.extend([
@@ -1199,6 +1259,8 @@ def synthesize_design(
     staging_tcl = target_dir / f".staging_{nonce}.tcl"
     staging_mk = target_dir / f".staging_{nonce}.mk"
     staging_log = target_dir / f".staging_{nonce}.log"
+    staging_memlist = target_dir / f".staging_{nonce}.memlist"
+    staging_memdump = target_dir / f".staging_{nonce}.memdump"
 
     user_def_keys = {_define_key(d) for d in validated_defines}
     formal_eff = False
@@ -1272,6 +1334,8 @@ def synthesize_design(
                 frontend=frontend,
                 delete_print=delete_print,
                 staging_json=staging_json,
+                staging_memlist=staging_memlist,
+                staging_memdump=staging_memdump,
             )
         )
         staging_tcl.write_text("\n".join(tcl_lines) + "\n", encoding="utf-8")
@@ -1284,7 +1348,7 @@ def synthesize_design(
             if (
                 requested_frontend == "auto"
                 and frontend == "yosys"
-                and _YOSYS_SYNTAX_ERR_RE.search(err_text)
+                and _YOSYS_AUTO_FALLBACK_ERR_RE.search(err_text)
             ):
                 slang_probe = discover_yosys_slang(yosys_bin=exe, deadline=deadline)
                 if slang_probe.available:
@@ -1437,7 +1501,7 @@ def synthesize_design(
             recipe=recipe,
         )
     finally:
-        for tmp_f in (staging_json, staging_tcl, staging_mk, staging_log):
+        for tmp_f in (staging_json, staging_tcl, staging_mk, staging_log, staging_memlist, staging_memdump):
             tmp_f.unlink(missing_ok=True)
 
 

@@ -38,8 +38,7 @@ def main() -> int:
         )
         print(
             f"[no-gpu] Verified SV filelist via inspect_design(top={rep.module!r}); "
-            "skipping GPU execution (drive_stream + align='ordered' currently requires "
-            "an NVIDIA GPU; see examples 01/03/04 for CPU-only runnable demos)."
+            "skipping GPU execution (re-run with `--backend cpu` to verify on CPU)."
         )
         return 0
 

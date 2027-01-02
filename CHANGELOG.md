@@ -5,6 +5,18 @@ All notable changes to `rtljet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2027-01-02
+
+### Added
+- **Compact Narrow-RAM Sizing & Coalesced Global Memory Fallback**: `$mem_v2` arrays now store `WIDTH <= 8` as `i8`, `WIDTH <= 16` as `i16`, and `WIDTH <= 32` as `i32`, keeping arrays within the 48 KiB static CUDA SMEM budget in shared memory with zero regression while automatically spilling larger memories to a block-tiled, coalesced SoA global memory scratch buffer (`CudaScratchPool` + VRAM budget guard + deterministic zero-init across repeated runs and `.tape v2` repro). Unlocks large open-source IP such as `openwifi` `dot11_tx` / `ifftmain` / `axi_fifo_bram` and `serv_rf_top` on GPU with Verilator 0-Diff parity.
+- **L2-Aware Auto Wave Chunking & GMEM Enable-Gated Short-Circuit**: Automatically partitions spilled-GMEM GPU launches in `run_batch` and `Bench.run` into balanced L2-resident waves to prevent L2 cache thrashing at high instance counts, and short-circuits dead global memory loads when `RD_EN == 0`, `RD_SRST == 1`, or out-of-bounds.
+- **CPU Backend Streaming & Ordered Alignment**: Added `backend="cpu"` (Verilator) support for `tb.drive_stream()` (`StreamDriverIR`) and `tb.compare(..., align="ordered")` with bit-exact GPU/CPU 0-Diff parity, enabling `examples/02_crc64_stream` and streaming testbenches to run end-to-end without a GPU.
+- **Small-Array Selective `memory_map`**: Selectively lowers tiny (`<= 1024 bit`, zero/x-init) multi-write-port, wide (`>32b`), or async-read `$mem_v2` register arrays to DFFs in `word` mode, immediately unblocking real-world IP caches and crossbars (`ibex_rf_fpga`, `ibex_icache`, `wb2axip/axilxbar`, `wb2axip/wbm2axisp`).
+
+### Fixed
+- **`rtljet inspect` & `frontend="auto"` Polish**: Stopped flagging legal internal synchronous `SRST` / `$mem_v2 RD_SRST` nets as internal-reset errors, added vacuous 0-cell netlist warnings, emitted structured JSON error payloads on `rtljet inspect --json` synthesis failures, surfaced `estimated_gmem_mem_bytes_per_inst`, and broadened `frontend="auto"` fallback to retry `read_slang` on native Yosys `$readmemh`/`$readmemb` default-parameter open failures.
+- **Verilator 5.x Compatibility**: Automatically pass `-Wno-USEBEFOREDECL` on Verilator 5.x so unmodified Verilog-2001 designs (such as `openwifi/dot11_tx.v`) run cleanly in Verilator CPU 0-Diff and `.vcd` witness replay.
+
 ## [0.1.4] - 2027-01-01
 
 ### Added

@@ -14,7 +14,7 @@ from typing import Sequence
 from rtljet import __version__
 from rtljet.compiler import InputConstraint, compile_design
 from rtljet.frontend.inspect import inspect_design
-from rtljet.frontend.yosys import discover_yosys_slang, find_yosys, get_yosys_version
+from rtljet.frontend.yosys import FrontendSynthesisError, discover_yosys_slang, find_yosys, get_yosys_version
 from rtljet.project import (
     DEFAULT_BENCHMARK_SUITE_CASES,
     DEFAULT_TEMPLATE_NAME,
@@ -201,22 +201,43 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         rst_low = False
     clock_aliases = _parse_aliases_arg(args.clock_alias, "--clock-alias")
     reset_aliases = _parse_aliases_arg(args.reset_alias, "--reset-alias")
-    rep = inspect_design(
-        args.sources,
-        top=args.top,
-        include_dirs=args.include_dir,
-        defines=args.define,
-        ordered_filelists=args.ordered_filelists,
-        frontend=args.frontend,
-        synthesis_define=not args.no_synthesis_define,
-        ignore_assertions=args.ignore_assertions,
-        clock_port=args.clock,
-        clock_aliases=clock_aliases,
-        reset_port=args.reset,
-        reset_aliases=reset_aliases,
-        reset_active_low=rst_low,
-        block_size=args.block_size,
-    )
+    try:
+        rep = inspect_design(
+            args.sources,
+            top=args.top,
+            include_dirs=args.include_dir,
+            defines=args.define,
+            ordered_filelists=args.ordered_filelists,
+            frontend=args.frontend,
+            synthesis_define=not args.no_synthesis_define,
+            ignore_assertions=args.ignore_assertions,
+            clock_port=args.clock,
+            clock_aliases=clock_aliases,
+            reset_port=args.reset,
+            reset_aliases=reset_aliases,
+            reset_active_low=rst_low,
+            block_size=args.block_size,
+        )
+    except (FrontendSynthesisError, FileNotFoundError) as exc:
+        if args.json:
+            err_code = exc.code if isinstance(exc, FrontendSynthesisError) else "RTLJ_INSPECT_ERROR"
+            fe_used = exc.frontend_used if isinstance(exc, FrontendSynthesisError) else args.frontend
+            hint = exc.hint if isinstance(exc, FrontendSynthesisError) else None
+            payload = {
+                "module": args.top,
+                "simulatable": False,
+                "error_code": err_code,
+                "error": str(exc),
+                "frontend_used": fe_used,
+                "hint": hint,
+                "issues": [str(exc)],
+                "warnings": [],
+                "hints": [hint] if hint else [],
+            }
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(rep.to_dict(), indent=2))
     else:
@@ -361,9 +382,11 @@ def _cmd_compile(args: argparse.Namespace) -> int:
             f"cut_words={st['cut_words']} shmem={st['shmem_bytes']} B block={st['block_size']}"
         )
     else:
+        gmem_b = int(st.get("gmem_mem_bytes_per_inst", 0))
+        gmem_s = f" gmem={gmem_b} B/inst" if gmem_b > 0 else ""
         print(
             f"  backend: word-level | pack_words={st['pack_words']} "
-            f"(uniform={st['uniform_pack_words']}) shmem={st['shmem_bytes']} B"
+            f"(uniform={st['uniform_pack_words']}) shmem={st['shmem_bytes']} B{gmem_s}"
         )
     print(
         f"  clock={st['clock_port']} reset={st['reset_port']} "

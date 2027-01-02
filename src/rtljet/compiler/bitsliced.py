@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from rtljet.compiler.prng import MAX_BS_IN_BANKS, bs_input_triple, emit_philox_llvm_helper
 from rtljet.compiler.stimulus import RAND_INIT_C0
@@ -31,6 +31,8 @@ class EmitResult:
     reset_active_low: bool
     clock_aliases: dict[str, str] = field(default_factory=dict)
     reset_aliases: dict[str, str] = field(default_factory=dict)
+    gmem_mem_bytes_per_inst: int = 0
+    mem_placements: tuple[dict[str, Any], ...] = ()
 
 
 def _parse_bs_dff_kind(cell_type: str) -> tuple[bool, bool, bool, bool, int]:
