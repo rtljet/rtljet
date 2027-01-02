@@ -868,6 +868,8 @@ class VerificationIR:
     mid_reset_prob: float = 0.0
     random_init: bool = False
     default_undriven: Literal["random", "zero"] = "random"
+    enable_line_coverage: bool = field(default=False, repr=False)
+    clocks: tuple[tuple[str, int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if isinstance(self.reset_cycles, bool) or not (0 <= self.reset_cycles <= 0x7FFFFFFF):
@@ -918,13 +920,15 @@ class VerificationIR:
         )
 
     def is_bitsliced_compatible(self, netlist: object | None = None) -> bool:
-        if self.actors:
+        if self.actors or self.enable_line_coverage or self.clocks:
             return False
         bs_reqs = requested_features(
             random_init=self.random_init,
             input_constraints=bool(self.input_constraints),
             mid_reset_prob=self.mid_reset_prob,
             actors=bool(self.actors),
+            line_coverage=self.enable_line_coverage,
+            multi_clock=bool(self.clocks),
         )
         if (
             self.has_ref_model

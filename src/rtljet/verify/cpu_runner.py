@@ -30,6 +30,7 @@ from rtljet.compiler.stimulus import (
 )
 from rtljet.frontend.filelist import (
     compute_logical_dep_name,
+    discover_readmem_deps,
     extract_verilator_prebuild_deps,
     resolve_design_inputs,
     validate_cpp_identifier,
@@ -55,6 +56,7 @@ from rtljet.repro.verilator import (
     derive_verilator_flags,
     effective_verilator_include_dirs,
     emit_random_init_verilator_lines,
+    emit_verilator_clock_lines,
     emit_verilator_obs_sig_lines,
     resolve_injectable_unreset_dffs,
     resolve_repro_overrides,
@@ -619,6 +621,10 @@ def validate_cpu_support_matrix(
             "RTLJ_CPU_UNSUPPORTED_FEATURE: backend='cpu' requires original Verilog/SV source files "
             "(JSON netlists cannot be compiled by Verilator)."
         )
+    if vir.clocks and getattr(bench, "mode", "auto") in ("bitsliced", "warp-kway"):
+        from rtljet.compiler.capabilities import validate_backend_features
+
+        validate_backend_features(bench.mode, ("multi_clock",))
     if getattr(bench, "mode", "auto") not in ("auto", "word"):
         raise ValueError(
             f"RTLJ_CPU_UNSUPPORTED_FEATURE: backend='cpu' does not support mode={bench.mode!r}; "
@@ -1223,16 +1229,16 @@ def _generate_cpu_bench_cpp(
         when_c = _emit_expr_cpp(cmp_ir.when, port_widths=port_widths, port_signed=port_signed) if cmp_ir.when is not None else "1ULL"
 
         cmp_step_lines.append("      {")
-        cmp_step_lines.append(f"        bool _step_c = is_active && (({step_c}) != 0ULL);")
-        cmp_step_lines.append(f"        bool _emit_c = is_active && (({emit_c}) != 0ULL);")
-        cmp_step_lines.append(f"        bool _when_c = is_active && (({when_c}) != 0ULL);")
+        cmp_step_lines.append("        bool _cmp_active = !eff_reset;")
+        cmp_step_lines.append(f"        bool _step_c = _cmp_active && (({step_c}) != 0ULL);")
+        cmp_step_lines.append(f"        bool _emit_c = _cmp_active && (({emit_c}) != 0ULL);")
+        cmp_step_lines.append(f"        bool _when_c = _cmp_active && (({when_c}) != 0ULL);")
         cmp_step_lines.append(f"        uint64_t _rm_in[{n_in}] = {{}}; uint64_t _rm_out[{n_out}] = {{}};")
         if rm.state_bytes > 0:
-            cmp_step_lines.append("        if (!is_active) {")
+            cmp_step_lines.append("        if (eff_reset) {")
+            cmp_step_lines.append(f"          std::memset(rm_st_{ci}, 0, {rm.state_bytes});")
             if rst_sym is not None:
                 cmp_step_lines.append(f"          {rst_sym}(rm_st_{ci});")
-            else:
-                cmp_step_lines.append(f"          std::memset(rm_st_{ci}, 0, {rm.state_bytes});")
             cmp_step_lines.append("        } else if (_step_c) {")
         else:
             cmp_step_lines.append("        if (_step_c) {")
@@ -1294,12 +1300,12 @@ def _generate_cpu_bench_cpp(
             cmp_step_lines.append("        }")
             # Advance shift register
             for s in range(lat - 1, 0, -1):
-                cmp_step_lines.append(f"        cmp_srv_{ci}[{s}] = is_active && cmp_srv_{ci}[{s - 1}];")
+                cmp_step_lines.append(f"        cmp_srv_{ci}[{s}] = _cmp_active && cmp_srv_{ci}[{s - 1}];")
                 for oi in range(n_out):
-                    cmp_step_lines.append(f"        cmp_srd_{ci}[{s}][{oi}] = is_active ? cmp_srd_{ci}[{s - 1}][{oi}] : 0ULL;")
+                    cmp_step_lines.append(f"        cmp_srd_{ci}[{s}][{oi}] = _cmp_active ? cmp_srd_{ci}[{s - 1}][{oi}] : 0ULL;")
             cmp_step_lines.append(f"        cmp_srv_{ci}[0] = _emit_c;")
             for oi in range(n_out):
-                cmp_step_lines.append(f"        cmp_srd_{ci}[0][{oi}] = is_active ? _rm_out[{oi}] : 0ULL;")
+                cmp_step_lines.append(f"        cmp_srd_{ci}[0][{oi}] = _cmp_active ? _rm_out[{oi}] : 0ULL;")
         else:
             # Ordered bounded ring buffer (exact mirror of word_adapter.py::_emit_compare_align)
             depth = cmp_ir.depth
@@ -1361,7 +1367,7 @@ def _generate_cpu_bench_cpp(
             cmp_step_lines.append(f"          latch_inst_fail(inst_fail, active_cyc, {cid}u, 1u, _al, _el);")
             cmp_step_lines.append("        }")
             if cmp_ir.max_latency is not None:
-                cmp_step_lines.append(f"        if (is_active && !_do_pop && (q_cnt_{ci} != 0u)) {{")
+                cmp_step_lines.append(f"        if (_cmp_active && !_do_pop && (q_cnt_{ci} != 0u)) {{")
                 cmp_step_lines.append("          uint32_t _age = active_cyc - _head_cyc;")
                 cmp_step_lines.append(f"          if (_age > {cmp_ir.max_latency}u) {{")
                 cmp_step_lines.append("            uint32_t _al[MAX_FAIL_LIMBS] = {}; uint32_t _el[MAX_FAIL_LIMBS] = {};")
@@ -1371,7 +1377,7 @@ def _generate_cpu_bench_cpp(
                 cmp_step_lines.append("        }")
             cmp_step_lines.append("        bool _real_push = _do_push && !_overflow && !_bypass;")
             cmp_step_lines.append("        bool _real_pop = _valid_pop && !_bypass;")
-            cmp_step_lines.append("        if (!is_active) {")
+            cmp_step_lines.append("        if (!_cmp_active) {")
             cmp_step_lines.append(f"          q_head_{ci} = 0u; q_tail_{ci} = 0u; q_cnt_{ci} = 0u;")
             cmp_step_lines.append(f"          std::memset(q_cyc_{ci}, 0, sizeof(q_cyc_{ci}));")
             cmp_step_lines.append(f"          std::memset(q_data_{ci}, 0, sizeof(q_data_{ci}));")
@@ -1459,9 +1465,14 @@ def _generate_cpu_bench_cpp(
                 tape_rec_lines.append(f"        tape_buf[size_t(cyc) * {adapter_meta.tape_words_per_cycle} + {t_off + li}] = uint32_t(dut->{pname}[{li}]) & 0x{m:x}u;")
         t_off += limbs
 
-    all_clks = all_clock_ports_from_manifest(plan.clock_port, dict(plan.clock_aliases))
-    clk_lo = "\n".join(f"      dut->{c} = 0;" for c in all_clks)
-    clk_hi = "\n".join(f"      dut->{c} = 1;" for c in all_clks)
+    all_clks = all_clock_ports_from_manifest(plan.clock_port, dict(plan.clock_aliases), plan.clocks)
+    clk_lo, clk_hi, clk_post_lo = emit_verilator_clock_lines(
+        all_clks,
+        clocks={k: (d, ph) for k, d, ph in plan.clocks} if plan.clocks else None,
+        clock_aliases=dict(plan.clock_aliases),
+        indent="      ",
+        eval_indent="        ",
+    )
     mr_thresh = min(0xFFFFFFFF, max(1, int(round(vir.mid_reset_prob * 4294967296.0)))) if vir.mid_reset_prob > 0.0 else 0
 
     trace_hdr = ""
@@ -1519,6 +1530,61 @@ def _generate_cpu_bench_cpp(
         trace_close = "      if (trace) { trace->close(); delete trace; }"
 
     r06_hdr = f'#include "V{top}___024root.h"' if public_unreset else ""
+    cov_enabled = bool(vir.enable_line_coverage)
+    cov_hdr = '#include <string>\n#include "verilated_cov.h"\n' if cov_enabled else ""
+    cov_argv_cpp = (
+        '  const char* cov_dat_path = (argc >= 12 && !is_empty_arg(argv[11])) ? argv[11] : "";\n'
+        "  const bool want_cov = (cov_dat_path[0] != '\\0');\n"
+        "  if (want_cov) {\n"
+        '    if (std::FILE* cf = std::fopen(cov_dat_path, "wb")) { std::fclose(cf); }\n'
+        "  }\n"
+        if cov_enabled
+        else ""
+    )
+    allow_mt_expr = (
+        "(!want_tape) && (!want_cov) && (wave_path[0] == '\\0') && (inst_count > 1u)"
+        if cov_enabled
+        else "(!want_tape) && (wave_path[0] == '\\0') && (inst_count > 1u)"
+    )
+    cov_ctx_init_cpp = (
+        "      if (want_cov && !trace_ctx_guard) {\n"
+        "        trace_ctx_guard = std::make_unique<VerilatedContext>();\n"
+        "        trace_ctx_guard->threads(1);\n"
+        "        trace_ctx_guard->quiet(true);\n"
+        "        trace_ctx_guard->commandArgs(argc, argv);\n"
+        "        inst_ctxp = trace_ctx_guard.get();\n"
+        "        Verilated::threadContextp(inst_ctxp);\n"
+        "      }\n"
+        if cov_enabled
+        else ""
+    )
+    cov_zero_cpp = (
+        "        if (want_cov && RESET_CYCLES > 0u && cyc == RESET_CYCLES) {\n"
+        "          inst_ctxp->coveragep()->zero();\n"
+        "        }\n"
+        if cov_enabled
+        else ""
+    )
+    cov_write_cpp = (
+        "      if (want_cov) {\n"
+        '        std::string inst_cov_tmp = std::string(cov_dat_path) + ".inst_" + std::to_string(li) + ".tmp";\n'
+        "        inst_ctxp->coveragep()->write(inst_cov_tmp.c_str());\n"
+        '        std::FILE* fin = std::fopen(inst_cov_tmp.c_str(), "rb");\n'
+        '        std::FILE* fout = std::fopen(cov_dat_path, "ab");\n'
+        "        if (fin && fout) {\n"
+        "          char buf[4096];\n"
+        "          size_t nr = 0;\n"
+        "          while ((nr = std::fread(buf, 1, sizeof(buf), fin)) > 0) {\n"
+        "            std::fwrite(buf, 1, nr, fout);\n"
+        "          }\n"
+        "        }\n"
+        "        if (fin) std::fclose(fin);\n"
+        "        if (fout) std::fclose(fout);\n"
+        "        std::remove(inst_cov_tmp.c_str());\n"
+        "      }\n"
+        if cov_enabled
+        else ""
+    )
     return f"""// RTLJet CPU Bench Harness (default_undriven={vir.default_undriven})
 #include <atomic>
 #include <chrono>
@@ -1532,7 +1598,7 @@ def _generate_cpu_bench_cpp(
 #include "V{top}.h"
 {r06_hdr}
 #include "verilated.h"
-{trace_hdr}
+{cov_hdr}{trace_hdr}
 
 {PHILOX_CPP_HELPER}
 {SIG_MIX_CPP_HELPER}
@@ -1614,7 +1680,7 @@ int main(int argc, char** argv) {{
   const char* tape_bin_path = (argc >= 9 && !is_empty_arg(argv[8])) ? argv[8] : "";
   const uint32_t req_threads = (argc >= 10) ? static_cast<uint32_t>(std::strtoul(argv[9], nullptr, 10)) : 1u;
   const char* rt_params_path = (argc >= 11 && !is_empty_arg(argv[10])) ? argv[10] : "";
-  std::vector<uint32_t> rt_params({max(1, adapter_meta.total_runtime_params_u32)}u, 0u);
+{cov_argv_cpp}  std::vector<uint32_t> rt_params({max(1, adapter_meta.total_runtime_params_u32)}u, 0u);
   if (rt_params_path[0] != '\\0' && {adapter_meta.total_runtime_params_u32}u > 0u) {{
     std::FILE* rf = std::fopen(rt_params_path, "rb");
     if (!rf) {{
@@ -1638,7 +1704,7 @@ int main(int argc, char** argv) {{
     tape_buf.assign(static_cast<size_t>(total_cyc) * TAPE_WPC, 0u);
   }}
 
-  const bool allow_mt = (!want_tape) && (wave_path[0] == '\\0') && (inst_count > 1u);
+  const bool allow_mt = {allow_mt_expr};
   uint32_t eff_threads = (allow_mt && req_threads > 1u)
                              ? ((req_threads < inst_count) ? req_threads : inst_count)
                              : 1u;
@@ -1669,11 +1735,11 @@ int main(int argc, char** argv) {{
       std::unique_ptr<VerilatedContext> trace_ctx_guard;
       VerilatedContext* inst_ctxp = vl_ctxp;
 {trace_ctx_init}
-      inst_ctxp->gotFinish(false);
+{cov_ctx_init_cpp}      inst_ctxp->gotFinish(false);
       inst_ctxp->time(0);
       V{top}* dut = new V{top}(inst_ctxp);
 {chr(10).join(r06_lines)}
-{trace_decl}
+{(chr(10).join([*(f"      dut->{c} = 0;" for c in all_clks), *(f"      dut->{r} = 1;" for r in all_rsts), "      dut->eval();"]) + chr(10)) if (plan.reset_active_low and all_rsts) else ""}{trace_decl}
 {trace_open}
 {chr(10).join(prev_decl_lines)}
 {chr(10).join(drv_alloc_lines)}
@@ -1698,7 +1764,7 @@ int main(int argc, char** argv) {{
 {chr(10).join(act_drive_lines)}
 {chr(10).join(drv_drive_lines)}
 {chr(10).join(stim_lines)}
-        dut->eval();
+{cov_zero_cpp}        dut->eval();
 
         if (want_tape && inst_id == wave_inst && TAPE_WPC > 0) {{
 {chr(10).join(tape_rec_lines)}
@@ -1720,11 +1786,11 @@ int main(int argc, char** argv) {{
 {trace_dump0}
 {clk_hi}
         dut->eval();
-{trace_dump1}
+{trace_dump1}{clk_post_lo}
         if (lane_frozen) break;
       }}
 {trace_close}
-      delete dut;
+{cov_write_cpp}      delete dut;
       if (trace_ctx_guard) {{
         Verilated::threadContextp(vl_ctxp);
       }}
@@ -1862,6 +1928,10 @@ class CpuCompiledArtifact:
     ff_bits: int
     comb_cells: int
     cache_hit: bool
+    allowed_cov_files: tuple[str, ...] = ()
+    compile_cwd: str = ""
+    readmem_files: tuple[tuple[str, str], ...] = ()
+    clocks: tuple[tuple[str, int, int], ...] = ()
 
 
 def compile_bench_cpu(
@@ -1895,6 +1965,9 @@ def compile_bench_cpu(
     validate_top_identifier(bench.top)
 
     _dl_kw = {"deadline": deadline} if deadline is not None else {}
+    bench_lib_dirs = list(getattr(bench, "lib_dirs", ()))
+    bench_lib_exts = list(getattr(bench, "lib_exts", ()))
+    bench_params = dict(getattr(bench, "params", {}) or {})
     synth_res = synthesize_design(
         bench.sources,
         bench.top,
@@ -1902,6 +1975,9 @@ def compile_bench_cpu(
         mode="word",
         include_dirs=bench.include_dirs,
         defines=bench.defines,
+        lib_dirs=bench_lib_dirs,
+        lib_exts=bench_lib_exts,
+        params=bench_params or None,
         frontend=getattr(bench, "frontend", "yosys"),
         synthesis_define=getattr(bench, "synthesis_define", True),
         ignore_assertions=getattr(bench, "ignore_assertions", False),
@@ -1916,6 +1992,7 @@ def compile_bench_cpu(
     netlist = load_yosys_json(
         word_json,
         top=bench.top,
+        clocks=getattr(bench, "clocks", None) or None,
         clock_aliases=bench.clock_aliases or None,
         reset_aliases=bench.reset_aliases or None,
     )
@@ -1923,6 +2000,7 @@ def compile_bench_cpu(
         rep = inspect_netlist(
             netlist,
             clock_port=bench.clock_port,
+            clocks=getattr(bench, "clocks", None) or None,
             reset_port=bench.reset_port,
             reset_active_low=bench.reset_active_low,
             clock_aliases=bench.clock_aliases or None,
@@ -1987,6 +2065,9 @@ def compile_bench_cpu(
             bench.sources,
             include_dirs=v_incdirs,
             defines=v_eff_defs,
+            lib_dirs=bench_lib_dirs,
+            lib_exts=bench_lib_exts,
+            top=bench.top,
             extra_flags=("--no-assert", *rec_flags),
             verilator_exe=verilator,
             deadline=deadline,
@@ -1997,11 +2078,32 @@ def compile_bench_cpu(
         raise ValueError(
             f"RTLJ_DEP_GRAPH_DIVERGENCE: Verilator pre-build dependency resolution failed for CPU bench '{bench.top}': {exc}"
         ) from exc
+    compile_cwd = Path.cwd().resolve()
+    v_live_readmem = discover_readmem_deps(
+        [dep_p for dep_p, _ in v_live_deps],
+        params=synth_res.recipe.params,
+        defines=v_eff_defs,
+        search_dirs=bench.include_dirs,
+        cwd=compile_cwd,
+        strict=True,
+        top=bench.top,
+    )
+    readmem_provenance: list[tuple[str, str]] = []
+    v_seen = {dep_p.resolve() for dep_p, _ in v_live_deps}
+    for rm_p in v_live_readmem:
+        rm_logical = Path(os.path.normpath(str(rm_p)))
+        if rm_logical.is_file():
+            rm_sha = hashlib.sha256(rm_logical.read_bytes()).hexdigest()
+            readmem_provenance.append((str(rm_logical), rm_sha))
+            rm_res = rm_logical.resolve()
+            if rm_res not in v_seen:
+                v_seen.add(rm_res)
+                v_live_deps.append((rm_logical, rm_sha))
     synth_logical = sorted(
         (str(d["logical_name"]), str(d["sha256"])) for d in synth_res.recipe.resolved_deps
     )
     veril_logical = sorted(
-        (compute_logical_dep_name(dep_p, bench.sources, bench.include_dirs), dep_sha)
+        (compute_logical_dep_name(dep_p, bench.sources, bench.include_dirs, lib_dirs=bench_lib_dirs), dep_sha)
         for dep_p, dep_sha in v_live_deps
     )
     if veril_logical != synth_logical:
@@ -2029,6 +2131,7 @@ def compile_bench_cpu(
             trace_fmt=trace_fmt,
         )
 
+        cpu_extra_flags = ("--no-assert", "--coverage-line") if vir.enable_line_coverage else ("--no-assert",)
         exe_path, cache_hit = _build_cached_verilator_binary(
             verilator_exe=verilator,
             top=bench.top,
@@ -2036,9 +2139,11 @@ def compile_bench_cpu(
             cpp_filename=f"tb_cpu_{bench.top}.cpp",
             sources=bench.sources,
             build_dir=td_p / "vbuild",
-            extra_flags=("--no-assert",),
+            extra_flags=cpu_extra_flags,
             include_dirs=bench.include_dirs,
             defines=bench.defines,
+            lib_dirs=bench_lib_dirs,
+            lib_exts=bench_lib_exts,
             trace_fmt=trace_fmt,
             public_flat_rw=bool(unreset_manifest),
             extra_link_objects=(host_obj,) if host_obj is not None else (),
@@ -2049,6 +2154,18 @@ def compile_bench_cpu(
             recipe_mode="cpu",
             deadline=deadline,
         )
+        # When RTLJET_NO_CACHE=1 (or uncached build), _build_cached_verilator_binary returns
+        # an executable inside td_p which would be deleted on exiting TemporaryDirectory.
+        # Persist it atomically into out_root so CompiledBench.exe_path remains valid.
+        resolved_exe = Path(exe_path).resolve()
+        if resolved_exe.is_relative_to(td_p.resolve()):
+            exe_digest = hashlib.sha256(resolved_exe.read_bytes()).hexdigest()[:16]
+            persisted_exe = out_root / f"V{bench.top}.cpu.{exe_digest}"
+            if not persisted_exe.is_file():
+                stage_exe = out_root / f".V{bench.top}.cpu.{exe_digest}.{os.getpid()}.tmp"
+                shutil.copy2(resolved_exe, stage_exe)
+                os.replace(stage_exe, persisted_exe)
+            exe_path = persisted_exe
 
     checker_payload_specs: dict[int, tuple[bool, bool, int]] = {
         int(m.checker_id): (m.actual_signed, m.expected_signed, m.payload_width)
@@ -2069,6 +2186,7 @@ def compile_bench_cpu(
         "ignore_timing": recipe.ignore_timing,
         "ignore_assertions": recipe.ignore_assertions,
         "single_unit": recipe.single_unit,
+        **({"params": {k: v for k, v in recipe.params}} if recipe.params else {}),
     }
     unreset_fp = _unreset_dffs_fingerprint(manifest_stub)
     artifact_basis = {
@@ -2079,6 +2197,7 @@ def compile_bench_cpu(
         "stimulus_plan": repr(plan),
         "vir_repr": repr(vir),
         "clock_port": clk_name,
+        "clocks": {k: [d, ph] for k, (d, ph) in sorted(netlist.clocks.items())},
         "clock_aliases": dict(netlist.clock_aliases),
         "reset_port": rst_name,
         "reset_aliases": dict(netlist.reset_aliases),
@@ -2098,6 +2217,7 @@ def compile_bench_cpu(
         "recipe_semantics": recipe_semantic_basis,
         "source_content_digests": list(recipe.source_content_digests),
         "resolved_dep_digests": logical_dep_digests,
+        **({"enable_line_coverage": True} if vir.enable_line_coverage else {}),
     }
     exe_hash = hashlib.sha256(
         json.dumps(artifact_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -2111,6 +2231,8 @@ def compile_bench_cpu(
         "frontend_requested": fe_req,
         "sources": [str(p) for p in bench.sources],
         "include_dirs": [str(d) for d in bench.include_dirs],
+        "lib_dirs": [str(d) for d in bench_lib_dirs],
+        "lib_exts": list(bench_lib_exts),
         "filelists": fl_paths,
         "filelist_hashes": fl_hashes,
         "filelist_digest": fl_digest,
@@ -2125,6 +2247,9 @@ def compile_bench_cpu(
         "sources": provenance_block["sources"],
         "source_hashes": pre_hashes,
         "include_dirs": provenance_block["include_dirs"],
+        "lib_dirs": provenance_block["lib_dirs"],
+        "lib_exts": provenance_block["lib_exts"],
+        **({"params": bench_params} if bench_params else {}),
         "filelists": fl_paths,
         "filelist_hashes": fl_hashes,
         "filelist_digest": fl_digest,
@@ -2140,7 +2265,16 @@ def compile_bench_cpu(
     mhash = hashlib.sha256(
         json.dumps(manifest_core, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]
-    manifest_payload = {**manifest_core, "cpu_exe_path": str(exe_path)}
+    manifest_payload = {
+        **manifest_core,
+        "cpu_exe_path": str(exe_path),
+        **({"compile_cwd": str(compile_cwd)} if readmem_provenance else {}),
+        **(
+            {"readmem_provenance": [{"path": p, "sha256": s} for p, s in readmem_provenance]}
+            if readmem_provenance
+            else {}
+        ),
+    }
     manifest_path = out_root / f"{bench.top}.bench.{mhash}.manifest.json"
     need_write_manifest = not manifest_path.exists()
     if not need_write_manifest:
@@ -2168,6 +2302,7 @@ def compile_bench_cpu(
         unreset_dffs_fp=unreset_fp,
         clock_aliases=tuple(sorted(netlist.clock_aliases.items())),
         reset_aliases=tuple(sorted(netlist.reset_aliases.items())),
+        clocks=tuple((k, d, ph) for k, (d, ph) in sorted(netlist.clocks.items())),
         tape_schema=tuple(adapter_meta.tape_schema),
         tape_words_per_cycle=adapter_meta.tape_words_per_cycle,
         checkers_meta=tuple(adapter_meta.checkers),
@@ -2179,6 +2314,13 @@ def compile_bench_cpu(
         ff_bits=int(nl_stats.ff_bits),
         comb_cells=int(nl_stats.comb_cells),
         cache_hit=bool(cache_hit),
+        allowed_cov_files=(
+            tuple(str(p) for p in (*bench.sources, *(Path(dp) for dp in resolved_dep_paths)))
+            if vir.enable_line_coverage
+            else ()
+        ),
+        compile_cwd=str(compile_cwd),
+        readmem_files=tuple(readmem_provenance),
     )
 
 
@@ -2218,6 +2360,20 @@ def execute_compiled_cpu(
                 f"'{wf_path.name}'; compile with Bench.compile(backend='cpu', trace_fmt={req_fmt!r})."
             )
 
+    for rm_path_s, expected_sha in cpu_art.readmem_files:
+        rm_p = Path(rm_path_s)
+        if not rm_p.is_file():
+            raise ValueError(
+                f"RTLJ_READMEM_PROVENANCE_MISMATCH: $readmem data file '{rm_path_s}' "
+                "recorded at CPU compile time is missing."
+            )
+        actual_sha = hashlib.sha256(rm_p.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"RTLJ_READMEM_PROVENANCE_MISMATCH: $readmem data file '{rm_path_s}' "
+                f"changed since CPU compilation (expected {expected_sha[:16]}..., got {actual_sha[:16]}...)."
+            )
+
     flat_rp, by_actor_rp = pack_runtime_params(
         cpu_art.runtime_param_layout,
         runtime_params,
@@ -2247,14 +2403,35 @@ def execute_compiled_cpu(
             rt_bin = td_p / "rt_params.bin"
             rt_bin.write_bytes(struct.pack(f"<{len(flat_rp)}I", *flat_rp))
             run_cmd.append(str(rt_bin))
+        elif vir.enable_line_coverage:
+            run_cmd.append("-")
 
+        cov_dat_path: Path | None = None
+        if vir.enable_line_coverage:
+            cov_dat_path = td_p / "coverage.dat"
+            run_cmd.append(str(cov_dat_path))
+
+        run_cwd = (
+            cpu_art.compile_cwd
+            if cpu_art.readmem_files and cpu_art.compile_cwd and Path(cpu_art.compile_cwd).is_dir()
+            else None
+        )
         t0 = time.perf_counter()
-        proc = subprocess.run(run_cmd, capture_output=True, text=True)
+        proc = subprocess.run(run_cmd, capture_output=True, text=True, cwd=run_cwd)
         wall_elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if proc.returncode != 0:
             raise RuntimeError(f"CPU Verilator runner failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}")
         if proc.stderr:
             sys.stderr.write(proc.stderr)
+
+        line_cov_report = None
+        if cov_dat_path is not None:
+            from rtljet.verify.line_coverage import parse_verilator_coverage_dat
+
+            line_cov_report = parse_verilator_coverage_dat(
+                cov_dat_path,
+                allowed_files=cpu_art.allowed_cov_files,
+            )
 
         data = json.loads(res_json.read_text(encoding="utf-8"))
         raw_sim_ms = data.get("sim_elapsed_ms")
@@ -2292,6 +2469,7 @@ def execute_compiled_cpu(
                 effective_active_cycles=int(data["effective_active_cycles"]),
                 clock_aliases=cpu_art.clock_aliases,
                 reset_aliases=cpu_art.reset_aliases,
+                clocks=cpu_art.clocks,
             )
             write_tape(tape_out, hdr, words)
 
@@ -2450,6 +2628,7 @@ def execute_compiled_cpu(
         comb_cells=cpu_art.comb_cells,
         actor_metrics=actor_metrics,
         runtime_params=by_actor_rp,
+        line_coverage=line_cov_report,
         _vir=vir,
     )
 
@@ -2512,6 +2691,8 @@ def _prepare_relocated_cpu_bench(
     *,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -2525,14 +2706,26 @@ def _prepare_relocated_cpu_bench(
         )
 
     manifest = json.loads(Path(manifest_path).resolve().read_text(encoding="utf-8"))
+    from rtljet.repro.verilator import resolve_manifest_lib_args
+
     eff_sources, eff_incdirs, eff_defines, rtl_prov_ok = resolve_repro_overrides(
         manifest,
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
         label=label,
+    )
+    eff_libdirs, eff_libexts = resolve_manifest_lib_args(
+        manifest,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
+        filelists=filelists,
+        filelists_rel=filelists_rel,
+        ordered_filelists=ordered_filelists,
     )
     if orig_bench is not None:
         cloned = copy.copy(orig_bench)
@@ -2546,6 +2739,8 @@ def _prepare_relocated_cpu_bench(
             top=str(manifest["module"]),
             include_dirs=eff_incdirs,
             defines=list(eff_defines),
+            lib_dirs=eff_libdirs,
+            lib_exts=eff_libexts,
             clock_port=manifest.get("clock_port"),
             clock_aliases=manifest.get("clock_aliases") or None,
             reset_port=manifest.get("reset_port"),
@@ -2563,6 +2758,13 @@ def _prepare_relocated_cpu_bench(
     cloned.sources = eff_sources
     cloned.include_dirs = eff_incdirs
     cloned.defines = list(eff_defines)
+    cloned.lib_dirs = eff_libdirs
+    cloned.lib_exts = eff_libexts
+    raw_m_params = manifest.get("params")
+    if isinstance(raw_m_params, dict) and raw_m_params:
+        cloned.params = {str(k): str(v) for k, v in raw_m_params.items()}
+    elif not hasattr(cloned, "params"):
+        cloned.params = {}
     # Lock relocated bench to the original manifest's frontend_used and recipe semantics
     rec = manifest.get("effective_recipe")
     if isinstance(rec, dict):
@@ -2595,6 +2797,8 @@ def reproduce_cpu_fail(
     tape_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -2616,6 +2820,8 @@ def reproduce_cpu_fail(
         getattr(fail_rec, "manifest_path", None),
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
@@ -2692,6 +2898,8 @@ def reproduce_cpu_witness(
     tape_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -2713,6 +2921,8 @@ def reproduce_cpu_witness(
         getattr(witness, "manifest_path", None),
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,

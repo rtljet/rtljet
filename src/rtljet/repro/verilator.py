@@ -34,8 +34,10 @@ from rtljet.frontend.filelist import (
     resolve_design_inputs,
     validate_cpp_identifier,
     validate_hier_net_identifier,
+    validate_libext_entry,
     validate_top_identifier,
 )
+from rtljet.frontend.netlist import normalize_clocks
 from rtljet.frontend.yosys import EffectiveCompileRecipe
 from rtljet.runtime.runner import run_batch
 from rtljet.toolchain import find_tool
@@ -97,6 +99,7 @@ def derive_verilator_flags(
         ign_timing = effective_recipe.ignore_timing
         ign_assert = effective_recipe.ignore_assertions
         rec_defs = effective_recipe.defines
+        rec_params: tuple[tuple[str, str], ...] = effective_recipe.params
     elif isinstance(effective_recipe, Mapping):
         fe = str(effective_recipe.get("frontend_used", "yosys"))
         sv_std = str(effective_recipe.get("sv_std", "1800-2017" if fe == "slang" else "sv"))
@@ -105,6 +108,12 @@ def derive_verilator_flags(
         ign_timing = bool(effective_recipe.get("ignore_timing", True))
         ign_assert = bool(effective_recipe.get("ignore_assertions", False))
         rec_defs = tuple(str(d) for d in effective_recipe.get("defines", ()))
+        raw_p = effective_recipe.get("params")
+        rec_params = (
+            tuple(sorted((str(k), str(v)) for k, v in raw_p.items()))
+            if isinstance(raw_p, Mapping) and raw_p
+            else ()
+        )
     else:
         raise ValueError(f"Malformed effective_recipe: expected EffectiveCompileRecipe or mapping, got {type(effective_recipe).__name__}")
 
@@ -117,6 +126,8 @@ def derive_verilator_flags(
         flags.append("--assert")
     elif mode == "raw" and ign_assert:
         flags.append("--no-assert")
+    for pk, pv in rec_params:
+        flags.append(f"-G{pk}={pv}")
 
     all_user_keys = {d.split("=", 1)[0].strip() for d in (*rec_defs, *user_defines)}
     extra_defs: list[str] = []
@@ -165,17 +176,58 @@ def effective_verilator_include_dirs(
     return out
 
 
+def resolve_manifest_lib_args(
+    manifest: Mapping[str, Any],
+    *,
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    filelists: Sequence[str | Path] = (),
+    filelists_rel: Sequence[str | Path] = (),
+    ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
+) -> tuple[list[Path], list[str]]:
+    """Extract effective ``(lib_dirs, lib_exts)`` from overrides, filelists, or manifest provenance."""
+    has_fl = bool(filelists or filelists_rel or ordered_filelists)
+    if has_fl:
+        spec = resolve_design_inputs(
+            (),
+            filelists=filelists,
+            filelists_rel=filelists_rel,
+            ordered_filelists=ordered_filelists,
+            lib_dirs=lib_dirs,
+            lib_exts=lib_exts,
+            allow_empty=True,
+        )
+        eff_libs = list(spec.lib_dirs)
+        eff_exts = list(spec.lib_exts)
+    else:
+        if lib_dirs:
+            eff_libs = [Path(d).resolve() for d in lib_dirs]
+        else:
+            prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), Mapping) else {}
+            raw_libs = prov.get("lib_dirs") if "lib_dirs" in prov else manifest.get("lib_dirs", [])
+            eff_libs = [Path(d).resolve() for d in (raw_libs or ())]
+        if lib_exts:
+            eff_exts = [validate_libext_entry(e) for e in lib_exts]
+        else:
+            prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), Mapping) else {}
+            raw_exts = prov.get("lib_exts") if "lib_exts" in prov else manifest.get("lib_exts", [])
+            eff_exts = [validate_libext_entry(str(e)) for e in (raw_exts or ())]
+    return eff_libs, eff_exts
+
+
 def resolve_repro_overrides(
     manifest: Mapping[str, Any],
     *,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
     label: str = "target",
 ) -> tuple[list[Path], list[Path], list[str], bool]:
-    """Resolve optional relocated sources/include_dirs/filelists and verify source/filelist provenance BEFORE Verilator build/cache lookup.
+    """Resolve optional relocated sources/include_dirs/lib_dirs/filelists and verify source/filelist provenance BEFORE Verilator build/cache lookup.
 
     Returns ``(resolved_sources, resolved_include_dirs, resolved_defines, rtl_provenance_verified)``.
     """
@@ -195,10 +247,14 @@ def resolve_repro_overrides(
             ordered_filelists=ordered_filelists,
             include_dirs=include_dirs,
             defines=base_defines if prebuilt_compat else (),
+            lib_dirs=lib_dirs,
+            lib_exts=lib_exts,
             allow_empty=False,
         )
         eff_sources = list(spec.sources)
         eff_incdirs = list(spec.include_dirs)
+        eff_libdirs = list(spec.lib_dirs)
+        eff_libexts = list(spec.lib_exts)
         if not has_inc_override and prebuilt_compat:
             prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), Mapping) else {}
             raw_incs = prov.get("include_dirs") if "include_dirs" in prov else manifest.get("include_dirs", [])
@@ -219,6 +275,9 @@ def resolve_repro_overrides(
             prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), Mapping) else {}
             raw_incs = prov.get("include_dirs") if "include_dirs" in prov else manifest.get("include_dirs", [])
             eff_incdirs = [Path(d).resolve() for d in (raw_incs or ())]
+        eff_libdirs, eff_libexts = resolve_manifest_lib_args(
+            manifest, lib_dirs=lib_dirs, lib_exts=lib_exts
+        )
         eff_defines = base_defines
         eff_fl_paths = None
 
@@ -233,6 +292,8 @@ def resolve_repro_overrides(
         eff_sources,
         label=label,
         include_dirs=eff_incdirs,
+        lib_dirs=eff_libdirs,
+        lib_exts=eff_libexts,
         filelists=eff_fl_paths,
     )
     return [Path(s).resolve() for s in eff_sources], [Path(d).resolve() for d in eff_incdirs], eff_defines, rtl_prov_ok
@@ -532,16 +593,51 @@ def normalize_reset_aliases(raw: Any) -> dict[str, str]:
 def all_clock_ports_from_manifest(
     clock_port: str | None,
     clock_aliases: Mapping[str, str] | None,
+    clocks: Mapping[str, Any] | Sequence[tuple[str, int, int]] | None = None,
 ) -> list[str]:
-    """Return ordered clock port names to toggle together: primary clock_port followed by sorted aliases."""
+    """Return ordered clock port names: declared multi-clocks, primary clock_port, and sorted aliases."""
     clks: list[str] = []
-    if clock_port:
+    norm_clocks = normalize_clocks(clocks)
+    for cname in norm_clocks:
+        if cname not in clks:
+            clks.append(cname)
+    if clock_port and clock_port not in clks:
         clks.append(clock_port)
     if clock_aliases:
         for alias in sorted(clock_aliases.keys()):
             if alias not in clks:
                 clks.append(alias)
     return clks
+
+
+def emit_verilator_clock_lines(
+    all_clks: Sequence[str],
+    *,
+    clocks: Mapping[str, tuple[int, int]] | None = None,
+    clock_aliases: Mapping[str, str] | None = None,
+    indent: str = "      ",
+    eval_indent: str = "    ",
+) -> tuple[str, str, str]:
+    """Return ``(clk_lo, clk_hi, clk_post_lo)`` C++ statements for single- or multi-clock toggling."""
+    clk_lo = "\n".join(f"{indent}dut->{c} = 0;" for c in all_clks)
+    norm_clocks = normalize_clocks(clocks)
+    if not norm_clocks:
+        clk_hi = "\n".join(f"{indent}dut->{c} = 1;" for c in all_clks)
+        return clk_lo, clk_hi, ""
+    aliases = clock_aliases or {}
+    hi_lines: list[str] = []
+    for c in all_clks:
+        spec = norm_clocks.get(c)
+        if spec is None and c in aliases:
+            spec = norm_clocks.get(aliases[c])
+        if spec is None or spec[0] == 1:
+            hi_lines.append(f"{indent}dut->{c} = 1;")
+        else:
+            div, phase = spec
+            hi_lines.append(f"{indent}dut->{c} = ((cyc % {div}u) == {phase}u) ? 1u : 0u;")
+    clk_hi = "\n".join(hi_lines)
+    clk_post_lo = f"\n{clk_lo}\n{eval_indent}dut->eval();" if all_clks else ""
+    return clk_lo, clk_hi, clk_post_lo
 
 
 def all_reset_ports_from_manifest(
@@ -559,12 +655,34 @@ def all_reset_ports_from_manifest(
     return rsts
 
 
+def emit_verilator_reset_prime_lines(
+    all_clks: Sequence[str],
+    all_rsts: Sequence[str],
+    rst_low: bool,
+    *,
+    indent: str = "  ",
+) -> str:
+    """Prime active-low reset ports high before cycle 0 so cyc=0 driving 0 creates a real negedge."""
+    if not (rst_low and all_rsts):
+        return ""
+    stmts = [
+        *(f"{indent}dut->{c} = 0;" for c in all_clks),
+        *(f"{indent}dut->{r} = 1;" for r in all_rsts),
+        f"{indent}dut->eval();",
+    ]
+    return "\n".join(stmts) + "\n"
+
+
 def _generate_verilator_cpp(manifest: dict, *, trace_fmt: str | None) -> str:
     top = validate_top_identifier(str(manifest["module"]))
     mode = manifest["mode"]
     clk = manifest.get("clock_port")
+    clocks = normalize_clocks(manifest.get("clocks"))
     clock_aliases = normalize_clock_aliases(manifest.get("clock_aliases"))
-    all_clks = [validate_cpp_identifier(c, kind="clock port") for c in all_clock_ports_from_manifest(clk, clock_aliases)]
+    all_clks = [
+        validate_cpp_identifier(c, kind="clock port")
+        for c in all_clock_ports_from_manifest(clk, clock_aliases, clocks)
+    ]
     clk_set = set(all_clks)
     rst = manifest.get("reset_port")
     reset_aliases = normalize_reset_aliases(manifest.get("reset_aliases"))
@@ -680,8 +798,9 @@ def _generate_verilator_cpp(manifest: dict, *, trace_fmt: str | None) -> str:
     trace_dump1 = "      if (tfp) tfp->dump(static_cast<uint64_t>(cyc) * UINT64_C(10) + UINT64_C(5));" if trace_fmt else ""
     trace_close = "  if (tfp) { tfp->close(); delete tfp; }" if trace_fmt else ""
 
-    clk_lo = "\n".join(f"      dut->{c} = 0;" for c in all_clks)
-    clk_hi = "\n".join(f"      dut->{c} = 1;" for c in all_clks)
+    clk_lo, clk_hi, clk_post_lo = emit_verilator_clock_lines(
+        all_clks, clocks=clocks, clock_aliases=clock_aliases, indent="      ", eval_indent="    "
+    )
 
     if mode == "bitsliced":
         init_rng = f"""  uint32_t lfsr[{num_bs_banks}];
@@ -707,6 +826,8 @@ def _generate_verilator_cpp(manifest: dict, *, trace_fmt: str | None) -> str:
     rinit_inject_lines = emit_random_init_verilator_lines(
         public_unreset, top=top, seed_expr="base_seed", inst_expr="inst_id"
     )
+
+    rst_prime_lines = emit_verilator_reset_prime_lines(all_clks, all_rsts, rst_low, indent="  ")
 
     return f"""#include <atomic>
 #include <chrono>
@@ -745,7 +866,7 @@ static uint32_t run_one(
   inst_ctxp->time(0);
   V{top}* dut = new V{top}(inst_ctxp);
 {chr(10).join(rinit_inject_lines)}
-{trace_decl}
+{rst_prime_lines}{trace_decl}
 {trace_open}
 {init_rng}
   uint32_t total_cyc = num_cycles + {reset_cycles}u;
@@ -761,7 +882,7 @@ static uint32_t run_one(
 {trace_dump0}
 {clk_hi}
     dut->eval();
-{trace_dump1}
+{trace_dump1}{clk_post_lo}
 {step_rng_post}
   }}
 {trace_close}
@@ -1167,6 +1288,8 @@ def _build_cached_verilator_binary(
     extra_flags: Sequence[str] = (),
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     trace_fmt: str | None = None,
     public_flat_rw: bool = False,
     extra_link_objects: Sequence[Path] = (),
@@ -1185,6 +1308,8 @@ def _build_cached_verilator_binary(
     validate_top_identifier(top)
     res_sources = [Path(s).resolve() for s in sources]
     res_incdirs = effective_verilator_include_dirs(effective_recipe, res_sources, include_dirs)
+    res_libdirs = [Path(d).resolve() for d in lib_dirs]
+    norm_libexts = [validate_libext_entry(e) for e in lib_exts]
     res_link_objs = [Path(o).resolve() for o in extra_link_objects]
 
     recipe_flags, recipe_defines = derive_verilator_flags(
@@ -1224,10 +1349,15 @@ def _build_cached_verilator_binary(
         base_flags.append("--public-flat-rw")
     for inc in res_incdirs:
         base_flags.append(f"-I{_verilator_path_arg(inc)}")
+    if res_libdirs:
+        for ld in res_libdirs:
+            base_flags.extend(["-y", _verilator_path_arg(ld)])
+        eff_exts = list(dict.fromkeys([".v", ".sv", *norm_libexts]))
+        base_flags.append("+libext+" + "+".join(eff_exts))
     for d in eff_defines:
         base_flags.append(f"-D{d}")
 
-    # Pre-build lightweight `verilator -E` dependency discovery folded into a single immutable cache key
+    # Pre-build lightweight `verilator -E` (or `--lint-only --MMD` with `-y`) dependency discovery
     prebuild_deps: list[tuple[Path, str]] | None = None
     prebuild_ok = False
     try:
@@ -1235,6 +1365,9 @@ def _build_cached_verilator_binary(
             res_sources,
             include_dirs=res_incdirs,
             defines=eff_defines,
+            lib_dirs=res_libdirs,
+            lib_exts=norm_libexts,
+            top=top,
             extra_flags=merged_extra_flags,
             verilator_exe=verilator_exe,
             deadline=deadline,
@@ -1368,6 +1501,8 @@ def _build_verilator_sim(
     *,
     sources_override: Sequence[str | Path] = (),
     include_dirs_override: Sequence[str | Path] = (),
+    lib_dirs_override: Sequence[str | Path] = (),
+    lib_exts_override: Sequence[str] = (),
     filelists_override: Sequence[str | Path] = (),
     filelists_rel_override: Sequence[str | Path] = (),
     ordered_filelists_override: Sequence[tuple[str | Path, bool]] = (),
@@ -1384,10 +1519,20 @@ def _build_verilator_sim(
         manifest,
         sources=sources_override,
         include_dirs=include_dirs_override,
+        lib_dirs=lib_dirs_override,
+        lib_exts=lib_exts_override,
         filelists=filelists_override,
         filelists_rel=filelists_rel_override,
         ordered_filelists=ordered_filelists_override,
         label="manifest",
+    )
+    eff_libdirs, eff_libexts = resolve_manifest_lib_args(
+        manifest,
+        lib_dirs=lib_dirs_override,
+        lib_exts=lib_exts_override,
+        filelists=filelists_override,
+        filelists_rel=filelists_rel_override,
+        ordered_filelists=ordered_filelists_override,
     )
 
     cpp_src = _generate_verilator_cpp(manifest, trace_fmt=trace_fmt)
@@ -1400,6 +1545,8 @@ def _build_verilator_sim(
         build_dir=build_dir,
         include_dirs=include_dirs,
         defines=eff_defines,
+        lib_dirs=eff_libdirs,
+        lib_exts=eff_libexts,
         trace_fmt=trace_fmt,
         public_flat_rw=bool(resolve_injectable_unreset_dffs(manifest)),
         clock_aliases=normalize_clock_aliases(manifest.get("clock_aliases")),
@@ -1419,6 +1566,8 @@ def reproduce_seed(
     waveform_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -1449,6 +1598,8 @@ def reproduce_seed(
             td_p,
             sources_override=sources,
             include_dirs_override=include_dirs,
+            lib_dirs_override=lib_dirs,
+            lib_exts_override=lib_exts,
             filelists_override=filelists,
             filelists_rel_override=filelists_rel,
             ordered_filelists_override=ordered_filelists,
@@ -1513,6 +1664,8 @@ def verify_parity(
     seed: int = 1,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -1537,6 +1690,8 @@ def verify_parity(
             td_p,
             sources_override=sources,
             include_dirs_override=include_dirs,
+            lib_dirs_override=lib_dirs,
+            lib_exts_override=lib_exts,
             filelists_override=filelists,
             filelists_rel_override=filelists_rel,
             ordered_filelists_override=ordered_filelists,

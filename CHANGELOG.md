@@ -5,6 +5,22 @@ All notable changes to `rtljet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2027-01-02
+
+### Added
+- **Filelist Library Directory Search (`-y` / `+libext+`)**: Added library search directory and extension support (`lib_dirs`, `lib_exts`, `-y <dir>`, `+libext+.v+.sv`) across `Bench`, `compile`, `inspect_design`, `rtljet.toml`, and CLI with 3-way parity across native Yosys, `read_slang`, and Verilator, plus full dependency tracking and `.tape v2` relocation support.
+- **Top-Level Scalar Parameter Overrides (`-G KEY=VAL` / `params=`)**: Added scalar parameter override support (`params`, `-G KEY=VAL`, `[project.params]`) mirrored across native Yosys (`chparam -set`, including negative integers), `read_slang -G` (with AST validation for unknown or non-scalar parameters), and Verilator (`-GKEY=VAL`), with full cache-key, manifest, and `.tape v2` repro isolation.
+- **Source Line Coverage (GPU `word` + CPU Verilator)**: Added `enable_line_coverage=True` on `Bench` using Yosys `src`-attributed surviving-cell bitmap instrumentation on GPU (`word`) and multi-instance Verilator `--coverage-line` merging on CPU (`backend="cpu"`), surfacing `LineCoverageReport` on `BenchResult`.
+- **Built-in CI Export Plugin (JUnit XML & Cobertura XML)**: Added zero-dependency `CiExportPlugin` (`rtljet.ci_plugin`, registered as `ci` under `rtljet.plugins`) exporting native JUnit XML (with `--strict-vacuity` to fail CI on vacuous or never-enabled assertions) and Cobertura line-coverage XML via `rtljet run --junit-xml ... --cobertura-xml ...`.
+- **Asynchronous-Read `$mem_v2` Support**: Decoupled asynchronous combinational `$mem_v2` reads (`RD_CLK_ENABLE == 0`) from posedge writes in netlist topology sorting and `word` lowering across both SMEM and GMEM-spilled arrays, unblocking real-world FPGA register files, `prim_ram_1p`, and distributed FIFOs (`wb2axip` `axidma`) with GPU vs Verilator 0-Diff parity.
+- **Writable Non-Zero `INIT` `$mem_v2` & `$readmem*` M2 Provenance**: Added read-only device initialization template broadcast for writable preloaded RAMs (both SMEM and GMEM-spilled, deterministic across repeated `CompiledBench` runs and multi-wave L2 chunking), plus full `$readmemh`/`$readmemb` dependency discovery and M2 tamper checking (unlocking preloaded firmware SoCs such as `serv/servant`).
+- **4-Path Compiler Differential Fuzzer**: Added deterministic random synchronous netlist differential fuzzing across `bitsliced`, `word`, `warp-kway`, and `cpu` vs Verilator covering mixed-width arithmetic, DFF packing/reset/init, and `$mem_v2` semantics.
+- **Rational & Integer Multi-Clock Functional Simulation**: Added `clocks={"clk_a": 2, "clk_b": 3}` / `--clock-div PORT=DIV[:PHASE]` / `[project.clocks]` across `compile`, `Bench`, `inspect`, `word` GPU, `cpu` Verilator, `.tape v2`, `diff`, and `minimize` (gating DFFs and synchronous `$mem_v2` ports per domain while preserving immediate asynchronous reset override), unlocking divided-clock designs and dual-clock async FIFOs (`wb2axip` `afifo`) with GPU vs Verilator 0-Diff parity.
+
+### Fixed
+- **Verilator Warning Flag Probing**: Replaced version-number checks for `-Wno-USEBEFOREDECL` with a cached per-binary probe so all Verilator 4.x/5.x versions (including Verilator 5.054 on Windows) work cleanly without unknown-warning errors.
+- **Full-Project Multi-Review Hardening**: Fixed `@sequencer` `for` loop variable binding on body entry, `rtljet diff`/`minimize` active-low reset priming, `-y`/`+libext+` forwarding, and CPU `effective_active_cycles` windowing, `RTLJET_NO_CACHE=1` CPU `CompiledBench` executable persistence, `rtljet.toml` zero-value preservation (`seed=0`, `reset_cycles=0`), `mid_reset_prob > 0` consistency across stateful/queued compares and resetless raw compiles, three-frontend implicit narrowing parity, initial `$print` witness bounds, CLI `diff --json`/`minimize --json` contract keys, lazy plugin entry-point loading, `sys.modules` project isolation, and bare PTX/CUBIN fixed-SMEM launch guards.
+
 ## [0.1.5] - 2027-01-02
 
 ### Added

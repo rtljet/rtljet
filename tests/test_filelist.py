@@ -226,9 +226,7 @@ def test_filelist_diagnostic_errors(tmp_path: Path) -> None:
     for idx, flag_text in enumerate([
         "-sverilog",
         "-sv",
-        "-y ./lib",
         "-v ./cell.v",
-        "+libext+.v",
         "--top foo",
         "-GWIDTH=8",
         "-PWIDTH=8",

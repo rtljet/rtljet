@@ -25,6 +25,8 @@ class BackendCapabilities:
     tape_repro: bool
     rtl_formal_cells: bool
     actors: bool = False
+    line_coverage: bool = False
+    multi_clock: bool = False
 
     def supports(self, feature: str) -> bool:
         try:
@@ -43,6 +45,8 @@ class BackendCapabilities:
             "tape_repro": self.tape_repro,
             "rtl_formal_cells": self.rtl_formal_cells,
             "actors": self.actors,
+            "line_coverage": self.line_coverage,
+            "multi_clock": self.multi_clock,
         }
 
 
@@ -53,6 +57,8 @@ CAPABILITY_FEATURES: tuple[str, ...] = (
     "tape_repro",
     "rtl_formal_cells",
     "actors",
+    "line_coverage",
+    "multi_clock",
 )
 
 BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
@@ -64,6 +70,8 @@ BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
         tape_repro=True,
         rtl_formal_cells=True,
         actors=True,
+        line_coverage=True,
+        multi_clock=True,
     ),
     "bitsliced": BackendCapabilities(
         mode="bitsliced",
@@ -73,6 +81,8 @@ BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
         tape_repro=True,
         rtl_formal_cells=True,
         actors=False,
+        line_coverage=False,
+        multi_clock=False,
     ),
     "warp-kway": BackendCapabilities(
         mode="warp-kway",
@@ -82,6 +92,8 @@ BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
         tape_repro=True,
         rtl_formal_cells=True,
         actors=False,
+        line_coverage=False,
+        multi_clock=False,
     ),
 }
 
@@ -101,6 +113,8 @@ def requested_features(
     tape_repro: bool = False,
     rtl_formal_cells: bool = False,
     actors: bool = False,
+    line_coverage: bool = False,
+    multi_clock: bool = False,
 ) -> tuple[str, ...]:
     reqs: list[str] = []
     if random_init:
@@ -122,6 +136,10 @@ def requested_features(
         reqs.append("rtl_formal_cells")
     if actors:
         reqs.append("actors")
+    if line_coverage:
+        reqs.append("line_coverage")
+    if multi_clock:
+        reqs.append("multi_clock")
     return tuple(reqs)
 
 
@@ -135,7 +153,8 @@ def validate_backend_features(mode: str, features: Iterable[str]) -> None:
         feat_str = ", ".join(missing)
         alt_modes = [m for m, c in BACKEND_CAPABILITIES.items() if not c.unsupported_features(missing)]
         hint = f"use mode='{alt_modes[0]}' or mode='auto'" if alt_modes else "no backend supports all requested features"
-        raise ValueError(f"Backend '{mode}' does not support {feat_str}; {hint}.")
+        prefix = "RTLJ_MULTI_CLOCK_UNSUPPORTED: " if "multi_clock" in missing else ""
+        raise ValueError(f"{prefix}Backend '{mode}' does not support {feat_str}; {hint}.")
 
 
 def capability_matrix_dict() -> dict[str, dict[str, bool]]:

@@ -21,10 +21,13 @@ from typing import Any, Mapping, Sequence
 
 from rtljet.frontend.filelist import (
     build_resolved_deps_records,
+    discover_readmem_deps,
     filter_rtl_deps,
+    normalize_param_overrides,
     parse_makefile_deps,
     parse_slang_show_parsed_files,
     validate_define_entry,
+    validate_libext_entry,
     validate_top_identifier,
 )
 
@@ -122,9 +125,11 @@ class EffectiveCompileRecipe:
     defines: tuple[str, ...]
     source_content_digests: tuple[str, ...]
     resolved_deps: tuple[Mapping[str, str], ...]
+    lib_exts: tuple[str, ...] = ()
+    params: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "frontend_used": self.frontend_used,
             "yosys_version": self.yosys_version,
@@ -139,6 +144,11 @@ class EffectiveCompileRecipe:
             "source_content_digests": list(self.source_content_digests),
             "resolved_deps": [dict(d) for d in self.resolved_deps],
         }
+        if self.lib_exts:
+            out["lib_exts"] = list(self.lib_exts)
+        if self.params:
+            out["params"] = {k: v for k, v in self.params}
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EffectiveCompileRecipe:
@@ -153,6 +163,10 @@ class EffectiveCompileRecipe:
         raw_deps = data.get("resolved_deps", ())
         if not isinstance(raw_deps, list):
             raise ValueError("Malformed effective_recipe.resolved_deps (expected list).")
+        raw_params = data.get("params")
+        norm_params: tuple[tuple[str, str], ...] = ()
+        if isinstance(raw_params, Mapping) and raw_params:
+            norm_params = tuple(sorted((str(k), str(v)) for k, v in raw_params.items()))
         return cls(
             schema_version=1,
             frontend_used=fe,
@@ -174,6 +188,8 @@ class EffectiveCompileRecipe:
                 }
                 for item in raw_deps
             ),
+            lib_exts=tuple(str(e) for e in data.get("lib_exts", ())),
+            params=norm_params,
         )
 
 
@@ -813,6 +829,9 @@ def extract_slang_port_signedness(
     plugin_info: SlangPluginInfo,
     include_dirs: Sequence[Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Sequence[tuple[str, str]] = (),
     synthesis_define: bool = True,
     ignore_timing: bool = True,
     ignore_assertions: bool = False,
@@ -839,8 +858,16 @@ def extract_slang_port_signedness(
         slang_args.append("--no-synthesis-define")
     for inc in include_dirs:
         slang_args.extend(["-I", _tcl_path(inc)])
+    if lib_dirs:
+        slang_args.append("--libraries-inherit-macros")
+        for ld in lib_dirs:
+            slang_args.extend(["-y", _tcl_path(ld)])
+        for ext in (lib_exts if lib_exts else (".v", ".sv")):
+            slang_args.extend(["--libext", ext])
     for d in defines:
         slang_args.extend(["-D", d])
+    for pk, pv in params:
+        slang_args.extend(["-G", f"{pk}={pv}"])
     for s in sources:
         slang_args.append(_tcl_path(s))
 
@@ -908,13 +935,60 @@ def extract_slang_port_signedness(
         base = re.split(r"[\s\[]", outer.strip(), maxsplit=1)[0]
         return base in ("byte", "shortint", "int", "longint", "integer")
 
+    param_keys = {pk for pk, _ in params}
+    known_value_params: set[str] = set()
     out: dict[str, bool] = {}
+    found_top = False
     for mem in ast.get("members", []):
         if mem.get("kind") == "Instance" and mem.get("name") == top:
+            found_top = True
             for bm in mem.get("body", {}).get("members", []):
-                if bm.get("kind") == "Port":
-                    out[str(bm["name"])] = _is_type_signed(str(bm.get("type", "")))
+                bkind = bm.get("kind")
+                bname = str(bm.get("name", ""))
+                if bkind == "Port":
+                    out[bname] = _is_type_signed(str(bm.get("type", "")))
+                elif bkind == "TypeParameter" and bname in param_keys:
+                    hint = (
+                        f"Parameter '{bname}' on top module '{top}' is a SystemVerilog 'parameter type', "
+                        "which cannot be overridden via scalar -G / params={...}; "
+                        "instantiate the module inside a thin SV wrapper module with the desired type parameter."
+                    )
+                    raise FrontendSynthesisError(
+                        hint,
+                        code="RTLJ_PARAM_OVERRIDE_FAILED",
+                        frontend_used="slang",
+                        hint=hint,
+                    )
+                elif bkind == "Parameter":
+                    known_value_params.add(bname)
+                    if bname in param_keys:
+                        ptype = str(bm.get("type", ""))
+                        if "struct" in ptype or "union" in ptype:
+                            hint = (
+                                f"Parameter '{bname}' on top module '{top}' has non-scalar type '{ptype}', "
+                                "which cannot be overridden reliably via scalar -G / params={...}; "
+                                "instantiate the module inside a thin SV wrapper module instead."
+                            )
+                            raise FrontendSynthesisError(
+                                hint,
+                                code="RTLJ_PARAM_OVERRIDE_FAILED",
+                                frontend_used="slang",
+                                hint=hint,
+                            )
             break
+    if param_keys and found_top:
+        unknown_params = sorted(param_keys - known_value_params)
+        if unknown_params:
+            hint = (
+                f"Unknown top-level parameter(s) {', '.join(repr(k) for k in unknown_params)} on module '{top}' "
+                f"(available parameters: {sorted(known_value_params)})."
+            )
+            raise FrontendSynthesisError(
+                hint,
+                code="RTLJ_PARAM_OVERRIDE_FAILED",
+                frontend_used="slang",
+                hint=hint,
+            )
     return out
 
 
@@ -1171,6 +1245,97 @@ def validate_frontend_name(frontend: str) -> str:
     return frontend
 
 
+def _format_chparam_value(pv: str) -> str:
+    """Format a normalized scalar parameter value for native Yosys `chparam -set` (handles negative decimals)."""
+    if re.fullmatch(r"-\d+", pv):
+        ival = int(pv)
+        if -(1 << 31) <= ival < 0:
+            return f"32'sh{ival & 0xFFFFFFFF:08x}"
+        return f"64'sh{ival & 0xFFFFFFFFFFFFFFFF:016x}"
+    return pv
+
+
+def _resolve_native_yosys_lib_files(
+    *,
+    yosys_exe: str,
+    top: str,
+    sources: Sequence[Path],
+    rv_flags: Sequence[str],
+    deferred_formal_defs: Sequence[str],
+    norm_params: Sequence[tuple[str, str]],
+    lib_dirs: Sequence[Path],
+    lib_exts: Sequence[str],
+    deadline: float | None = None,
+) -> list[Path]:
+    """Iteratively discover `-y` library files for native Yosys via structured `write_json` inspection.
+
+    Avoids running `hierarchy -top` before discovery completes (preserving all explicitly listed helper
+    modules) and uses structured JSON module/cell inspection (version-independent across Yosys 0.52..0.72+).
+    """
+    from rtljet.compiler.subprocess_util import run_with_deadline
+
+    loaded_set: set[Path] = {s.resolve() for s in sources}
+    resolved_libs: list[Path] = []
+    with tempfile.TemporaryDirectory(prefix="rtljet_ylib_") as td:
+        td_p = Path(td)
+        probe_tcl = td_p / "probe.tcl"
+        probe_json = td_p / "probe.json"
+        for _iter in range(64):
+            tcl_lines: list[str] = []
+            for d in deferred_formal_defs:
+                tcl_lines.append(f"yosys verilog_defines {_tcl_word(f'-D{d}')}")
+            all_srcs = [*sources, *resolved_libs]
+            rv_cmd = [*rv_flags, *(_tcl_path(s) for s in all_srcs)]
+            tcl_lines.append("yosys read_verilog " + " ".join(_tcl_word(a) for a in rv_cmd))
+            if norm_params:
+                chp = ["yosys", "chparam"]
+                for pk, pv in norm_params:
+                    chp.extend(["-set", _tcl_word(pk), _tcl_word(_format_chparam_value(pv))])
+                chp.append(_tcl_word(top))
+                tcl_lines.append(" ".join(chp))
+            tcl_lines.append("yosys proc")
+            tcl_lines.append(f"yosys write_json {_tcl_word(_tcl_path(probe_json))}")
+            probe_tcl.write_text("\n".join(tcl_lines) + "\n", encoding="utf-8")
+            probe_json.unlink(missing_ok=True)
+            proc = run_with_deadline(
+                [yosys_exe, "-q", "-c", str(probe_tcl)],
+                deadline=deadline,
+                label="yosys(lib-resolve)",
+            )
+            if proc.returncode != 0 or not probe_json.is_file():
+                # Let the main synthesis pass report any genuine parse/chparam error
+                break
+            data = json.loads(probe_json.read_text(encoding="utf-8"))
+            modules = data.get("modules", {})
+            defined_mods = set(modules.keys())
+            needed_types: set[str] = set()
+            for mdata in modules.values():
+                for cdata in mdata.get("cells", {}).values():
+                    ctype = str(cdata.get("type", ""))
+                    if ctype and not ctype.startswith("$") and ctype not in defined_mods:
+                        needed_types.add(ctype)
+            if top not in defined_mods:
+                needed_types.add(top)
+            found_any = False
+            for mname in sorted(needed_types):
+                hit = False
+                for ld in lib_dirs:
+                    for ext in lib_exts:
+                        cand = (ld / f"{mname}{ext}").resolve()
+                        if cand.is_file():
+                            if cand not in loaded_set:
+                                loaded_set.add(cand)
+                                resolved_libs.append(cand)
+                                found_any = True
+                            hit = True
+                            break
+                    if hit:
+                        break
+            if not found_any:
+                break
+    return resolved_libs
+
+
 def synthesize_design(
     sources: Sequence[str | Path],
     top: str,
@@ -1179,6 +1344,9 @@ def synthesize_design(
     mode: str = "word",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Mapping[str, int | str] | None = None,
     frontend: str = "auto",
     synthesis_define: bool = True,
     formal: bool = False,
@@ -1207,6 +1375,7 @@ def synthesize_design(
 
     validate_top_identifier(top)
     validated_defines = tuple(validate_define_entry(d) for d in defines)
+    norm_params = normalize_param_overrides(params)
 
     res_sources = tuple(Path(s).resolve() for s in sources)
     if not res_sources:
@@ -1215,6 +1384,14 @@ def synthesize_design(
         if not s.is_file():
             raise FileNotFoundError(f"RTLJ_FILELIST_NOT_FOUND: source file '{s}' does not exist.")
     res_incdirs = tuple(Path(d).resolve() for d in include_dirs)
+    res_libdirs = tuple(Path(d).resolve() for d in lib_dirs)
+    for ld in res_libdirs:
+        if not ld.is_dir():
+            raise FileNotFoundError(f"RTLJ_FILELIST_NOT_FOUND: library directory '{ld}' does not exist.")
+    validated_libexts = tuple(validate_libext_entry(e) for e in lib_exts)
+    # Unified extension precedence across native Yosys, read_slang, and Verilator:
+    # standard .v/.sv first, followed by any user-specified +libext+ extensions.
+    eff_libexts = tuple(dict.fromkeys([".v", ".sv", *validated_libexts])) if res_libdirs else ()
 
     exe = yosys_bin or find_yosys()
     if not exe:
@@ -1261,6 +1438,8 @@ def synthesize_design(
     staging_log = target_dir / f".staging_{nonce}.log"
     staging_memlist = target_dir / f".staging_{nonce}.memlist"
     staging_memdump = target_dir / f".staging_{nonce}.memdump"
+    staging_libmods = target_dir / f".staging_{nonce}.libmods"
+    staging_libstat = target_dir / f".staging_{nonce}.libstat"
 
     user_def_keys = {_define_key(d) for d in validated_defines}
     formal_eff = False
@@ -1288,8 +1467,16 @@ def synthesize_design(
                 slang_args.append("--no-synthesis-define")
             for inc in res_incdirs:
                 slang_args.extend(["-I", _tcl_path(inc)])
+            if res_libdirs:
+                slang_args.append("--libraries-inherit-macros")
+                for ld in res_libdirs:
+                    slang_args.extend(["-y", _tcl_path(ld)])
+                for ext in eff_libexts:
+                    slang_args.extend(["--libext", ext])
             for d in validated_defines:
                 slang_args.extend(["-D", d])
+            for pk, pv in norm_params:
+                slang_args.extend(["-G", f"{pk}={pv}"])
             for s in res_sources:
                 slang_args.append(_tcl_path(s))
             tcl_lines.append("yosys read_slang " + " ".join(_tcl_word(a) for a in slang_args))
@@ -1322,9 +1509,29 @@ def synthesize_design(
                     rv_args.append(f"-D{d}")
             for d in deferred_formal_defs:
                 tcl_lines.append(f"yosys verilog_defines {_tcl_word(f'-D{d}')}")
-            for s in res_sources:
+            rv_flags_only = list(rv_args)
+            native_lib_files: list[Path] = []
+            if res_libdirs:
+                native_lib_files = _resolve_native_yosys_lib_files(
+                    yosys_exe=exe,
+                    top=top,
+                    sources=res_sources,
+                    rv_flags=rv_flags_only,
+                    deferred_formal_defs=deferred_formal_defs,
+                    norm_params=norm_params,
+                    lib_dirs=res_libdirs,
+                    lib_exts=eff_libexts,
+                    deadline=deadline,
+                )
+            for s in (*res_sources, *native_lib_files):
                 rv_args.append(_tcl_path(s))
             tcl_lines.append("yosys read_verilog " + " ".join(_tcl_word(a) for a in rv_args))
+            if norm_params:
+                chparam_tokens = ["yosys", "chparam"]
+                for pk, pv in norm_params:
+                    chparam_tokens.extend(["-set", _tcl_word(pk), _tcl_word(_format_chparam_value(pv))])
+                chparam_tokens.append(_tcl_word(top))
+                tcl_lines.append(" ".join(chparam_tokens))
             cmd = [exe, "-q", "-E", str(staging_mk), "-c", str(staging_tcl)]
 
         tcl_lines.extend(
@@ -1359,6 +1566,9 @@ def synthesize_design(
                         mode=mode,
                         include_dirs=include_dirs,
                         defines=defines,
+                        lib_dirs=lib_dirs,
+                        lib_exts=lib_exts,
+                        params=params,
                         frontend="slang",
                         synthesis_define=synthesis_define,
                         formal=formal,
@@ -1391,6 +1601,23 @@ def synthesize_design(
                     code="RTLJ_FRONTEND_SLANG_NOT_INSTALLED",
                     frontend_used="yosys",
                     hint=hint,
+                    stderr=err_text,
+                )
+            if norm_params and re.search(
+                r"type parameter|cannot override.*type|expected a type|not a value parameter|cannot convert.*struct|parameter .* not found",
+                err_text,
+                re.IGNORECASE,
+            ):
+                param_hint = (
+                    "Scalar parameter override (-G / params={...}) failed: SystemVerilog 'parameter type', "
+                    "struct, or unpacked-array parameters cannot be overridden via scalar -G; "
+                    "verify parameter names or instantiate the module inside a thin SV wrapper module."
+                )
+                raise FrontendSynthesisError(
+                    f"Yosys ({frontend}) parameter override failed for top={top} (exit {proc.returncode}). {param_hint}\n{err_text}",
+                    code="RTLJ_PARAM_OVERRIDE_FAILED",
+                    frontend_used=frontend,
+                    hint=param_hint,
                     stderr=err_text,
                 )
             if re.search(r"is not part of the design|unknown module|Module .* not found", err_text, re.IGNORECASE):
@@ -1442,7 +1669,24 @@ def synthesize_design(
                 p for p in filtered_deps
                 if (p in res_source_set) or not any(p.is_relative_to(r) for r in yosys_lib_roots)
             ]
-        resolved_dep_records = tuple(build_resolved_deps_records(filtered_deps, res_sources, res_incdirs))
+        readmem_defs = (
+            (*validated_defines, "SYNTHESIS")
+            if synthesis_define and not any(d.split("=", 1)[0].strip() == "SYNTHESIS" for d in validated_defines)
+            else validated_defines
+        )
+        readmem_deps = discover_readmem_deps(
+            filtered_deps,
+            params=norm_params,
+            defines=readmem_defs,
+            search_dirs=res_incdirs,
+            cwd=Path.cwd(),
+            strict=True,
+            top=top,
+        )
+        all_resolved_deps = sorted(set(filtered_deps) | set(readmem_deps))
+        resolved_dep_records = tuple(
+            build_resolved_deps_records(all_resolved_deps, res_sources, res_incdirs, lib_dirs=res_libdirs)
+        )
 
         # Recover top-level port signedness on slang path BEFORE computing digest & atomic publish
         if frontend == "slang":
@@ -1454,6 +1698,9 @@ def synthesize_design(
                 plugin_info=plugin_info,
                 include_dirs=res_incdirs,
                 defines=validated_defines,
+                lib_dirs=res_libdirs,
+                lib_exts=eff_libexts,
+                params=norm_params,
                 synthesis_define=synthesis_define,
                 ignore_timing=ignore_timing,
                 ignore_assertions=ignore_assertions,
@@ -1494,6 +1741,8 @@ def synthesize_design(
             defines=validated_defines,
             source_content_digests=source_content_digests,
             resolved_deps=resolved_dep_records,
+            lib_exts=validated_libexts,
+            params=norm_params,
         )
         return SynthesisResult(
             netlist_path=final_path,
@@ -1501,7 +1750,16 @@ def synthesize_design(
             recipe=recipe,
         )
     finally:
-        for tmp_f in (staging_json, staging_tcl, staging_mk, staging_log, staging_memlist, staging_memdump):
+        for tmp_f in (
+            staging_json,
+            staging_tcl,
+            staging_mk,
+            staging_log,
+            staging_memlist,
+            staging_memdump,
+            staging_libmods,
+            staging_libstat,
+        ):
             tmp_f.unlink(missing_ok=True)
 
 
@@ -1513,6 +1771,9 @@ def synthesize_to_json(
     mode: str = "word",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Mapping[str, int | str] | None = None,
     yosys_bin: str | None = None,
     frontend: str = "auto",
     synthesis_define: bool = True,
@@ -1535,6 +1796,9 @@ def synthesize_to_json(
         mode=mode,
         include_dirs=include_dirs,
         defines=defines,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
+        params=params,
         frontend=frontend,
         synthesis_define=synthesis_define,
         formal=formal,

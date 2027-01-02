@@ -24,6 +24,7 @@ from rtljet.repro.verilator import (
     _build_cached_verilator_binary,
     normalize_clock_aliases,
     normalize_reset_aliases,
+    resolve_manifest_lib_args,
     resolve_repro_overrides,
 )
 
@@ -36,6 +37,8 @@ class TapeMinimizeResult:
     zeroed_bits: int
     evaluations: int
     out_tape: Path
+    original_active_ports: int = 0
+    minimized_active_ports: int = 0
 
 
 def make_diff_predicate(
@@ -184,6 +187,12 @@ def make_verilator_assert_predicate(
             ordered_filelists=ordered_filelists,
             label="assert",
         )
+        eff_libdirs, eff_libexts = resolve_manifest_lib_args(
+            manifest,
+            filelists=filelists,
+            filelists_rel=filelists_rel,
+            ordered_filelists=ordered_filelists,
+        )
         public_unreset = validate_tape_manifest_compat(manifest, header, label="assert")
         cpp_src = _generate_dumb_tape_verilator_cpp(manifest, header, trace_fmt=None)
         td_obj = tempfile.TemporaryDirectory(prefix="rtljet_assert_pred_")
@@ -197,6 +206,8 @@ def make_verilator_assert_predicate(
             extra_flags=("--assert",),
             include_dirs=eff_incdirs,
             defines=eff_defines,
+            lib_dirs=eff_libdirs,
+            lib_exts=eff_libexts,
             trace_fmt=None,
             public_flat_rw=bool(public_unreset),
             clock_aliases=normalize_clock_aliases(manifest.get("clock_aliases")),
@@ -312,6 +323,7 @@ def _candidate_header(header: TapeHeader, cycles: int) -> TapeHeader:
         effective_active_cycles=eff,
         clock_aliases=header.clock_aliases,
         reset_aliases=header.reset_aliases,
+        clocks=header.clocks,
     )
 
 
@@ -377,6 +389,21 @@ def minimize_tape(
     for p in header.port_schema:
         port_layout.append((p.name, p.width, word_off, p.limbs))
         word_off += p.limbs
+
+    def _count_active_ports(buf: Sequence[int], active_cycles: int) -> int:
+        if active_cycles <= 0:
+            return 0
+        cnt = 0
+        for _pname, _pw, poff, plimbs in port_layout:
+            if any(
+                buf[cyc * wpc + poff + li] != 0
+                for cyc in range(rc, rc + active_cycles)
+                for li in range(plimbs)
+            ):
+                cnt += 1
+        return cnt
+
+    original_active_ports = _count_active_ports(cur_words, cur_cycles)
 
     with tempfile.TemporaryDirectory(prefix="rtljet_minimize_") as td:
         tmp_cand = Path(td) / "candidate.tape"
@@ -466,6 +493,7 @@ def minimize_tape(
         tmp_out.unlink(missing_ok=True)
         raise
 
+    minimized_active_ports = _count_active_ports(cur_words, cur_cycles)
     return TapeMinimizeResult(
         original_cycles=header.cycles,
         minimized_cycles=cur_cycles,
@@ -473,4 +501,6 @@ def minimize_tape(
         zeroed_bits=zeroed_bits,
         evaluations=evaluations,
         out_tape=final_dest,
+        original_active_ports=original_active_ports,
+        minimized_active_ports=minimized_active_ports,
     )

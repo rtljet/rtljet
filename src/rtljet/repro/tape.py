@@ -18,15 +18,20 @@ from rtljet.compiler.capabilities import validate_backend_features
 from rtljet.compiler.prng import PHILOX_CPP_HELPER, SIG_MIX_CPP_HELPER
 from rtljet.frontend.filelist import (
     compute_logical_dep_name,
+    discover_readmem_deps,
     extract_verilator_prebuild_deps,
     validate_cpp_identifier,
     validate_top_identifier,
 )
+from rtljet.frontend.netlist import normalize_clocks
 from rtljet.repro.verilator import (
     _build_cached_verilator_binary,
     all_clock_ports_from_manifest,
+    all_reset_ports_from_manifest,
     emit_random_init_verilator_lines,
+    emit_verilator_clock_lines,
     emit_verilator_obs_sig_lines,
+    emit_verilator_reset_prime_lines,
     normalize_clock_aliases,
     normalize_reset_aliases,
     resolve_injectable_unreset_dffs,
@@ -68,6 +73,7 @@ class TapeHeader:
     effective_active_cycles: int | None = None
     clock_aliases: tuple[tuple[str, str], ...] = ()
     reset_aliases: tuple[tuple[str, str], ...] = ()
+    clocks: tuple[tuple[str, int, int], ...] = ()
 
 
 def _unreset_dffs_fingerprint(manifest: dict) -> str:
@@ -126,17 +132,25 @@ def _validate_tape_header(header: TapeHeader) -> None:
                 f"Invalid tape effective_active_cycles={header.effective_active_cycles} "
                 f"(expected 0 <= effective_active_cycles <= cycles={header.cycles})"
             )
+    clocks_map = normalize_clocks(header.clocks)
     alias_map = normalize_clock_aliases(header.clock_aliases)
     if alias_map:
         alias_keys = set(alias_map.keys())
         alias_vals = set(alias_map.values())
         if alias_keys & alias_vals:
             raise ValueError(f"Clock alias chain/cycle in tape header: {alias_map!r}")
-        if len(alias_vals) != 1 or next(iter(alias_vals)) != header.clock_port:
+        if clocks_map:
+            if alias_keys & set(clocks_map.keys()):
+                raise ValueError(f"Tape clock_aliases keys overlap with clocks: {alias_map!r}")
+            if not alias_vals.issubset(set(clocks_map.keys())):
+                raise ValueError(
+                    f"Tape clock_aliases targets {sorted(alias_vals)} not in clocks {sorted(clocks_map)}"
+                )
+        elif len(alias_vals) != 1 or next(iter(alias_vals)) != header.clock_port:
             raise ValueError(
                 f"Tape clock_aliases targets {sorted(alias_vals)} do not match clock_port '{header.clock_port}'"
             )
-    all_clks = set(all_clock_ports_from_manifest(header.clock_port, alias_map))
+    all_clks = set(all_clock_ports_from_manifest(header.clock_port, alias_map, clocks_map))
     rst_alias_map = normalize_reset_aliases(header.reset_aliases)
     rst_alias_keys: set[str] = set()
     rst_alias_primary: str | None = None
@@ -213,6 +227,8 @@ def write_tape(path: str | Path, header: TapeHeader, words: Sequence[int]) -> Pa
         )
     if header.version == 1 and header.clock_aliases:
         raise ValueError("Tape v1 does not support clock_aliases; use version=2")
+    if header.version == 1 and header.clocks:
+        raise ValueError("Tape v1 does not support multi-clock clocks; use version=2")
     if header.version == 1 and header.reset_aliases:
         raise ValueError("Tape v1 does not support reset_aliases; use version=2")
     if header.version >= 2:
@@ -221,6 +237,8 @@ def write_tape(path: str | Path, header: TapeHeader, words: Sequence[int]) -> Pa
             hdr_dict["init_plan_hash"] = header.init_plan_hash
         if header.effective_active_cycles is not None:
             hdr_dict["effective_active_cycles"] = int(header.effective_active_cycles)
+        if header.clocks:
+            hdr_dict["clocks"] = {p: [d, ph] for p, d, ph in sorted(header.clocks)}
         if header.clock_aliases:
             hdr_dict["clock_aliases"] = dict(sorted(header.clock_aliases))
         if header.reset_aliases:
@@ -260,6 +278,8 @@ def read_tape(path: str | Path) -> tuple[TapeHeader, list[int]]:
         raise ValueError(
             f"Invalid tape effective_active_cycles={raw_eff!r} in '{p}' (expected integer)"
         )
+    raw_clocks = hdr_dict.get("clocks") if ver >= 2 else None
+    parsed_clocks = tuple((k, d, ph) for k, (d, ph) in sorted(normalize_clocks(raw_clocks).items())) if raw_clocks else ()
     raw_aliases = hdr_dict.get("clock_aliases") if ver >= 2 else None
     parsed_aliases = tuple(sorted(normalize_clock_aliases(raw_aliases).items())) if raw_aliases else ()
     raw_rst_aliases = hdr_dict.get("reset_aliases") if ver >= 2 else None
@@ -283,6 +303,7 @@ def read_tape(path: str | Path) -> tuple[TapeHeader, list[int]]:
         effective_active_cycles=raw_eff,
         clock_aliases=parsed_aliases,
         reset_aliases=parsed_rst_aliases,
+        clocks=parsed_clocks,
     )
     _validate_tape_header(header)
     body_bytes = data[16 + hdr_len :]
@@ -373,7 +394,13 @@ def validate_tape_manifest_compat(
 ) -> list[dict]:
     """Validate manifest clock, input pin schema, init_policy, and init_plan_hash against a .tape header."""
     public_unreset = resolve_injectable_unreset_dffs(manifest)
-    if header.clock_port != manifest.get("clock_port"):
+    target_clocks = normalize_clocks(manifest.get("clocks"))
+    tape_clocks = normalize_clocks(header.clocks)
+    if tape_clocks != target_clocks:
+        raise ValueError(
+            f"Tape clocks {tape_clocks!r} do not match {label} manifest clocks {target_clocks!r}"
+        )
+    if not target_clocks and header.clock_port != manifest.get("clock_port"):
         raise ValueError(
             f"Tape clock_port '{header.clock_port}' does not match {label} manifest "
             f"clock_port '{manifest.get('clock_port')}'"
@@ -385,7 +412,7 @@ def validate_tape_manifest_compat(
             f"Tape clock_aliases {tape_aliases!r} does not match {label} manifest "
             f"clock_aliases {target_aliases!r}"
         )
-    target_clks = set(all_clock_ports_from_manifest(manifest.get("clock_port"), target_aliases))
+    target_clks = set(all_clock_ports_from_manifest(manifest.get("clock_port"), target_aliases, target_clocks))
     target_rst_aliases = normalize_reset_aliases(manifest.get("reset_aliases"))
     tape_rst_aliases = normalize_reset_aliases(header.reset_aliases)
     if tape_rst_aliases != target_rst_aliases:
@@ -553,6 +580,12 @@ def _derive_prebuild_dep_args(manifest: dict) -> tuple[list[str], list[str]]:
     if recipe.get("frontend_used") == "slang":
         sv_std = str(recipe.get("sv_std") or "1800-2017")
         flags.extend(["--default-language", sv_std])
+    if recipe.get("ignore_timing", True):
+        flags.append("--no-timing")
+    raw_params = recipe.get("params")
+    if isinstance(raw_params, dict):
+        for pk, pv in sorted(raw_params.items()):
+            flags.append(f"-G{pk}={pv}")
     return defines, flags
 
 
@@ -562,6 +595,8 @@ def verify_manifest_source_hashes(
     *,
     label: str = "target",
     include_dirs: Sequence[str | Path] | None = None,
+    lib_dirs: Sequence[str | Path] | None = None,
+    lib_exts: Sequence[str] | None = None,
     filelists: Sequence[str | Path] | None = None,
 ) -> bool:
     """Verify on-disk RTL source, header, and filelist SHA-256 hashes match manifest provenance.
@@ -786,6 +821,20 @@ def verify_manifest_source_hashes(
             raw_incs = prov.get("include_dirs") if "include_dirs" in prov else manifest.get("include_dirs", [])
             eff_incs = [Path(d).resolve() for d in (raw_incs or ())]
 
+        if lib_dirs is not None:
+            eff_libs = [Path(d).resolve() for d in lib_dirs]
+        else:
+            prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+            raw_libs = prov.get("lib_dirs") if "lib_dirs" in prov else manifest.get("lib_dirs", [])
+            eff_libs = [Path(d).resolve() for d in (raw_libs or ())]
+
+        if lib_exts is not None:
+            eff_lexts = [str(e) for e in lib_exts]
+        else:
+            prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+            raw_lexts = prov.get("lib_exts") if "lib_exts" in prov else manifest.get("lib_exts", [])
+            eff_lexts = [str(e) for e in (raw_lexts or ())]
+
         from rtljet.toolchain import find_verilator
 
         verilator_exe = find_verilator()
@@ -803,6 +852,9 @@ def verify_manifest_source_hashes(
                 effective_sources,
                 include_dirs=verilator_incs,
                 defines=pre_defs,
+                lib_dirs=eff_libs,
+                lib_exts=eff_lexts,
+                top=str(manifest.get("module") or "") or None,
                 extra_flags=pre_flags,
                 verilator_exe=verilator_exe,
             )
@@ -810,8 +862,29 @@ def verify_manifest_source_hashes(
             raise ValueError(
                 f"{label} pre-build dependency resolution failed during provenance verification: {exc}"
             ) from exc
+        rec_params_raw = recipe.get("params") if isinstance(recipe, Mapping) else None
+        rec_params_map = (
+            {str(k): str(v) for k, v in rec_params_raw.items()}
+            if isinstance(rec_params_raw, Mapping)
+            else {}
+        )
+        live_dep_paths = [dep_p for dep_p, _ in live_deps]
+        live_readmem = discover_readmem_deps(
+            live_dep_paths,
+            params=rec_params_map,
+            defines=pre_defs,
+            search_dirs=eff_incs,
+            cwd=Path.cwd(),
+            strict=True,
+            top=str(manifest.get("module") or "") or None,
+        )
+        seen_live = {dep_p.resolve() for dep_p, _ in live_deps}
+        for rm_p in live_readmem:
+            if rm_p.resolve() not in seen_live and rm_p.is_file():
+                seen_live.add(rm_p.resolve())
+                live_deps.append((rm_p.resolve(), hashlib.sha256(rm_p.read_bytes()).hexdigest()))
         actual_logical = sorted(
-            (compute_logical_dep_name(dep_p, effective_sources, eff_incs), dep_sha)
+            (compute_logical_dep_name(dep_p, effective_sources, eff_incs, lib_dirs=eff_libs), dep_sha)
             for dep_p, dep_sha in live_deps
         )
         if actual_logical != expected_logical:
@@ -874,7 +947,31 @@ def export_gpu_tape(
     if not kernel_path.is_file():
         raise FileNotFoundError(f"Compiled GPU artifact not found: {kernel_path}")
 
-    actual_hash = hashlib.sha256(kernel_path.read_bytes()).hexdigest()[:16]
+    ptx_bytes = kernel_path.read_bytes()
+    mem_init_bytes = int(manifest.get("mem_init_bytes", 0))
+    raw_mem_init_file = manifest.get("mem_init_file")
+    mem_init_sha256 = str(manifest.get("mem_init_sha256", "") or "")
+    if mem_init_bytes > 0:
+        init_p_chk = Path(raw_mem_init_file) if raw_mem_init_file else None
+        if init_p_chk is None or not init_p_chk.is_file():
+            raise FileNotFoundError(
+                f"Manifest references missing $mem_v2 init template file: {raw_mem_init_file}"
+            )
+        init_blob_chk = init_p_chk.read_bytes()
+        if len(init_blob_chk) != mem_init_bytes:
+            raise ValueError(
+                f"$mem_v2 init template size mismatch: expected {mem_init_bytes} B, got {len(init_blob_chk)} B"
+            )
+        actual_init_sha = hashlib.sha256(init_blob_chk).hexdigest()
+        if mem_init_sha256 and actual_init_sha != mem_init_sha256:
+            raise ValueError(
+                f"$mem_v2 init template SHA-256 mismatch: expected {mem_init_sha256}, got {actual_init_sha}"
+            )
+        actual_hash = hashlib.sha256(
+            ptx_bytes + b"|mem_init:" + actual_init_sha.encode("ascii")
+        ).hexdigest()[:16]
+    else:
+        actual_hash = hashlib.sha256(ptx_bytes).hexdigest()[:16]
     manifest_hash = manifest.get("artifact_hash")
     if not manifest_hash or actual_hash != manifest_hash:
         raise RuntimeError(
@@ -978,6 +1075,7 @@ def export_gpu_tape(
             d_thresh = ctypes.c_uint64(0)
             d_metrics = ctypes.c_uint64(0)
             d_gmem = ctypes.c_uint64(0)
+            d_mem_init = ctypes.c_uint64(0)
             try:
                 d_sig = ctx.alloc_u32(d_sig_count)
                 d_fail = ctx.alloc_u32(fail_u32_count)
@@ -997,12 +1095,16 @@ def export_gpu_tape(
                 d_metrics = ctx.alloc_u64(n_metrics)
                 ctx.zero_u32(d_sig, d_sig_count)
                 ctx.zero_u32(d_fail, fail_u32_count)
-                if raw_cov_bins > 0:
+                if cov_u32_count > 0:
                     if wit_base_u32 > 0:
                         ctx.zero_u32(d_cov, wit_base_u32)
-                    wit_words = cov_u32_count - wit_base_u32
+                    wit_words = 2 * raw_cov_bins
                     if wit_words > 0:
                         ctx.fill_u32(ctypes.c_uint64(d_cov.value + wit_base_u32 * 4), wit_words, 0xFFFFFFFF)
+                    tail_off = wit_base_u32 + wit_words
+                    tail_words = cov_u32_count - tail_off
+                    if tail_words > 0:
+                        ctx.zero_u32(ctypes.c_uint64(d_cov.value + tail_off * 4), tail_words)
                 else:
                     ctx.zero_u32(d_cov, n_cov)
                 ctx.zero_u32(d_tape, d_tape_alloc)
@@ -1048,6 +1150,27 @@ def export_gpu_tape(
                     ctx.zero_bytes(d_gmem, total_gmem_bytes)
                     a11 = ctypes.c_uint64(d_gmem.value)
                     arg_list.append(ctypes.addressof(a11))
+                if mem_init_bytes > 0:
+                    init_p = Path(raw_mem_init_file) if raw_mem_init_file else None
+                    if init_p is None or not init_p.is_file():
+                        raise FileNotFoundError(
+                            f"Manifest references missing $mem_v2 init template file: {raw_mem_init_file}"
+                        )
+                    init_blob = init_p.read_bytes()
+                    if len(init_blob) != mem_init_bytes:
+                        raise ValueError(
+                            f"$mem_v2 init template size mismatch: expected {mem_init_bytes} B, got {len(init_blob)} B"
+                        )
+                    if mem_init_sha256:
+                        actual_sha = hashlib.sha256(init_blob).hexdigest()
+                        if actual_sha != mem_init_sha256:
+                            raise ValueError(
+                                f"$mem_v2 init template SHA-256 mismatch: expected {mem_init_sha256}, got {actual_sha}"
+                            )
+                    d_mem_init = ctx.alloc_bytes(mem_init_bytes)
+                    ctx.htod_bytes(d_mem_init, init_blob)
+                    a12 = ctypes.c_uint64(d_mem_init.value)
+                    arg_list.append(ctypes.addressof(a12))
                 arg_ptrs = tuple(arg_list)
                 # Single workgroup launch!
                 ctx.launch_and_time(fn, 1, block_size, arg_ptrs)
@@ -1071,7 +1194,7 @@ def export_gpu_tape(
                     )
                     effective_active_cycles = None
             finally:
-                for buf in (d_gmem, d_metrics, d_thresh, d_tape, d_cov, d_fail, d_sig):
+                for buf in (d_mem_init, d_gmem, d_metrics, d_thresh, d_tape, d_cov, d_fail, d_sig):
                     if buf.value:
                         try:
                             ctx.free(buf)
@@ -1169,6 +1292,7 @@ def export_gpu_tape(
         effective_active_cycles=effective_active_cycles,
         clock_aliases=tuple(sorted(normalize_clock_aliases(manifest.get("clock_aliases")).items())),
         reset_aliases=tuple(sorted(normalize_reset_aliases(manifest.get("reset_aliases")).items())),
+        clocks=tuple((k, d, ph) for k, (d, ph) in sorted(normalize_clocks(manifest.get("clocks")).items())),
     )
     write_tape(tape_out, header, tape_words)
     return header
@@ -1214,8 +1338,12 @@ def _generate_dumb_tape_verilator_cpp(
     """Generate a pure dumb Verilator pin-tape replayer (ZERO stimulus/channel logic)."""
     top = validate_top_identifier(str(header.module))
     clk = header.clock_port
+    clocks = normalize_clocks(manifest.get("clocks")) or normalize_clocks(header.clocks)
     clock_aliases = normalize_clock_aliases(manifest.get("clock_aliases")) or normalize_clock_aliases(header.clock_aliases)
-    all_clks = [validate_cpp_identifier(c, kind="clock port") for c in all_clock_ports_from_manifest(clk, clock_aliases)]
+    all_clks = [
+        validate_cpp_identifier(c, kind="clock port")
+        for c in all_clock_ports_from_manifest(clk, clock_aliases, clocks)
+    ]
     reset_aliases = normalize_reset_aliases(manifest.get("reset_aliases")) or normalize_reset_aliases(header.reset_aliases)
     for alias, prim in reset_aliases.items():
         validate_cpp_identifier(alias, kind="reset alias")
@@ -1225,6 +1353,14 @@ def _generate_dumb_tape_verilator_cpp(
         validate_cpp_identifier(p.name, kind="input port")
     for p in outputs:
         validate_cpp_identifier(str(p["name"]), kind="output port")
+
+    rst_port = manifest.get("reset_port")
+    rst_low = bool(manifest.get("reset_active_low", False))
+    all_rsts = [
+        validate_cpp_identifier(r, kind="reset port")
+        for r in all_reset_ports_from_manifest(rst_port, reset_aliases)
+    ]
+    rst_prime_lines = emit_verilator_reset_prime_lines(all_clks, all_rsts, rst_low, indent="  ")
 
     drive_lines, _ = emit_verilator_tape_drive_lines(
         header.port_schema, row_var="row", reset_aliases=reset_aliases
@@ -1261,8 +1397,9 @@ def _generate_dumb_tape_verilator_cpp(
     trace_dump0 = "      if (tfp) tfp->dump(static_cast<uint64_t>(cyc) * UINT64_C(10));" if trace_fmt else ""
     trace_dump1 = "      if (tfp) tfp->dump(static_cast<uint64_t>(cyc) * UINT64_C(10) + UINT64_C(5));" if trace_fmt else ""
     trace_close = "  if (tfp) { tfp->close(); delete tfp; }" if trace_fmt else ""
-    clk_lo = "\n".join(f"      dut->{c} = 0;" for c in all_clks)
-    clk_hi = "\n".join(f"      dut->{c} = 1;" for c in all_clks)
+    clk_lo, clk_hi, clk_post_lo = emit_verilator_clock_lines(
+        all_clks, clocks=clocks, clock_aliases=clock_aliases, indent="      ", eval_indent="    "
+    )
 
     public_unreset = resolve_injectable_unreset_dffs(manifest)
     root_inc = f'#include "V{top}___024root.h"' if public_unreset else ""
@@ -1338,7 +1475,7 @@ int main(int argc, char** argv) {{
 {chr(10).join(rinit_lines)}
 {trace_decl}
 {trace_open}
-  uint32_t sig = {sig_init_expr};
+{rst_prime_lines}  uint32_t sig = {sig_init_expr};
   for (uint32_t cyc = 0; cyc < total_cycles; ++cyc) {{
     const uint32_t* row = body.empty() ? nullptr : &body[static_cast<size_t>(cyc) * wpc];
     bool is_active = (cyc >= reset_cycles) && ((cyc - reset_cycles) < eff_active_cycles);
@@ -1351,7 +1488,7 @@ int main(int argc, char** argv) {{
 {trace_dump0}
 {clk_hi}
     dut->eval();
-{trace_dump1}
+{trace_dump1}{clk_post_lo}
   }}
 {trace_close}
   delete dut;
@@ -1469,7 +1606,7 @@ int main(int argc, char** argv) {{
 {chr(10).join(rinit_lines)}
 {trace_decl}
 {trace_open}
-  uint32_t sig = {sig_init_expr};
+{rst_prime_lines}  uint32_t sig = {sig_init_expr};
   for (uint32_t cyc = 0; cyc < total_cycles; ++cyc) {{
     const uint32_t* row = body.empty() ? nullptr : &body[static_cast<size_t>(cyc) * wpc];
     bool is_active = (cyc >= reset_cycles) && ((cyc - reset_cycles) < eff_active_cycles);
@@ -1491,7 +1628,7 @@ int main(int argc, char** argv) {{
 {trace_dump0}
 {clk_hi}
     dut->eval();
-{trace_dump1}
+{trace_dump1}{clk_post_lo}
   }}
 {trace_close}
   delete dut;
@@ -1524,6 +1661,8 @@ def replay_tape_verilator(
     waveform_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -1551,7 +1690,13 @@ def replay_tape_verilator(
         raise ValueError(
             f"Tape module '{header.module}' does not match manifest module '{manifest.get('module')}'"
         )
-    if header.clock_port != manifest.get("clock_port"):
+    manifest_clocks = normalize_clocks(manifest.get("clocks"))
+    tape_clocks = normalize_clocks(header.clocks)
+    if tape_clocks != manifest_clocks:
+        raise ValueError(
+            f"Tape clocks {tape_clocks!r} do not match manifest {manifest_clocks!r}"
+        )
+    if not manifest_clocks and header.clock_port != manifest.get("clock_port"):
         raise ValueError(
             f"Tape clock_port '{header.clock_port}' does not match manifest '{manifest.get('clock_port')}'"
         )
@@ -1585,14 +1730,26 @@ def replay_tape_verilator(
         validate_tape_manifest_compat(manifest, header, label="target")
 
     # Verify provenance BEFORE Verilator build or cache lookup (for both strict and cross_build replay)
+    from rtljet.repro.verilator import resolve_manifest_lib_args
+
     src_list, eff_incdirs, eff_defines, _rtl_prov_ok = resolve_repro_overrides(
         manifest,
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
         label="manifest",
+    )
+    eff_libdirs, eff_libexts = resolve_manifest_lib_args(
+        manifest,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
+        filelists=filelists,
+        filelists_rel=filelists_rel,
+        ordered_filelists=ordered_filelists,
     )
 
     wf_path = Path(waveform_out).resolve() if waveform_out else None
@@ -1623,6 +1780,8 @@ def replay_tape_verilator(
             extra_flags=("--no-assert",),
             include_dirs=eff_incdirs,
             defines=eff_defines,
+            lib_dirs=eff_libdirs,
+            lib_exts=eff_libexts,
             trace_fmt=trace_fmt,
             public_flat_rw=bool(resolve_injectable_unreset_dffs(manifest)),
             clock_aliases=manifest_aliases,
@@ -1705,6 +1864,8 @@ def reproduce_from_tape(
     tape_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -1722,6 +1883,8 @@ def reproduce_from_tape(
         manifest,
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
@@ -1755,6 +1918,8 @@ def reproduce_from_tape(
         waveform_out=wf_path,
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,

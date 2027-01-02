@@ -25,8 +25,12 @@ from rtljet.compiler.prng import StreamMatrix
 from rtljet.compiler.stimulus import InputConstraint
 from rtljet.compiler.warp_kway import emit_warp_kway_ir
 from rtljet.compiler.word import emit_word_ir
-from rtljet.frontend.filelist import resolve_design_inputs, validate_top_identifier
-from rtljet.frontend.netlist import Netlist, load_yosys_json
+from rtljet.frontend.filelist import (
+    normalize_param_overrides,
+    resolve_design_inputs,
+    validate_top_identifier,
+)
+from rtljet.frontend.netlist import Netlist, load_yosys_json, normalize_clocks
 from rtljet.frontend.yosys import SynthesisResult, synthesize_design, validate_frontend_name
 from rtljet.runtime.cuda import detect_gpu
 from rtljet.toolchain import find_tool
@@ -653,6 +657,9 @@ def compile_design(
     arch: str = "auto",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Mapping[str, int | str] | None = None,
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -660,6 +667,7 @@ def compile_design(
     synthesis_define: bool = True,
     ignore_assertions: bool = False,
     clock_port: str | None = None,
+    clocks: Mapping[str, int | tuple[int, int]] | None = None,
     clock_aliases: Mapping[str, str] | None = None,
     reset_port: str | None = None,
     reset_aliases: Mapping[str, str] | None = None,
@@ -677,6 +685,16 @@ def compile_design(
     random_init: bool = False,
 ) -> CompileArtifacts:
     """Compile Verilog/SV sources (or filelists / pre-synthesized Yosys JSON) to NVPTX64 PTX/CUBIN."""
+    if isinstance(reset_cycles, bool) or not isinstance(reset_cycles, int) or not (0 <= reset_cycles <= 0x7FFFFFFF):
+        raise ValueError(
+            f"RTLJ_COMPILE_INVALID_ARG: reset_cycles must be an integer in [0, 2147483647], got {reset_cycles!r}"
+        )
+    if block_size is not None and (
+        isinstance(block_size, bool) or not isinstance(block_size, int) or not (1 <= block_size <= 1024)
+    ):
+        raise ValueError(
+            f"RTLJ_COMPILE_INVALID_ARG: block_size must be an integer in [1, 1024], got {block_size!r}"
+        )
     fl_spec = resolve_design_inputs(
         sources,
         filelists=filelists,
@@ -684,11 +702,16 @@ def compile_design(
         ordered_filelists=ordered_filelists,
         include_dirs=include_dirs,
         defines=defines,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         allow_empty=False,
     )
     src_paths = list(fl_spec.sources)
     eff_incdirs = list(fl_spec.include_dirs)
     eff_defines = list(fl_spec.defines)
+    eff_libdirs = list(fl_spec.lib_dirs)
+    eff_libexts = list(fl_spec.lib_exts)
+    eff_params = dict(normalize_param_overrides(params))
 
     validate_frontend_name(frontend)
     if arch == "auto":
@@ -699,11 +722,13 @@ def compile_design(
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
+    norm_clocks = normalize_clocks(clocks)
     is_json_input = len(src_paths) == 1 and src_paths[0].suffix.lower() == ".json"
     reqs = requested_features(
         random_init=bool(random_init),
         input_constraints=bool(input_constraints),
         mid_reset_prob=mid_reset_prob,
+        multi_clock=bool(norm_clocks),
     )
 
     stage_dir = out_root / f".staging_{os.getpid()}_{secrets.token_hex(6)}"
@@ -714,7 +739,11 @@ def compile_design(
             netlist_json_final = src_paths[0].resolve()
             stage_netlist_json: Path | None = None
             netlist: Netlist = load_yosys_json(
-                netlist_json_final, top=top, clock_aliases=clock_aliases, reset_aliases=reset_aliases
+                netlist_json_final,
+                top=top,
+                clocks=norm_clocks or None,
+                clock_aliases=clock_aliases,
+                reset_aliases=reset_aliases,
             )
             resolved_top = validate_top_identifier(netlist.module_name)
             nl_stats = netlist.stats()
@@ -741,13 +770,20 @@ def compile_design(
                     mode="word",
                     include_dirs=eff_incdirs,
                     defines=eff_defines,
+                    lib_dirs=eff_libdirs,
+                    lib_exts=eff_libexts,
+                    params=eff_params or None,
                     frontend=frontend,
                     synthesis_define=synthesis_define,
                     ignore_assertions=ignore_assertions,
                     delete_print=True,
                 )
                 probe_nl = load_yosys_json(
-                    probe_res.netlist_path, top=resolved_top, clock_aliases=clock_aliases, reset_aliases=reset_aliases
+                    probe_res.netlist_path,
+                    top=resolved_top,
+                    clocks=norm_clocks or None,
+                    clock_aliases=clock_aliases,
+                    reset_aliases=reset_aliases,
                 )
                 chosen_mode = probe_nl.stats().recommended_mode
                 if not supports_features(chosen_mode, reqs):
@@ -760,6 +796,9 @@ def compile_design(
                         mode="bitsliced",
                         include_dirs=eff_incdirs,
                         defines=eff_defines,
+                        lib_dirs=eff_libdirs,
+                        lib_exts=eff_libexts,
+                        params=eff_params or None,
                         frontend=frontend,
                         synthesis_define=synthesis_define,
                         ignore_assertions=ignore_assertions,
@@ -782,13 +821,20 @@ def compile_design(
                     mode=synth_mode,
                     include_dirs=eff_incdirs,
                     defines=eff_defines,
+                    lib_dirs=eff_libdirs,
+                    lib_exts=eff_libexts,
+                    params=eff_params or None,
                     frontend=frontend,
                     synthesis_define=synthesis_define,
                     ignore_assertions=ignore_assertions,
                     delete_print=True,
                 )
                 netlist = load_yosys_json(
-                    synth_res.netlist_path, top=resolved_top, clock_aliases=clock_aliases, reset_aliases=reset_aliases
+                    synth_res.netlist_path,
+                    top=resolved_top,
+                    clocks=norm_clocks or None,
+                    clock_aliases=clock_aliases,
+                    reset_aliases=reset_aliases,
                 )
             stage_netlist_json = synth_res.netlist_path
             netlist_json_final = out_root / f"{resolved_top}.{chosen_mode}.json"
@@ -920,6 +966,8 @@ def compile_design(
                 "frontend_requested": "prebuilt_json",
                 "sources": [str(p.resolve()) for p in src_paths],
                 "include_dirs": [str(d.resolve()) for d in eff_incdirs],
+                "lib_dirs": [str(d.resolve()) for d in eff_libdirs],
+                "lib_exts": list(eff_libexts),
                 "filelists": [],
                 "filelist_hashes": {},
                 "filelist_digest": "",
@@ -937,10 +985,21 @@ def compile_design(
                 "frontend_requested": fe_requested,
                 "sources": [str(p.resolve()) for p in src_paths],
                 "include_dirs": [str(d.resolve()) for d in eff_incdirs],
+                "lib_dirs": [str(d.resolve()) for d in eff_libdirs],
+                "lib_exts": list(eff_libexts),
                 "filelists": [str(f) for f in fl_spec.filelist_paths],
                 "filelist_hashes": dict(fl_spec.filelist_hashes),
                 "filelist_digest": fl_spec.resolved_digest if fl_spec.filelist_paths else "",
             }
+
+        mem_init_path: Path | None = None
+        stage_mem_init: Path | None = None
+        mem_init_sha256 = ""
+        if emit.mem_init_bytes > 0:
+            mem_init_sha256 = hashlib.sha256(emit.mem_init_blob).hexdigest()
+            mem_init_path = out_root / f"{resolved_top}.{chosen_mode}.mem_init.bin"
+            stage_mem_init = stage_dir / f"{resolved_top}.{chosen_mode}.mem_init.bin"
+            stage_mem_init.write_bytes(emit.mem_init_blob)
 
         stats_dict = {
             "module": resolved_top,
@@ -957,10 +1016,14 @@ def compile_design(
             "shmem_bytes": emit.shmem_bytes,
             "gmem_mem_bytes_per_inst": emit.gmem_mem_bytes_per_inst,
             "mem_placements": list(emit.mem_placements),
+            "mem_init_bytes": emit.mem_init_bytes,
+            "mem_init_file": str(mem_init_path) if mem_init_path is not None else None,
+            "mem_init_sha256": mem_init_sha256,
             "block_size": resolved_bs,
             "kway": kway_meta.get("kway", 1),
             "cut_words": kway_meta.get("cut_words", 0),
             "clock_port": emit.clock_port,
+            "clocks": {k: [d, ph] for k, (d, ph) in sorted(emit.clocks.items())},
             "clock_aliases": dict(emit.clock_aliases),
             "reset_port": emit.reset_port,
             "reset_aliases": dict(emit.reset_aliases),
@@ -975,7 +1038,10 @@ def compile_design(
             "ignore_assertions": bool(ignore_assertions) if not is_json_input else False,
             "sources": provenance_block["sources"],
             "include_dirs": provenance_block["include_dirs"],
+            "lib_dirs": provenance_block["lib_dirs"],
+            "lib_exts": provenance_block["lib_exts"],
             "defines": eff_defines,
+            **({"params": eff_params} if eff_params else {}),
             "filelists": provenance_block["filelists"],
             "filelist_hashes": provenance_block["filelist_hashes"],
             "filelist_digest": provenance_block["filelist_digest"],
@@ -1015,6 +1081,8 @@ def compile_design(
         os.replace(stage_ptx, ptx_path)
         if stage_cubin is not None and cubin_path is not None:
             os.replace(stage_cubin, cubin_path)
+        if stage_mem_init is not None and mem_init_path is not None:
+            os.replace(stage_mem_init, mem_init_path)
         os.replace(stage_manifest, manifest_path)
 
         return CompileArtifacts(

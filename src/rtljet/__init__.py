@@ -39,7 +39,7 @@ from rtljet.verify import (
     u64,
 )
 
-__version__ = "0.1.5"
+__version__ = "0.2.0"
 
 
 def compile(
@@ -51,6 +51,9 @@ def compile(
     arch: str = "auto",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Mapping[str, int | str] | None = None,
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -58,6 +61,7 @@ def compile(
     synthesis_define: bool = True,
     ignore_assertions: bool = False,
     clock_port: str | None = None,
+    clocks: Mapping[str, int | tuple[int, int]] | None = None,
     clock_aliases: Mapping[str, str] | None = None,
     reset_port: str | None = None,
     reset_aliases: Mapping[str, str] | None = None,
@@ -80,6 +84,9 @@ def compile(
         arch=arch,
         include_dirs=include_dirs,
         defines=defines,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
+        params=params,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
@@ -87,6 +94,7 @@ def compile(
         synthesis_define=synthesis_define,
         ignore_assertions=ignore_assertions,
         clock_port=clock_port,
+        clocks=clocks,
         clock_aliases=clock_aliases,
         reset_port=reset_port,
         reset_aliases=reset_aliases,

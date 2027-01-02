@@ -12,6 +12,7 @@ from typing import Sequence
 
 from rtljet.compiler.prng import PHILOX_CPP_HELPER, SIG_INIT, SIG_MIX_CPP_HELPER
 from rtljet.frontend.filelist import validate_cpp_identifier, validate_top_identifier
+from rtljet.frontend.netlist import normalize_clocks
 from rtljet.repro.tape import (
     TapeHeader,
     TapePortSchema,
@@ -23,10 +24,14 @@ from rtljet.repro.tape import (
 from rtljet.repro.verilator import (
     _build_cached_verilator_binary,
     all_clock_ports_from_manifest,
+    all_reset_ports_from_manifest,
     emit_random_init_verilator_lines,
+    emit_verilator_clock_lines,
+    emit_verilator_reset_prime_lines,
     normalize_clock_aliases,
     normalize_reset_aliases,
     resolve_injectable_unreset_dffs,
+    resolve_manifest_lib_args,
     resolve_repro_overrides,
 )
 
@@ -57,6 +62,7 @@ class TapeDiffResult:
     tape_path: Path
     check_reset_cycles: bool = False
     rtl_provenance_verified: bool = True
+    ports_compared: tuple[str, ...] = ()
 
 
 def _canonical_output_schema(manifest: dict) -> tuple[tuple[str, int], ...]:
@@ -72,8 +78,12 @@ def _generate_diff_verilator_cpp(
     """Generate a tape-invariant Verilator C++ harness capturing per-cycle canonical output limbs."""
     top = validate_top_identifier(str(manifest["module"]))
     clk = manifest.get("clock_port")
+    clocks = normalize_clocks(manifest.get("clocks"))
     clock_aliases = normalize_clock_aliases(manifest.get("clock_aliases"))
-    all_clks = [validate_cpp_identifier(c, kind="clock port") for c in all_clock_ports_from_manifest(clk, clock_aliases)]
+    all_clks = [
+        validate_cpp_identifier(c, kind="clock port")
+        for c in all_clock_ports_from_manifest(clk, clock_aliases, clocks)
+    ]
     reset_aliases = normalize_reset_aliases(manifest.get("reset_aliases"))
     for alias, prim in reset_aliases.items():
         validate_cpp_identifier(alias, kind="reset alias")
@@ -119,8 +129,17 @@ def _generate_diff_verilator_cpp(
                 )
             out_wpc += limbs
 
-    clk_lo = "\n".join(f"      dut->{c} = 0;" for c in all_clks)
-    clk_hi = "\n".join(f"      dut->{c} = 1;" for c in all_clks)
+    clk_lo, clk_hi, clk_post_lo = emit_verilator_clock_lines(
+        all_clks, clocks=clocks, clock_aliases=clock_aliases, indent="      ", eval_indent="    "
+    )
+
+    rst_port = manifest.get("reset_port")
+    rst_low = bool(manifest.get("reset_active_low", False))
+    all_rsts = [
+        validate_cpp_identifier(r, kind="reset port")
+        for r in all_reset_ports_from_manifest(rst_port, reset_aliases)
+    ]
+    rst_prime_lines = emit_verilator_reset_prime_lines(all_clks, all_rsts, rst_low, indent="  ")
 
     public_unreset = resolve_injectable_unreset_dffs(manifest)
     root_inc = f'#include "V{top}___024root.h"' if public_unreset else ""
@@ -199,7 +218,7 @@ int main(int argc, char** argv) {{
   VerilatedContext vl_ctx;
   V{top}* dut = new V{top}(&vl_ctx);
 {chr(10).join(rinit_lines)}
-  uint32_t sig = {SIG_INIT}u;
+{rst_prime_lines}  uint32_t sig = {SIG_INIT}u;
   for (uint32_t cyc = 0; cyc < total_cycles; ++cyc) {{
     const uint32_t* row = body.empty() ? nullptr : &body[static_cast<size_t>(cyc) * wpc];
     uint32_t* out_row = out_buf.empty() ? nullptr : &out_buf[static_cast<size_t>(cyc) * out_wpc];
@@ -212,7 +231,7 @@ int main(int argc, char** argv) {{
     dut->eval();
 {chr(10).join(capture_lines)}
 {clk_hi}
-    dut->eval();
+    dut->eval();{clk_post_lo}
   }}
   delete dut;
 
@@ -251,18 +270,20 @@ def _run_diff_binary(
     header: TapeHeader,
     out_wpc: int,
     *,
+    effective_total_cycles: int | None = None,
     label: str,
 ) -> tuple[int, list[int]]:
-    if header.total_cycles > 0xFFFFFFFF or header.reset_cycles > 0xFFFFFFFF or header.words_per_cycle > 0xFFFFFFFF:
+    run_total = header.total_cycles if effective_total_cycles is None else int(effective_total_cycles)
+    if run_total > 0xFFFFFFFF or header.reset_cycles > 0xFFFFFFFF or header.words_per_cycle > 0xFFFFFFFF:
         raise ValueError(
             f"Tape header counts exceed 32-bit runner limits "
-            f"(total_cycles={header.total_cycles}, reset_cycles={header.reset_cycles}, wpc={header.words_per_cycle})"
+            f"(total_cycles={run_total}, reset_cycles={header.reset_cycles}, wpc={header.words_per_cycle})"
         )
     cmd = [
         str(exe_path),
         str(tape_path),
         str(dump_path),
-        str(header.total_cycles),
+        str(run_total),
         str(header.reset_cycles),
         str(header.words_per_cycle),
         str(header.seed & 0xFFFFFFFF),
@@ -281,7 +302,7 @@ def _run_diff_binary(
     if not out_lines:
         raise RuntimeError(f"Verilator diff runner ({label}) produced empty sig channel")
     sig = int(out_lines[-1], 16)
-    expected_words = header.total_cycles * out_wpc
+    expected_words = run_total * out_wpc
     raw = dump_path.read_bytes()
     if len(raw) != expected_words * 4:
         raise RuntimeError(
@@ -362,11 +383,13 @@ def diff_tape_rtl(
                 f"Unknown output port(s) in diff filter: {unknown_out}; available: {sorted(avail_out)}"
             )
     start_cyc = 0 if check_reset_cycles else header.reset_cycles
-    cycles_compared = header.total_cycles - start_cyc
+    eff_active = header.effective_active_cycles if header.effective_active_cycles is not None else header.cycles
+    eff_total = header.reset_cycles + eff_active
+    cycles_compared = eff_total - start_cyc
     if cycles_compared <= 0:
         raise ValueError(
             f"diff_tape_rtl comparison window is empty "
-            f"(cycles_compared={cycles_compared}, total_cycles={header.total_cycles}, "
+            f"(cycles_compared={cycles_compared}, total_cycles={eff_total}, "
             f"reset_cycles={header.reset_cycles}, check_reset_cycles={check_reset_cycles})"
         )
 
@@ -379,6 +402,12 @@ def diff_tape_rtl(
         ordered_filelists=gold_ordered_filelists,
         label="gold",
     )
+    gold_libdirs, gold_libexts = resolve_manifest_lib_args(
+        gold_manifest,
+        filelists=gold_filelists,
+        filelists_rel=gold_filelists_rel,
+        ordered_filelists=gold_ordered_filelists,
+    )
     gate_srcs, gate_incdirs, gate_defines, gate_prov_ok = resolve_repro_overrides(
         gate_manifest,
         sources=gate_sources,
@@ -387,6 +416,12 @@ def diff_tape_rtl(
         filelists_rel=gate_filelists_rel,
         ordered_filelists=gate_ordered_filelists,
         label="gate",
+    )
+    gate_libdirs, gate_libexts = resolve_manifest_lib_args(
+        gate_manifest,
+        filelists=gate_filelists,
+        filelists_rel=gate_filelists_rel,
+        ordered_filelists=gate_ordered_filelists,
     )
     both_prov_ok = gold_prov_ok and gate_prov_ok
 
@@ -406,6 +441,7 @@ def diff_tape_rtl(
         if port_filter is not None
         else out_layout
     )
+    compared_port_names = tuple(entry[0] for entry in compare_layout)
 
     with tempfile.TemporaryDirectory(prefix="rtljet_diff_") as td:
         work = Path(td)
@@ -423,6 +459,8 @@ def diff_tape_rtl(
             extra_flags=("--no-assert",),
             include_dirs=gold_incdirs,
             defines=gold_defines,
+            lib_dirs=gold_libdirs,
+            lib_exts=gold_libexts,
             public_flat_rw=bool(gold_unreset),
             clock_aliases=normalize_clock_aliases(gold_manifest.get("clock_aliases")),
             reset_aliases=normalize_reset_aliases(gold_manifest.get("reset_aliases")),
@@ -441,6 +479,8 @@ def diff_tape_rtl(
             extra_flags=("--no-assert",),
             include_dirs=gate_incdirs,
             defines=gate_defines,
+            lib_dirs=gate_libdirs,
+            lib_exts=gate_libexts,
             public_flat_rw=bool(gate_unreset),
             clock_aliases=normalize_clock_aliases(gate_manifest.get("clock_aliases")),
             reset_aliases=normalize_reset_aliases(gate_manifest.get("reset_aliases")),
@@ -449,13 +489,27 @@ def diff_tape_rtl(
         )
 
         gold_sig, gold_words = _run_diff_binary(
-            gold_exe, tpath, work / "gold.bin", work / "gold.sig", header, out_wpc, label="gold"
+            gold_exe,
+            tpath,
+            work / "gold.bin",
+            work / "gold.sig",
+            header,
+            out_wpc,
+            effective_total_cycles=eff_total,
+            label="gold",
         )
         gate_sig, gate_words = _run_diff_binary(
-            gate_exe, tpath, work / "gate.bin", work / "gate.sig", header, out_wpc, label="gate"
+            gate_exe,
+            tpath,
+            work / "gate.bin",
+            work / "gate.sig",
+            header,
+            out_wpc,
+            effective_total_cycles=eff_total,
+            label="gate",
         )
 
-    for cyc in range(start_cyc, header.total_cycles):
+    for cyc in range(start_cyc, eff_total):
         base = cyc * out_wpc
         mismatches: list[PortMismatch] = []
         for pname, pw, off, limbs in compare_layout:
@@ -481,6 +535,7 @@ def diff_tape_rtl(
                 tape_path=tpath,
                 check_reset_cycles=check_reset_cycles,
                 rtl_provenance_verified=both_prov_ok,
+                ports_compared=compared_port_names,
             )
 
     return TapeDiffResult(
@@ -493,4 +548,5 @@ def diff_tape_rtl(
         tape_path=tpath,
         check_reset_cycles=check_reset_cycles,
         rtl_provenance_verified=both_prov_ok,
+        ports_compared=compared_port_names,
     )

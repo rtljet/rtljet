@@ -504,6 +504,17 @@ class CudaContext:
             self.lib.cuMemcpyHtoD_v2(dptr, host, ctypes.c_size_t(len(values) * 4)),
         )
 
+    def htod_bytes(self, dptr: ctypes.c_uint64, data: bytes | bytearray | memoryview) -> None:
+        if not data:
+            return
+        raw = bytes(data) if not isinstance(data, bytes) else data
+        host = ctypes.create_string_buffer(raw, len(raw))
+        _check(
+            self.lib,
+            "cuMemcpyHtoD_v2",
+            self.lib.cuMemcpyHtoD_v2(dptr, host, ctypes.c_size_t(len(raw))),
+        )
+
     def launch_and_time(
         self,
         fn: ctypes.c_void_p,

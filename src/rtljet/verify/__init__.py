@@ -54,6 +54,7 @@ from rtljet.verify.kernel import (
     u32,
     u64,
 )
+from rtljet.verify.line_coverage import LineCoverageReport
 from rtljet.verify.sequencer import SeqHelperRef, await_until, seq_task, sequencer, tick
 
 __all__ = [
@@ -75,6 +76,7 @@ __all__ = [
     "FullRandom",
     "InspectBlockedError",
     "KernelRef",
+    "LineCoverageReport",
     "Mask",
     "RandomBits",
     "RandomWords",

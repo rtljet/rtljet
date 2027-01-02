@@ -103,6 +103,105 @@ def validate_define_entry(entry: str, *, location: str | None = None, filelist_s
     return entry
 
 
+_LIBEXT_RE = re.compile(r"\A\.[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_SV_INT_LIT_RE = re.compile(r"\A[+-]?\d+\Z")
+_SV_BASED_LIT_RE = re.compile(r"\A\d*'[sS]?[bBoOdDhH][0-9a-fA-F_xXzZ?]+\Z")
+_SV_NON_SCALAR_PREFIX_RE = re.compile(
+    r"\A(?:logic|bit|reg|wire|byte|shortint|int|longint|integer|struct|union|enum|typedef|type|interface)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_param_overrides(
+    params: Mapping[str, int | str] | None,
+) -> tuple[tuple[str, str], ...]:
+    """Validate and normalize top-level scalar RTL parameter overrides into canonical sorted ``(KEY, SV_LITERAL)`` pairs.
+
+    Supports integer, boolean, Verilog sized literals (e.g. ``8'h5A``), and scalar string values.
+    Rejects SystemVerilog ``parameter type`` / struct / unpacked-array expressions with an actionable hint.
+    """
+    if not params:
+        return ()
+    if not isinstance(params, Mapping):
+        raise ValueError(
+            f"RTLJ_INVALID_IDENTIFIER: params must be a mapping of parameter name -> int | str, got {type(params).__name__}."
+        )
+    out: dict[str, str] = {}
+    for raw_k, raw_v in params.items():
+        if not isinstance(raw_k, str) or not raw_k or not _IDENT_RE.fullmatch(raw_k):
+            raise ValueError(
+                f"RTLJ_INVALID_IDENTIFIER: invalid RTL parameter name {raw_k!r}; "
+                "must match ^[A-Za-z_][A-Za-z0-9_]*$."
+            )
+        if isinstance(raw_v, bool):
+            norm_v = "1" if raw_v else "0"
+        elif isinstance(raw_v, int):
+            norm_v = str(raw_v)
+        elif isinstance(raw_v, str):
+            s = raw_v.strip()
+            if not s or any(ord(ch) < 32 for ch in s):
+                raise ValueError(
+                    f"RTLJ_INVALID_IDENTIFIER: invalid value {raw_v!r} for parameter '{raw_k}'."
+                )
+            if s.startswith(("'{", "{")) or _SV_NON_SCALAR_PREFIX_RE.match(s) or "::" in s:
+                raise ValueError(
+                    f"RTLJ_PARAM_NON_SCALAR: parameter '{raw_k}={raw_v}' appears to be a SystemVerilog "
+                    "type, struct, enum, or unpacked-array parameter that cannot be overridden via scalar "
+                    "-G / params={...}; instantiate the parameterized module inside a thin SV wrapper module "
+                    "with the desired type/struct parameter instead."
+                )
+            if _SV_INT_LIT_RE.fullmatch(s) or _SV_BASED_LIT_RE.fullmatch(s):
+                norm_v = s
+            elif len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+                inner = s[1:-1]
+                if '"' in inner.replace('\\"', ""):
+                    raise ValueError(
+                        f"RTLJ_INVALID_IDENTIFIER: malformed quoted string value {raw_v!r} for parameter '{raw_k}'."
+                    )
+                norm_v = s
+            else:
+                if '"' in s or "'" in s:
+                    raise ValueError(
+                        f"RTLJ_INVALID_IDENTIFIER: invalid scalar literal {raw_v!r} for parameter '{raw_k}'."
+                    )
+                norm_v = f'"{s}"'
+        else:
+            raise ValueError(
+                f"RTLJ_PARAM_NON_SCALAR: parameter '{raw_k}' has unsupported value type {type(raw_v).__name__} "
+                "(expected int or str); SystemVerilog type/struct/array parameters require a thin SV wrapper module."
+            )
+        out[raw_k] = norm_v
+    return tuple(sorted(out.items()))
+
+
+def parse_cli_param_entry(raw: str) -> tuple[str, str]:
+    """Parse a single CLI ``-G KEY=VAL`` argument into a canonical ``(KEY, SV_LITERAL)`` pair."""
+    if not isinstance(raw, str) or "=" not in raw:
+        raise ValueError(
+            f"RTLJ_INVALID_IDENTIFIER: invalid -G parameter override {raw!r}; expected KEY=VAL."
+        )
+    key, val = raw.split("=", 1)
+    pairs = normalize_param_overrides({key.strip(): val.strip()})
+    return pairs[0]
+
+
+def validate_libext_entry(ext: str, *, location: str | None = None, filelist_syntax: bool = False) -> str:
+    """Validate and normalize a library file extension (e.g. ``.v``, ``.sv``, ``.svh``)."""
+    prefix = "RTLJ_FILELIST_SYNTAX_ERROR" if filelist_syntax else "RTLJ_INVALID_IDENTIFIER"
+    loc = f"{location}: " if location else ""
+    if not isinstance(ext, str) or not ext.strip():
+        raise ValueError(f"{prefix}: {loc}empty library extension entry.")
+    norm = ext.strip()
+    if not norm.startswith("."):
+        norm = "." + norm
+    if ".." in norm or "/" in norm or "\\" in norm or not _LIBEXT_RE.fullmatch(norm):
+        raise ValueError(
+            f"{prefix}: {loc}invalid library extension {ext!r}; "
+            "expected a dot-prefixed extension like '.v' or '.sv'."
+        )
+    return norm
+
+
 # ---------------------------------------------------------------------------
 # Unified Filelist Parser (FilelistSpec / parse_filelist / resolve_design_inputs)
 # ---------------------------------------------------------------------------
@@ -117,6 +216,8 @@ class FilelistSpec:
     filelist_paths: tuple[Path, ...]
     filelist_hashes: Mapping[str, str]
     resolved_digest: str
+    lib_dirs: tuple[Path, ...] = ()
+    lib_exts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -364,15 +465,15 @@ def _unsupported_flag_hint(flag_text: str) -> str:
     low = flag_text.lower()
     if low in ("-sverilog", "-sv") or low.startswith("+systemverilogext+") or low.startswith("+1800-"):
         return "use '--frontend slang' / frontend='slang' instead of filelist SV mode flags."
-    if low in ("-y", "-v") or low.startswith("-y") or low.startswith("-v") or low.startswith("+libext+"):
-        return "explicitly list required RTL source files instead of library search flags (-y/-v/+libext+)."
+    if low == "-v" or low.startswith("-v"):
+        return "use '-y <dir>' / '+libext+.v+.sv' or explicitly list required RTL source files instead of '-v'."
     if flag_text.startswith("-G") or flag_text.startswith("-P"):
-        return "external top-level parameter overrides (-G/-P) are not supported inside filelists."
+        return "pass top-level scalar parameter overrides via '-G KEY=VAL' on the CLI or params={...} in Python."
     if low in ("--top", "-top", "--top-module"):
         return "pass the top module via '--top <module>' on the rtljet CLI or top= in the Python API."
     if flag_text == "INCLUDE":
         return "use '-f <file>' or '-F <file>' for nested filelists instead of 'INCLUDE'."
-    return "only -f, -F, +incdir+, -I, +define+, and -D are supported inside filelists."
+    return "only -f, -F, +incdir+, -I, +define+, -D, -y, and +libext+ are supported inside filelists."
 
 
 def _resolve_entry_path(raw: str, base_dir: Path) -> Path:
@@ -403,12 +504,24 @@ def _dedup_defines_last_wins(defs: Sequence[str]) -> tuple[str, ...]:
     )
 
 
+def _dedup_strs_first_wins(items: Sequence[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
 def _compute_resolved_digest(
     sources: Sequence[Path],
     include_dirs: Sequence[Path],
     defines: Sequence[str],
     filelist_paths: Sequence[Path],
     filelist_hashes: Mapping[str, str],
+    lib_dirs: Sequence[Path] = (),
+    lib_exts: Sequence[str] = (),
 ) -> str:
     h = hashlib.sha256()
 
@@ -423,6 +536,10 @@ def _compute_resolved_digest(
         _add("inc", str(inc))
     for d in defines:
         _add("def", d)
+    for ld in lib_dirs:
+        _add("libdir", str(ld))
+    for le in lib_exts:
+        _add("libext", le)
     for fl in filelist_paths:
         s_fl = str(fl)
         _add("fl_path", s_fl)
@@ -442,6 +559,8 @@ def _parse_filelist_recursive(
     defines_out: list[str],
     fl_paths_out: list[Path],
     fl_hashes_out: dict[str, str],
+    libdirs_out: list[Path],
+    libexts_out: list[str],
 ) -> None:
     fl_abs = fl_path.resolve()
     raw_bytes = fl_abs.read_bytes()
@@ -519,6 +638,24 @@ def _parse_filelist_recursive(
                     defines_out.append(expanded)
                 continue
 
+            if cmd == "libext":
+                raw_exts = list(parts[2:])
+                while raw_exts and raw_exts[-1] == "":
+                    raw_exts.pop()
+                if not raw_exts:
+                    raise ValueError(
+                        f"RTLJ_FILELIST_SYNTAX_ERROR: {loc}: '+libext+' requires at least one extension (e.g. '+libext+.v+.sv')."
+                    )
+                if any(seg == "" for seg in raw_exts):
+                    raise ValueError(
+                        f"RTLJ_FILELIST_SYNTAX_ERROR: {loc}: empty segment in '+libext+' option {raw_text!r}."
+                    )
+                for seg in raw_exts:
+                    expanded = _expand_env_in_segment(seg, env, file_path=fl_abs, line=tok.line)
+                    norm_ext = validate_libext_entry(expanded, location=loc, filelist_syntax=True)
+                    libexts_out.append(norm_ext)
+                continue
+
             raise ValueError(
                 f"RTLJ_FILELIST_UNSUPPORTED_FLAG: {loc}: unsupported plusarg {raw_text!r}; "
                 f"{_unsupported_flag_hint(raw_text)}"
@@ -568,6 +705,8 @@ def _parse_filelist_recursive(
                         defines_out=defines_out,
                         fl_paths_out=fl_paths_out,
                         fl_hashes_out=fl_hashes_out,
+                        libdirs_out=libdirs_out,
+                        libexts_out=libexts_out,
                     )
                 finally:
                     stack.pop()
@@ -620,6 +759,34 @@ def _parse_filelist_recursive(
                 defines_out.append(expanded)
                 continue
 
+            # -y <dir> or -y<dir> (must have unquoted '-' and unquoted 'y')
+            if len(tok.chars) >= 2 and tok.chars[1] == ("y", False):
+                if len(tok.chars) == 2 and not tok.had_quotes:
+                    if idx >= n or tokens[idx].leading_unquoted_char in ("-", "+"):
+                        raise ValueError(
+                            f"RTLJ_FILELIST_SYNTAX_ERROR: {loc}: '-y' requires a library directory argument."
+                        )
+                    arg_tok = tokens[idx]
+                    idx += 1
+                    seg = arg_tok.text
+                    seg_line = arg_tok.line
+                else:
+                    seg = "".join(c for c, _ in tok.chars[2:])
+                    seg_line = tok.line
+                expanded = _expand_env_in_segment(seg, env, file_path=fl_abs, line=seg_line)
+                if not expanded:
+                    raise ValueError(
+                        f"RTLJ_FILELIST_SYNTAX_ERROR: {fl_abs}:{seg_line}: empty directory for '-y'."
+                    )
+                lib_abs = _resolve_entry_path(expanded, active_base)
+                if not lib_abs.is_dir():
+                    raise FileNotFoundError(
+                        f"RTLJ_FILELIST_NOT_FOUND: {fl_abs}:{seg_line}: library directory '{expanded}' "
+                        f"(resolved to '{lib_abs}' from base '{active_base}') does not exist."
+                    )
+                libdirs_out.append(lib_abs)
+                continue
+
             raise ValueError(
                 f"RTLJ_FILELIST_UNSUPPORTED_FLAG: {loc}: unsupported flag {raw_text!r}; "
                 f"{_unsupported_flag_hint(raw_text)}"
@@ -661,6 +828,8 @@ def parse_filelist(
     defines_out: list[str] = []
     fl_paths_out: list[Path] = []
     fl_hashes_out: dict[str, str] = {}
+    libdirs_out: list[Path] = []
+    libexts_out: list[str] = []
 
     _parse_filelist_recursive(
         fl_abs,
@@ -673,14 +842,24 @@ def parse_filelist(
         defines_out=defines_out,
         fl_paths_out=fl_paths_out,
         fl_hashes_out=fl_hashes_out,
+        libdirs_out=libdirs_out,
+        libexts_out=libexts_out,
     )
 
     final_sources = _dedup_paths_first_wins(sources_out)
     final_incdirs = _dedup_paths_first_wins(incdirs_out)
     final_defines = _dedup_defines_last_wins(defines_out)
+    final_libdirs = _dedup_paths_first_wins(libdirs_out)
+    final_libexts = _dedup_strs_first_wins(libexts_out)
     final_fl_paths = tuple(fl_paths_out)
     digest = _compute_resolved_digest(
-        final_sources, final_incdirs, final_defines, final_fl_paths, fl_hashes_out
+        final_sources,
+        final_incdirs,
+        final_defines,
+        final_fl_paths,
+        fl_hashes_out,
+        lib_dirs=final_libdirs,
+        lib_exts=final_libexts,
     )
     return FilelistSpec(
         sources=final_sources,
@@ -689,6 +868,8 @@ def parse_filelist(
         filelist_paths=final_fl_paths,
         filelist_hashes=MappingProxyType(dict(fl_hashes_out)),
         resolved_digest=digest,
+        lib_dirs=final_libdirs,
+        lib_exts=final_libexts,
     )
 
 
@@ -700,6 +881,8 @@ def resolve_design_inputs(
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     cwd: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     allow_empty: bool = False,
@@ -710,6 +893,8 @@ def resolve_design_inputs(
       - ``sources``: filelist sources first (in order), then explicit ``sources`` (first-occurrence wins).
       - ``include_dirs``: explicit ``include_dirs`` first, then filelist ``+incdir+``/``-I`` (first-occurrence wins).
       - ``defines``: filelist defines first, then explicit ``defines`` (last-definition wins per macro key).
+      - ``lib_dirs``: explicit ``lib_dirs`` first, then filelist ``-y`` (first-occurrence wins).
+      - ``lib_exts``: explicit ``lib_exts`` first, then filelist ``+libext+`` (first-occurrence wins).
     """
     root_cwd = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
     eff_env = os.environ if env is None else env
@@ -733,6 +918,8 @@ def resolve_design_inputs(
     fl_defines: list[str] = []
     fl_paths: list[Path] = []
     fl_hashes: dict[str, str] = {}
+    fl_libdirs: list[Path] = []
+    fl_libexts: list[str] = []
 
     for fl_item, rel_flag in fl_entries:
         fl_abs = _resolve_entry_path(str(fl_item), root_cwd)
@@ -752,19 +939,35 @@ def resolve_design_inputs(
             defines_out=fl_defines,
             fl_paths_out=fl_paths,
             fl_hashes_out=fl_hashes,
+            libdirs_out=fl_libdirs,
+            libexts_out=fl_libexts,
         )
 
     explicit_sources = [_resolve_entry_path(str(s), root_cwd) for s in explicit_src_list]
     explicit_incdirs = [_resolve_entry_path(str(d), root_cwd) for d in include_dirs]
     explicit_defines = [validate_define_entry(d) for d in defines]
+    explicit_libdirs: list[Path] = []
+    for d in lib_dirs:
+        ld_abs = _resolve_entry_path(str(d), root_cwd)
+        if not ld_abs.is_dir():
+            raise FileNotFoundError(
+                f"RTLJ_FILELIST_NOT_FOUND: library directory '{d}' "
+                f"(resolved to '{ld_abs}' from base '{root_cwd}') does not exist."
+            )
+        explicit_libdirs.append(ld_abs)
+    explicit_libexts = [validate_libext_entry(e) for e in lib_exts]
 
     # Deterministic merge order:
     # - sources: filelists first, then explicit sources
     # - include_dirs: explicit include_dirs first, then filelist incdirs
     # - defines: filelist defines first, then explicit defines (last-definition wins)
+    # - lib_dirs: explicit lib_dirs first, then filelist -y dirs
+    # - lib_exts: explicit lib_exts first, then filelist +libext+ extensions
     final_sources = _dedup_paths_first_wins([*fl_sources, *explicit_sources])
     final_incdirs = _dedup_paths_first_wins([*explicit_incdirs, *fl_incdirs])
     final_defines = _dedup_defines_last_wins([*fl_defines, *explicit_defines])
+    final_libdirs = _dedup_paths_first_wins([*explicit_libdirs, *fl_libdirs])
+    final_libexts = _dedup_strs_first_wins([*explicit_libexts, *fl_libexts])
     final_fl_paths = tuple(fl_paths)
 
     if not final_sources and not allow_empty:
@@ -774,7 +977,13 @@ def resolve_design_inputs(
         )
 
     digest = _compute_resolved_digest(
-        final_sources, final_incdirs, final_defines, final_fl_paths, fl_hashes
+        final_sources,
+        final_incdirs,
+        final_defines,
+        final_fl_paths,
+        fl_hashes,
+        lib_dirs=final_libdirs,
+        lib_exts=final_libexts,
     )
     return FilelistSpec(
         sources=final_sources,
@@ -783,6 +992,8 @@ def resolve_design_inputs(
         filelist_paths=final_fl_paths,
         filelist_hashes=MappingProxyType(dict(fl_hashes)),
         resolved_digest=digest,
+        lib_dirs=final_libdirs,
+        lib_exts=final_libexts,
     )
 
 
@@ -933,10 +1144,18 @@ def is_verilator_tool_dep(
             ):
                 if resolved.is_relative_to(vshare_cand.resolve()):
                     return True
-            vlibexec = (vroot / "libexec").resolve()
-            if resolved.parent in (vexe.parent, vlibexec) and resolved.name.lower() in verilator_bin_names:
+            vlibexec_dirs = {
+                vexe.parent,
+                (vroot / "bin").resolve(),
+                (vroot / "libexec").resolve(),
+                (vroot / "opt" / "oss-cad-suite" / "bin").resolve(),
+                (vroot / "opt" / "oss-cad-suite" / "libexec").resolve(),
+                (vroot / "opt" / "ucrt64" / "bin").resolve(),
+                (vroot / "opt" / "ucrt64" / "libexec").resolve(),
+            }
+            if resolved.parent in vlibexec_dirs and resolved.name.lower() in verilator_bin_names:
                 return True
-            if resolved.is_relative_to(vlibexec / "verilator"):
+            if any(resolved.is_relative_to(d / "verilator") for d in vlibexec_dirs):
                 return True
         except OSError:
             pass
@@ -983,11 +1202,13 @@ def compute_logical_dep_name(
     dep_path: Path,
     sources: Sequence[Path],
     include_dirs: Sequence[Path],
+    lib_dirs: Sequence[Path] = (),
 ) -> str:
     """Map an absolute resolved RTL dependency path to a deterministic, relocation-invariant logical name."""
     dp = dep_path.resolve()
     res_sources = [Path(s).resolve() for s in sources]
     res_incs = [Path(inc).resolve() for inc in include_dirs]
+    res_libs = [Path(ld).resolve() for ld in lib_dirs]
 
     for idx, src in enumerate(res_sources):
         if dp == src:
@@ -997,11 +1218,15 @@ def compute_logical_dep_name(
         if dp.is_relative_to(inc):
             return f"inc[{idx}]:{dp.relative_to(inc).as_posix()}"
 
+    for idx, ld in enumerate(res_libs):
+        if dp.is_relative_to(ld):
+            return f"lib[{idx}]:{dp.relative_to(ld).as_posix()}"
+
     for idx, src in enumerate(res_sources):
         if dp.is_relative_to(src.parent):
             return f"src_dir[{idx}]:{dp.relative_to(src.parent).as_posix()}"
 
-    anchor_dirs = [*(s.parent for s in res_sources), *res_incs]
+    anchor_dirs = [*(s.parent for s in res_sources), *res_incs, *res_libs]
     if anchor_dirs:
         try:
             common = Path(os.path.commonpath([str(d) for d in anchor_dirs]))
@@ -1014,10 +1239,447 @@ def compute_logical_dep_name(
     return f"abs:{dp.as_posix()}"
 
 
+_RE_READMEM_CALL = re.compile(
+    r"\$readmem[hb]\s*\(\s*([^,)\n]+?)\s*,",
+)
+_RE_PARAM_KW = re.compile(r"\b(?:parameter|localparam)\b")
+_RE_PARAM_STR_ASSIGN = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_$]*)\s*=\s*\"([^\"]*)\"",
+)
+_RE_NAMED_PARAM_OVR = re.compile(
+    r"\.([A-Za-z_][A-Za-z0-9_$]*)\s*\(\s*\"([^\"]*)\"\s*\)",
+)
+_RE_NAMED_PARAM_FWD = re.compile(
+    r"\.([A-Za-z_][A-Za-z0-9_$]*)\s*\(\s*([A-Za-z_][A-Za-z0-9_$]*)\s*\)",
+)
+_RE_MOD_INST_HEAD = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_$]*)\s*#\s*\(",
+)
+_RE_DECL_KW_BEFORE = re.compile(
+    r"\b(?:module|macromodule|interface|class|package|program)\s+$"
+)
+_RE_PARAM_NAME = re.compile(r"\b([A-Za-z_][A-Za-z0-9_$]*)\s*=")
+_RE_MODULE_BLOCK = re.compile(
+    r"\bmodule\s+([A-Za-z_][A-Za-z0-9_$]*)\b(.*?)\bendmodule\b",
+    re.DOTALL,
+)
+_RE_QUOTED_STR = re.compile(r"\"([^\"]+)\"")
+_RE_MACRO_STR_DEF = re.compile(
+    r"^\s*`define\s+([A-Za-z_][A-Za-z0-9_$]*)\s+\"([^\"]*)\"",
+    re.MULTILINE,
+)
+_RE_INCLUDE_DIR = re.compile(r'^\s*`include\s+"([^"]+)"')
+_RE_LINE_COMMENT = re.compile(r"//[^\n]*")
+_RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_RE_PP_DIRECTIVE = re.compile(
+    r"^\s*`(ifdef|ifndef|elsif|else|endif|define|undef)\b(.*)$"
+)
+
+
+def _strip_inactive_ifdef_branches(
+    text: str,
+    defined: set[str],
+    macro_map: dict[str, str],
+    *,
+    ref_dir: Path | None = None,
+    search_dirs: Sequence[Path] = (),
+    _visited: set[Path] | None = None,
+) -> str:
+    """Filter out inactive `` `ifdef / `ifndef / `elsif / `else / `endif `` branches.
+
+    Tracks active `` `define `` / `` `undef `` and follows active `` `include "..." ``
+    headers so macro guards enabled by included files are respected.
+    """
+    visited = _visited if _visited is not None else set()
+    # Stack entries: [parent_active, branch_taken, cur_active]
+    stack: list[list[bool]] = []
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        is_active = stack[-1][2] if stack else True
+        inc_m = _RE_INCLUDE_DIR.match(line)
+        if inc_m and is_active:
+            inc_name = inc_m.group(1)
+            roots = ([ref_dir] if ref_dir is not None else []) + list(search_dirs)
+            for root in roots:
+                cand = (root / inc_name).resolve()
+                if cand.is_file() and cand not in visited:
+                    visited.add(cand)
+                    try:
+                        hdr_txt = cand.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        break
+                    hdr_clean = _RE_LINE_COMMENT.sub("", _RE_BLOCK_COMMENT.sub("", hdr_txt))
+                    _strip_inactive_ifdef_branches(
+                        hdr_clean,
+                        defined,
+                        macro_map,
+                        ref_dir=cand.parent,
+                        search_dirs=search_dirs,
+                        _visited=visited,
+                    )
+                    break
+            out_lines.append("\n")
+            continue
+        m = _RE_PP_DIRECTIVE.match(line)
+        if m:
+            kind = m.group(1)
+            rest = m.group(2).strip()
+            tok = rest.split()[0] if rest else ""
+            parent_active = stack[-1][2] if stack else True
+            if kind in ("ifdef", "ifndef"):
+                cond = (tok in defined) if kind == "ifdef" else (tok not in defined)
+                cur_active = parent_active and cond
+                stack.append([parent_active, cur_active, cur_active])
+                out_lines.append("\n")
+                continue
+            if kind == "elsif":
+                if stack:
+                    p_act, taken, _ = stack[-1]
+                    cond = tok in defined
+                    cur_active = p_act and (not taken) and cond
+                    stack[-1][1] = taken or cur_active
+                    stack[-1][2] = cur_active
+                out_lines.append("\n")
+                continue
+            if kind == "else":
+                if stack:
+                    p_act, taken, _ = stack[-1]
+                    cur_active = p_act and (not taken)
+                    stack[-1][1] = True
+                    stack[-1][2] = cur_active
+                out_lines.append("\n")
+                continue
+            if kind == "endif":
+                if stack:
+                    stack.pop()
+                out_lines.append("\n")
+                continue
+            if kind == "define":
+                if parent_active and tok:
+                    mkey = tok.split("(", 1)[0]
+                    defined.add(mkey)
+                    mm = _RE_MACRO_STR_DEF.match(line)
+                    if mm:
+                        macro_map[mm.group(1)] = mm.group(2)
+                out_lines.append(line if parent_active else "\n")
+                continue
+            if kind == "undef":
+                if parent_active and tok:
+                    defined.discard(tok)
+                    macro_map.pop(tok, None)
+                out_lines.append("\n")
+                continue
+        out_lines.append(line if is_active else "\n")
+    return "".join(out_lines)
+
+
+def _extract_local_params(scope_text: str) -> tuple[dict[str, str], set[str]]:
+    """Extract string-valued and all declared ``parameter``/``localparam`` names in a scope."""
+    str_params: dict[str, str] = {}
+    all_params: set[str] = set()
+    n = len(scope_text)
+    for km in _RE_PARAM_KW.finditer(scope_text):
+        pos = km.end()
+        depth = 0
+        in_str = False
+        while pos < n:
+            ch = scope_text[pos]
+            if ch == '"' and (pos == 0 or scope_text[pos - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif ch == ";" and depth == 0:
+                    break
+            pos += 1
+        decl_body = scope_text[km.end() : pos]
+        for nm in _RE_PARAM_NAME.finditer(decl_body):
+            all_params.add(nm.group(1))
+        for am in _RE_PARAM_STR_ASSIGN.finditer(decl_body):
+            str_params[am.group(1)] = am.group(2)
+    return str_params, all_params
+
+
+def _iter_module_inst_params(scope_text: str) -> list[tuple[str, str]]:
+    """Yield ``(callee_module, param_body)`` for actual instantiations, excluding module declarations."""
+    out: list[tuple[str, str]] = []
+    n = len(scope_text)
+    for hm in _RE_MOD_INST_HEAD.finditer(scope_text):
+        mod_ref = hm.group(1)
+        if mod_ref in ("module", "macromodule", "interface", "class", "package", "program"):
+            continue
+        # Exclude module/interface/class declarations: `module child #(...)`
+        prefix = scope_text[max(0, hm.start() - 32) : hm.start()]
+        if _RE_DECL_KW_BEFORE.search(prefix):
+            continue
+        pos = hm.end()
+        depth = 1
+        in_str = False
+        while pos < n and depth > 0:
+            ch = scope_text[pos]
+            if ch == '"' and (pos == 0 or scope_text[pos - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            pos += 1
+        if depth == 0:
+            out.append((mod_ref, scope_text[hm.end() : pos - 1]))
+    return out
+
+
+def discover_readmem_deps(
+    rtl_files: Sequence[str | Path],
+    *,
+    params: Mapping[str, str] | Sequence[tuple[str, str]] = (),
+    defines: Sequence[str] = (),
+    search_dirs: Sequence[str | Path] = (),
+    cwd: Path | None = None,
+    strict: bool = False,
+    top: str | None = None,
+) -> list[Path]:
+    """Discover existing data files referenced by ``$readmemh`` / ``$readmemb`` in RTL sources.
+
+    Supports literal paths (``$readmemh("ram.hex", mem)``), macro-expanded paths
+    (``$readmemh(`FW_HEX, mem)``), top-level ``params`` overrides (``-G``), child
+    instantiation overrides (``.FILE("boot_b.hex")``), and local ``parameter``/``localparam``
+    defaults (including comma-separated parameter lists). Inactive `` `ifdef `` branches
+    are ignored, and local parameters are module-scoped to prevent cross-module shadowing.
+    When ``strict=True``, unresolvable non-empty ``$readmem*`` targets fail explicitly
+    so M2 provenance can never silently approve a missing or untracked image.
+    """
+    param_map: dict[str, str] = {}
+    if isinstance(params, Mapping):
+        for k, v in params.items():
+            param_map[str(k)] = str(v).strip().strip('"')
+    else:
+        for k, v in params:
+            param_map[str(k)] = str(v).strip().strip('"')
+
+    defined_macros: set[str] = set()
+    macro_map: dict[str, str] = {}
+    for d in defines:
+        if "=" in d:
+            mk, mv = d.split("=", 1)
+            mk_s = mk.strip()
+            if mk_s:
+                defined_macros.add(mk_s)
+            mv_s = mv.strip()
+            if len(mv_s) >= 2 and mv_s[0] == '"' and mv_s[-1] == '"':
+                macro_map[mk_s] = mv_s[1:-1]
+            elif mv_s:
+                macro_map[mk_s] = mv_s
+        else:
+            mk_s = d.strip()
+            if mk_s:
+                defined_macros.add(mk_s)
+
+    base_cwd = (cwd or Path.cwd()).resolve()
+    extra_dirs = [Path(d).resolve() for d in search_dirs]
+
+    # Pass 1: read all RTL files (headers first so shared macro defs are visible),
+    # strip comments & inactive `ifdef branches, partition into module scopes, and collect overrides/forwarding
+    parsed_scopes: list[tuple[Path, str | None, str, dict[str, str], set[str]]] = []
+    local_str_params_by_mod: dict[str, dict[str, str]] = {}
+    named_param_ovrs_by_mod: dict[str, dict[str, set[str]]] = {}
+    positional_param_strs_by_mod: dict[str, set[str]] = {}
+    all_positional_param_strs: set[str] = set()
+    forwarded_ovrs: list[tuple[str, str, str, str]] = []  # (callee_mod, callee_param, caller_mod, caller_param)
+    ordered_rtl = sorted(
+        (Path(rf).resolve() for rf in rtl_files),
+        key=lambda p: (0 if p.suffix.lower() in (".vh", ".svh", ".h") else 1),
+    )
+    for rp in ordered_rtl:
+        if not rp.is_file():
+            continue
+        try:
+            text = rp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        no_comments = _RE_LINE_COMMENT.sub("", _RE_BLOCK_COMMENT.sub("", text))
+        clean = _strip_inactive_ifdef_branches(
+            no_comments,
+            defined_macros,
+            macro_map,
+            ref_dir=rp.parent,
+            search_dirs=extra_dirs,
+            _visited={rp},
+        )
+        scopes: list[tuple[str | None, str]] = []
+        last_end = 0
+        for mm in _RE_MODULE_BLOCK.finditer(clean):
+            if mm.start() > last_end:
+                scopes.append((None, clean[last_end : mm.start()]))
+            scopes.append((mm.group(1), mm.group(0)))
+            last_end = mm.end()
+        if last_end < len(clean):
+            scopes.append((None, clean[last_end:]))
+        if not scopes:
+            scopes.append((None, clean))
+
+        for cur_mod, scope_text in scopes:
+            loc_str, loc_all = _extract_local_params(scope_text)
+            if cur_mod is not None:
+                local_str_params_by_mod.setdefault(cur_mod, {}).update(loc_str)
+            parsed_scopes.append((rp, cur_mod, scope_text, loc_str, loc_all))
+            for mod_ref, pbody in _iter_module_inst_params(scope_text):
+                for om in _RE_NAMED_PARAM_OVR.finditer(pbody):
+                    named_param_ovrs_by_mod.setdefault(mod_ref, {}).setdefault(om.group(1), set()).add(om.group(2))
+                if cur_mod is not None:
+                    for fm in _RE_NAMED_PARAM_FWD.finditer(pbody):
+                        forwarded_ovrs.append((mod_ref, fm.group(1), cur_mod, fm.group(2)))
+                # Strip named parameter overrides before extracting positional string overrides
+                pbody_pos = _RE_NAMED_PARAM_OVR.sub("", pbody)
+                for sm in _RE_QUOTED_STR.finditer(pbody_pos):
+                    if sm.group(1):
+                        positional_param_strs_by_mod.setdefault(mod_ref, set()).add(sm.group(1))
+                        all_positional_param_strs.add(sm.group(1))
+
+    # Propagate hierarchical parameter forwarding (e.g. top -> wrap #(.FILE("b.hex")) -> child #(.FILE(FILE)))
+    if forwarded_ovrs:
+        changed = True
+        while changed:
+            changed = False
+            for callee_mod, callee_p, caller_mod, caller_p in forwarded_ovrs:
+                vals: set[str] = set()
+                if (top is None or caller_mod == top) and caller_p in param_map:
+                    vals.add(param_map[caller_p])
+                vals |= named_param_ovrs_by_mod.get(caller_mod, {}).get(caller_p, set())
+                caller_def = local_str_params_by_mod.get(caller_mod, {}).get(caller_p)
+                if caller_def is not None:
+                    vals.add(caller_def)
+                if vals:
+                    dst = named_param_ovrs_by_mod.setdefault(callee_mod, {}).setdefault(callee_p, set())
+                    if not vals.issubset(dst):
+                        dst |= vals
+                        changed = True
+
+    def _resolve_one(raw_fname: str, ref_dir: Path) -> Path | None:
+        cand = Path(raw_fname)
+        if cand.is_absolute():
+            logical = Path(os.path.normpath(str(cand)))
+            return logical if logical.is_file() else None
+        for root in (base_cwd, ref_dir, *extra_dirs):
+            logical = Path(os.path.normpath(str(root / cand)))
+            if logical.is_file():
+                return logical
+        return None
+
+    found: set[Path] = set()
+    for rp, mod_name, scope_text, local_str_params, local_all_params in parsed_scopes:
+        if "$readmem" not in scope_text:
+            continue
+        mod_named_ovrs = named_param_ovrs_by_mod.get(mod_name, {}) if mod_name else {}
+        mod_pos_strs = (
+            positional_param_strs_by_mod.get(mod_name, set())
+            if mod_name is not None
+            else all_positional_param_strs
+        )
+
+        for m in _RE_READMEM_CALL.finditer(scope_text):
+            raw_arg = m.group(1).strip()
+            candidates: list[str] = []
+            had_override = False
+            explicitly_empty = False
+            resolved_direct = False
+
+            if len(raw_arg) >= 2 and raw_arg[0] == '"' and raw_arg[-1] == '"':
+                val = raw_arg[1:-1]
+                if val:
+                    candidates.append(val)
+                else:
+                    explicitly_empty = True
+            elif raw_arg.startswith("`"):
+                mname = raw_arg[1:].strip()
+                if mname in macro_map:
+                    if macro_map[mname]:
+                        candidates.append(macro_map[mname])
+                    else:
+                        explicitly_empty = True
+                elif strict:
+                    raise ValueError(
+                        f"RTLJ_READMEM_PROVENANCE_UNRESOLVED: cannot resolve macro {raw_arg!r} "
+                        f"in $readmem call inside '{rp.name}'."
+                    )
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", raw_arg):
+                is_top_scope = top is None or mod_name is None or mod_name == top
+                if is_top_scope and raw_arg in param_map:
+                    had_override = True
+                    if param_map[raw_arg]:
+                        candidates.append(param_map[raw_arg])
+                    else:
+                        explicitly_empty = True
+                else:
+                    ovrs = sorted(mod_named_ovrs.get(raw_arg, ()))
+                    if ovrs:
+                        had_override = True
+                        non_empty_ovrs = [o for o in ovrs if o]
+                        if non_empty_ovrs:
+                            candidates.extend(non_empty_ovrs)
+                        else:
+                            explicitly_empty = True
+                    # Capture existing files passed via positional #(..., "foo.mem") overrides to this module
+                    if raw_arg in local_all_params:
+                        for pstr in sorted(mod_pos_strs):
+                            res_pos = _resolve_one(pstr, rp.parent)
+                            if res_pos is not None:
+                                found.add(res_pos)
+                                had_override = True
+                                resolved_direct = True
+                    if raw_arg in local_str_params:
+                        loc_def = local_str_params[raw_arg]
+                        if not loc_def:
+                            if not candidates and not resolved_direct:
+                                explicitly_empty = True
+                        else:
+                            res_def = _resolve_one(loc_def, rp.parent)
+                            if res_def is not None:
+                                found.add(res_def)
+                                resolved_direct = True
+                            elif strict and not had_override:
+                                candidates.append(loc_def)
+            elif strict:
+                raise ValueError(
+                    f"RTLJ_READMEM_PROVENANCE_UNRESOLVED: unsupported $readmem filename expression "
+                    f"{raw_arg!r} inside '{rp.name}'."
+                )
+
+            resolved_any = resolved_direct
+            for cname in candidates:
+                res_p = _resolve_one(cname, rp.parent)
+                if res_p is not None:
+                    found.add(res_p)
+                    resolved_any = True
+                elif strict and not had_override:
+                    raise ValueError(
+                        f"RTLJ_READMEM_PROVENANCE_UNRESOLVED: $readmem data file {cname!r} "
+                        f"referenced by '{rp.name}' was not found."
+                    )
+            if strict and candidates and not resolved_any:
+                raise ValueError(
+                    f"RTLJ_READMEM_PROVENANCE_UNRESOLVED: none of the $readmem candidate file(s) "
+                    f"{candidates!r} referenced by '{rp.name}' were found."
+                )
+            if strict and not candidates and not resolved_any and not explicitly_empty:
+                raise ValueError(
+                    f"RTLJ_READMEM_PROVENANCE_UNRESOLVED: cannot resolve $readmem target "
+                    f"{raw_arg!r} inside '{rp.name}'."
+                )
+
+    return sorted(found)
+
+
 def build_resolved_deps_records(
     dep_paths: Sequence[Path],
     sources: Sequence[Path],
     include_dirs: Sequence[Path],
+    lib_dirs: Sequence[Path] = (),
 ) -> list[dict[str, str]]:
     """Build deterministic ``effective_recipe.resolved_deps`` entries sorted by logical name."""
     records: list[dict[str, str]] = []
@@ -1028,7 +1690,7 @@ def build_resolved_deps_records(
             continue
         seen_paths.add(rp)
         records.append({
-            "logical_name": compute_logical_dep_name(rp, sources, include_dirs),
+            "logical_name": compute_logical_dep_name(rp, sources, include_dirs, lib_dirs=lib_dirs),
             "path": str(rp),
             "sha256": hashlib.sha256(rp.read_bytes()).hexdigest(),
         })
@@ -1041,17 +1703,18 @@ def extract_verilator_prebuild_deps(
     *,
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    top: str | None = None,
     extra_flags: Sequence[str] = (),
     verilator_exe: str | None = None,
     cwd: str | Path | None = None,
     deadline: float | None = None,
 ) -> list[tuple[Path, str]]:
-    """Discover exact RTL dependencies via ``verilator -E`` `` `line `` directives (100% space-safe).
+    """Discover exact RTL dependencies via ``verilator -E`` (or ``--lint-only --MMD`` when ``lib_dirs`` is used).
 
     Returns sorted ``[(realpath, sha256_hex), ...]`` covering local headers,
-    multi-level ``-I`` shadowing, extensionless includes, and symlink targets.
-    Callers should pass ``--relative-includes`` (and ``--default-language 1800-2017``
-    for slang recipes) via ``extra_flags`` to match full Verilator compilation.
+    multi-level ``-I`` shadowing, ``-y`` library modules, extensionless includes, and symlink targets.
     """
     from rtljet.toolchain import find_verilator
 
@@ -1061,8 +1724,10 @@ def extract_verilator_prebuild_deps(
 
     res_sources = [Path(s).resolve() for s in sources]
     res_incs = [Path(inc).resolve() for inc in include_dirs]
+    res_libs = [Path(ld).resolve() for ld in lib_dirs]
+    norm_libexts = [validate_libext_entry(e) for e in lib_exts]
 
-    # Filter only preprocessor-relevant flags for `verilator -E`
+    # Filter only preprocessor/elaboration-relevant flags
     pre_flags: list[str] = []
     i = 0
     ef = list(extra_flags)
@@ -1076,25 +1741,67 @@ def extract_verilator_prebuild_deps(
             pre_flags.append(tok)
             i += 1
             continue
-        if tok in ("--relative-includes", "--no-relative-includes"):
-            pre_flags.append(tok)
+        if tok in ("--relative-includes", "--no-relative-includes", "--no-timing", "-Wno-USEBEFOREDECL"):
+            if tok != "--no-timing" or res_libs:
+                pre_flags.append(tok)
             i += 1
             continue
-        if tok.startswith("+1800-") or tok.startswith("+verilog"):
+        if tok.startswith("+1800-") or tok.startswith("+verilog") or (res_libs and tok.startswith("-G")):
             pre_flags.append(tok)
             i += 1
             continue
         i += 1
 
     use_posix_paths = os.name == "nt"
-    cmd: list[str] = [exe, "-E", *pre_flags]
+    from rtljet.compiler.subprocess_util import run_with_deadline
+
+    if res_libs:
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="rtljet_vmmd_") as td:
+            mdir = Path(td) / "obj"
+            cmd: list[str] = [exe, "--lint-only", "--MMD", "-Wno-fatal", "--Mdir", str(mdir)]
+            if top:
+                cmd.extend(["--top-module", top])
+            cmd.extend(pre_flags)
+            for inc in res_incs:
+                cmd.append(f"-I{inc.as_posix() if use_posix_paths else str(inc)}")
+            for ld in res_libs:
+                cmd.extend(["-y", ld.as_posix() if use_posix_paths else str(ld)])
+            eff_exts = list(dict.fromkeys([".v", ".sv", *norm_libexts]))
+            cmd.append("+libext+" + "+".join(eff_exts))
+            for d in defines:
+                cmd.append(f"-D{d}")
+            cmd.extend(s.as_posix() if use_posix_paths else str(s) for s in res_sources)
+
+            proc = run_with_deadline(
+                cmd,
+                deadline=deadline,
+                cwd=str(Path(cwd).resolve()) if cwd is not None else None,
+                label="verilator --lint-only --MMD",
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Verilator pre-build dependency extraction (--lint-only --MMD) failed (exit {proc.returncode}):\n"
+                    f"{proc.stderr or proc.stdout}"
+                )
+            raw_paths: list[str] = []
+            for dfile in sorted(mdir.glob("*.d")):
+                raw_paths.extend(parse_makefile_deps(dfile.read_text(encoding="utf-8", errors="replace")))
+            all_raw = [*raw_paths, *(str(s) for s in res_sources)]
+            rtl_deps = filter_rtl_deps(
+                all_raw,
+                verilator_exe=exe,
+                base_dir=Path(cwd).resolve() if cwd is not None else Path.cwd().resolve(),
+            )
+            return [(p, hashlib.sha256(p.read_bytes()).hexdigest()) for p in rtl_deps]
+
+    cmd = [exe, "-E", *pre_flags]
     for inc in res_incs:
         cmd.append(f"-I{inc.as_posix() if use_posix_paths else str(inc)}")
     for d in defines:
         cmd.append(f"-D{d}")
     cmd.extend(s.as_posix() if use_posix_paths else str(s) for s in res_sources)
-
-    from rtljet.compiler.subprocess_util import run_with_deadline
 
     proc = run_with_deadline(
         cmd,
@@ -1122,10 +1829,13 @@ __all__ = [
     "CPP_KEYWORDS",
     "FilelistSpec",
     "build_resolved_deps_records",
+    "discover_readmem_deps",
     "compute_logical_dep_name",
     "extract_verilator_prebuild_deps",
     "filter_rtl_deps",
     "is_verilator_tool_dep",
+    "normalize_param_overrides",
+    "parse_cli_param_entry",
     "parse_filelist",
     "parse_makefile_deps",
     "parse_slang_show_parsed_files",
@@ -1134,5 +1844,6 @@ __all__ = [
     "validate_cpp_identifier",
     "validate_define_entry",
     "validate_hier_net_identifier",
+    "validate_libext_entry",
     "validate_top_identifier",
 ]

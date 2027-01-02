@@ -429,7 +429,7 @@ def test_inspect_negedge_clock_reset_conflicts_and_mem_v2_hints(tmp_path: Path) 
     assert "const(0)" not in joined
     assert "negedge-read-clock" not in joined
     assert "negedge-write-clock" in joined
-    assert "async-read" in joined
+    assert "async-read" not in joined or "async-read-reset" in joined
     assert "async-read-reset" in joined
 
     # 4b) Unsupported gate-level negedge DFF ($_DFF_NP0_ placed in comb_cells) suppresses --clock-alias
@@ -578,7 +578,7 @@ def test_w5_05_quickwins_small_mem_map_vacuous_and_json_err(
     assert rep_tiny.mem_cells == 0
     assert rep_tiny.ff_bits >= 256
 
-    # 2) Large unsupported array (64x32b = 2048b > 1024b, async-read) stays $mem_v2 and is still rejected.
+    # 2) Large async-read array (64x32b = 2048b > 1024b) stays $mem_v2 and is now simulatable (W5-01)!
     sv_big = tmp_path / "big_async_ram.sv"
     sv_big.write_text(
         "module big_async_ram(\n"
@@ -593,9 +593,8 @@ def test_w5_05_quickwins_small_mem_map_vacuous_and_json_err(
         encoding="utf-8",
     )
     rep_big = inspect_design([sv_big], top="big_async_ram", frontend="yosys")
-    assert rep_big.simulatable is False
+    assert rep_big.simulatable is True, rep_big.issues
     assert rep_big.mem_cells == 1
-    assert any("asynchronous read" in iss for iss in rep_big.issues)
 
     # 3) Vacuous 0-cell netlist emits a loud warning.
     nl_empty = Netlist(

@@ -20,6 +20,7 @@ from rtljet.frontend.netlist import (
     WORD_DFF_TYPES,
     Netlist,
     apply_clock_aliases,
+    apply_clocks,
     apply_reset_aliases,
     load_yosys_json,
     parse_param_int,
@@ -67,6 +68,7 @@ class InspectReport:
     capabilities: dict[str, dict[str, bool]] = field(default_factory=dict)
     clock_aliases: dict[str, str] = field(default_factory=dict)
     reset_aliases: dict[str, str] = field(default_factory=dict)
+    clocks: dict[str, list[int]] = field(default_factory=dict)
     frontend_used: str = "yosys"
     slang_version: str | None = None
     filelists: tuple[str, ...] = ()
@@ -83,6 +85,7 @@ class InspectReport:
             "slang_version": self.slang_version,
             "filelists": list(self.filelists),
             "clock_port": self.clock_port,
+            "clocks": {k: list(v) for k, v in self.clocks.items()},
             "clock_aliases": dict(self.clock_aliases),
             "reset_port": self.reset_port,
             "reset_aliases": dict(self.reset_aliases),
@@ -120,6 +123,7 @@ class InspectReport:
             f"  frontend:   {fe_desc}"
             + (f" filelists={len(self.filelists)}" if self.filelists else ""),
             f"  topology:   clock={self.clock_port} reset={self.reset_port} ({rst_pol})"
+            + (f" clocks={self.clocks}" if self.clocks else "")
             + (f" clock_aliases={self.clock_aliases}" if self.clock_aliases else "")
             + (f" reset_aliases={self.reset_aliases}" if self.reset_aliases else ""),
             f"  ports:      in={self.input_ports} ({self.input_bits}b) out={self.output_ports} ({self.output_bits}b)"
@@ -261,13 +265,15 @@ def _collect_inspect_hints(
             "(--clock-alias cannot resolve falling-edge clocks); convert negedge flops/memories to posedge "
             "or isolate a posedge-only submodule with --top <submodule>."
         )
-    elif not non_primary_clk_bits and len(primary_clk_ports) > 1:
+    elif not non_primary_clk_bits and len(primary_clk_ports) > 1 and not netlist.clocks:
         primary = clk_name if clk_name in primary_clk_ports else primary_clk_ports[0]
         aliases_cli = " ".join(f"--clock-alias {p}={primary}" for p in primary_clk_ports if p != primary)
+        div_cli = " ".join(f"--clock-div {p}={i + 1}" for i, p in enumerate(primary_clk_ports))
         hints.append(
             f"Multiple scalar primary-input clocks detected ({', '.join(primary_clk_ports)}): "
             f"if they share the same synchronous root clock, pass '--clock {primary} {aliases_cli}'; "
-            "if they are asynchronous CDC domains, isolate a single-clock submodule with --top <submodule>."
+            f"if they are distinct clock domains (divided clocks or async FIFOs), pass '{div_cli}' "
+            "(or clocks={...} in Python), or isolate a single-clock submodule with --top <submodule>."
         )
 
     # 2. Reset topology hints: strictly require scalar primary inputs with known matching polarity before suggesting --reset-alias.
@@ -410,8 +416,6 @@ def _collect_inspect_hints(
 
     mem_issues: list[str] = []
     for m in netlist.mem_cells:
-        if "1" in str(m.parameters.get("INIT", "")):
-            mem_issues.append(f"{m.name}:non-zero-INIT")
         if parse_param_int(m.parameters.get("WIDTH", 0)) > 32:
             mem_issues.append(f"{m.name}:WIDTH={parse_param_int(m.parameters.get('WIDTH', 0))}>32")
         wr_ports = parse_param_int(m.parameters.get("WR_PORTS", 0))
@@ -433,8 +437,6 @@ def _collect_inspect_hints(
         if rd_ports > 0:
             rd_en_p = m.parameters.get("RD_CLK_ENABLE", "1")
             rd_pol_p = m.parameters.get("RD_CLK_POLARITY", "1")
-            if any(not _port_bit_is_one(rd_en_p, idx, rd_ports) for idx in range(rd_ports)):
-                mem_issues.append(f"{m.name}:async-read")
             if any(
                 _port_bit_is_one(rd_en_p, idx, rd_ports) and not _port_bit_is_one(rd_pol_p, idx, rd_ports)
                 for idx in range(rd_ports)
@@ -445,8 +447,8 @@ def _collect_inspect_hints(
     if mem_issues:
         hints.append(
             f"$mem_v2 boundary exceeded ({', '.join(mem_issues[:4])}): "
-            "writable $mem_v2 currently requires word mode, zero-init, WIDTH<=32, WR_PORTS<=1, ABITS<=32, "
-            "posedge synchronous read/write, and no async read-port reset (RD_ARST); "
+            "writable $mem_v2 currently requires word mode, WIDTH<=32, WR_PORTS<=1, ABITS<=32, "
+            "posedge synchronous writes (sync or async reads), and no async read-port reset (RD_ARST); "
             "split wide/multi-port RAMs into 32-bit single-write posedge banks or isolate datapath submodules with --top <submodule>."
         )
 
@@ -457,6 +459,7 @@ def inspect_netlist(
     netlist: Netlist,
     *,
     clock_port: str | None = None,
+    clocks: Mapping[str, int | tuple[int, int]] | None = None,
     reset_port: str | None = None,
     reset_active_low: bool | None = None,
     clock_aliases: Mapping[str, str] | None = None,
@@ -467,11 +470,14 @@ def inspect_netlist(
     filelists: Sequence[str | Path] = (),
 ) -> InspectReport:
     """Analyze a loaded Netlist purely on Host without compiling PTX or requiring a GPU."""
+    if clocks and not netlist.clocks:
+        apply_clocks(netlist, clocks, clock_port=clock_port)
     if clock_aliases and not netlist.clock_aliases:
         apply_clock_aliases(netlist, clock_aliases, clock_port=clock_port)
     if reset_aliases and not netlist.reset_aliases:
         apply_reset_aliases(netlist, reset_aliases, reset_port=reset_port)
     stats = netlist.stats()
+    effective_recommended_mode = "word" if netlist.clocks else stats.recommended_mode
     issues: list[str] = []
     warnings: list[str] = []
 
@@ -632,11 +638,12 @@ def inspect_netlist(
         estimated_shmem_bytes=est_shmem,
         estimated_gmem_mem_bytes_per_inst=est_gmem_per_inst,
         estimated_regs_per_thread=est_regs,
-        recommended_mode=stats.recommended_mode,
+        recommended_mode=effective_recommended_mode,
         kway_prediction=kway_pred,
         capabilities=capability_matrix_dict(),
         clock_aliases=dict(netlist.clock_aliases),
         reset_aliases=dict(netlist.reset_aliases),
+        clocks={k: [d, ph] for k, (d, ph) in sorted(netlist.clocks.items())},
         frontend_used=frontend_used,
         slang_version=slang_version,
         filelists=tuple(str(f) for f in filelists),
@@ -650,6 +657,9 @@ def inspect_design(
     top: str | None = None,
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Mapping[str, int | str] | None = None,
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -657,6 +667,7 @@ def inspect_design(
     synthesis_define: bool = True,
     ignore_assertions: bool = False,
     clock_port: str | None = None,
+    clocks: Mapping[str, int | tuple[int, int]] | None = None,
     reset_port: str | None = None,
     reset_active_low: bool | None = None,
     clock_aliases: Mapping[str, str] | None = None,
@@ -672,6 +683,8 @@ def inspect_design(
         ordered_filelists=ordered_filelists,
         include_dirs=include_dirs,
         defines=defines,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         allow_empty=False,
     )
     src_paths = list(fl_spec.sources)
@@ -679,7 +692,9 @@ def inspect_design(
     fe_used = "prebuilt_json"
     slang_ver: str | None = None
     if len(src_paths) == 1 and src_paths[0].suffix.lower() == ".json":
-        nl = load_yosys_json(src_paths[0], top=top, clock_aliases=clock_aliases, reset_aliases=reset_aliases)
+        nl = load_yosys_json(
+            src_paths[0], top=top, clocks=clocks, clock_aliases=clock_aliases, reset_aliases=reset_aliases
+        )
     else:
         if not top:
             raise ValueError("--top <module> is required when inspecting Verilog/SystemVerilog sources")
@@ -692,6 +707,9 @@ def inspect_design(
                 mode="word",
                 include_dirs=fl_spec.include_dirs,
                 defines=fl_spec.defines,
+                lib_dirs=fl_spec.lib_dirs,
+                lib_exts=fl_spec.lib_exts,
+                params=params,
                 frontend=frontend,
                 synthesis_define=synthesis_define,
                 ignore_assertions=ignore_assertions,
@@ -700,12 +718,13 @@ def inspect_design(
             fe_used = res.recipe.frontend_used
             slang_ver = res.recipe.slang_version
             nl = load_yosys_json(
-                res.netlist_path, top=top, clock_aliases=clock_aliases, reset_aliases=reset_aliases
+                res.netlist_path, top=top, clocks=clocks, clock_aliases=clock_aliases, reset_aliases=reset_aliases
             )
 
     return inspect_netlist(
         nl,
         clock_port=clock_port,
+        clocks=clocks,
         reset_port=reset_port,
         reset_active_low=reset_active_low,
         block_size=block_size,

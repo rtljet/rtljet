@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from rtljet.compiler.stimulus import InputConstraint, emit_constrained_word_llvm
-from rtljet.frontend.netlist import Netlist
+from rtljet.frontend.netlist import Netlist, parse_param_int
 from rtljet.verify.actor import (
     ACTOR_RESET_EPOCH_MIX,
     DEFAULT_GPU_MAX_ACTOR_STATE_BYTES,
@@ -58,6 +58,7 @@ class StimulusPlan:
     reset_active_low: bool
     clock_aliases: tuple[tuple[str, str], ...] = ()
     reset_aliases: tuple[tuple[str, str], ...] = ()
+    clocks: tuple[tuple[str, int, int], ...] = ()
     default_undriven: str = "random"
 
 
@@ -131,6 +132,7 @@ def build_stimulus_plan(
         reset_active_low=rst_low,
         clock_aliases=tuple(sorted(netlist.clock_aliases.items())),
         reset_aliases=tuple(sorted(netlist.reset_aliases.items())),
+        clocks=tuple((k, d, ph) for k, (d, ph) in sorted(netlist.clocks.items())),
         default_undriven=vir.default_undriven,
     )
 
@@ -169,12 +171,14 @@ class WordVerifyAdapter:
         use_block_fail_reduce: bool = False,
         max_actor_state_bytes: int = DEFAULT_GPU_MAX_ACTOR_STATE_BYTES,
         max_total_actor_bytes: int = DEFAULT_GPU_MAX_TOTAL_ACTOR_BYTES,
+        line_probes: Sequence[Any] = (),
     ) -> None:
         self.vir = vir
         self.block_size = block_size
         self.use_block_fail_reduce = use_block_fail_reduce
         self.max_actor_state_bytes = max_actor_state_bytes
         self.max_total_actor_bytes = max_total_actor_bytes
+        self.line_probes: tuple[Any, ...] = tuple(line_probes)
         self.checkers: list[_CheckerMeta] = []
         self.max_fail_limbs: int = 1
         self.total_cov_bins: int = vir.total_cov_bins()
@@ -200,6 +204,7 @@ class WordVerifyAdapter:
         self._drv_eff_next: list[dict[str, str]] = []
         self._cov_next: list[str] = []
         self._cov_wcyc_next: list[str] = []
+        self._lcov_next: list[str] = []
         self._rtl_asserts: list[tuple[str, object]] = []
         self._rtl_assumes: list[tuple[str, object]] = []
         self._rtl_covers: list[tuple[str, object]] = []
@@ -236,10 +241,18 @@ class WordVerifyAdapter:
         return (self.total_cov_bins + 1) & ~1 if self.total_cov_bins > 0 else 0
 
     @property
-    def cov_u32_count(self) -> int:
-        if self.total_cov_bins <= 0:
-            return 0
+    def line_cov_u32_offset(self) -> int:
         return self.witness_u32_offset + 2 * self.total_cov_bins
+
+    @property
+    def line_cov_u32_count(self) -> int:
+        return (len(self.line_probes) + 31) // 32
+
+    @property
+    def cov_u32_count(self) -> int:
+        if self.total_cov_bins <= 0 and self.line_cov_u32_count <= 0:
+            return 0
+        return self.line_cov_u32_offset + self.line_cov_u32_count
 
     @property
     def shmem_bytes(self) -> int:
@@ -1258,6 +1271,7 @@ class WordVerifyAdapter:
         start_label: str = "loop",
         eff_reset_val: str | None = None,
         active_unfrozen_val: str = "%is_active",
+        clk_bit_to_en: dict[int, str | None] | None = None,
     ) -> tuple[list[str], str]:
         """Emit post-combinational driver updates, RefModel steps, compares, assertions, coverage."""
         lines: list[str] = []
@@ -1273,6 +1287,15 @@ class WordVerifyAdapter:
         def get_prev(pname: str) -> tuple[str, int]:
             return (f"%prev_{pname}", self.prev_port_widths[pname])
 
+        def _formal_clk_en(fcell: Any) -> str | None:
+            if not clk_bit_to_en:
+                return None
+            if fcell.cell_type in ("$check", "$print") and parse_param_int(fcell.parameters.get("TRG_ENABLE", 0)):
+                trg_bits = fcell.connections.get("TRG", [])
+                if len(trg_bits) == 1 and isinstance(trg_bits[0], int):
+                    return clk_bit_to_en.get(trg_bits[0])
+            return None
+
         # 0. Evaluate RTL $assume cells FIRST — violating an assume marks this instance invalid
         #    and stops all subsequent failure, measure, compare, driver-eff, and coverage counting!
         self._rtl_assume_bad_next = None
@@ -1282,6 +1305,11 @@ class WordVerifyAdapter:
             for _, acell in self._rtl_assumes:
                 a_v = assemble_bits(acell.connections.get("A", ["1"]))[0]
                 en_v = assemble_bits(acell.connections.get("EN", ["1"]))[0]
+                f_ck = _formal_clk_en(acell)
+                if f_ck is not None:
+                    en_ck = next_ssa("rasck")
+                    lines.append(f"  {en_ck} = and i1 {en_v}, {f_ck}")
+                    en_v = en_ck
                 na = next_ssa("rasna")
                 g1 = next_ssa("rasg1")
                 v1 = next_ssa("rasv")
@@ -1822,14 +1850,46 @@ class WordVerifyAdapter:
                 for oi in range(len(rm.output_ports)):
                     call_args.append(f"ptr %rm_out_{ci}_{oi}")
 
+            eff_rst_cmp = eff_reset_val if eff_reset_val is not None else "%eff_reset"
+            if self.vir.mid_reset_prob > 0.0:
+                not_eff_rst = next_ssa("cmprstn")
+                cmp_active_val = next_ssa("cmpact")
+                lines.append(f"  {not_eff_rst} = xor i1 {eff_rst_cmp}, 1")
+                lines.append(f"  {cmp_active_val} = and i1 {active_unfrozen_val}, {not_eff_rst}")
+                cmp_keep_val = not_eff_rst
+            else:
+                cmp_active_val = active_unfrozen_val
+                cmp_keep_val = "%is_active"
+
+            entry_sym, reset_sym = self._ref_sym_map.get(ci, (rm.entry, rm.reset_entry))
+            if rm.state_bytes > 0 and self.vir.mid_reset_prob > 0.0:
+                if active_unfrozen_val != "%is_active":
+                    rm_nf = next_ssa("rmnf")
+                    do_rm_rst = next_ssa("rmdrst")
+                    lines.append(f"  {rm_nf} = xor i1 %v_lane_frozen, 1")
+                    lines.append(f"  {do_rm_rst} = and i1 {eff_rst_cmp}, {rm_nf}")
+                else:
+                    do_rm_rst = eff_rst_cmp
+                rst_lbl = self._new_label(f"rm_rst_{ci}")
+                after_rst_lbl = self._new_label(f"rm_arst_{ci}")
+                lines.append(f"  br i1 {do_rm_rst}, label %{rst_lbl}, label %{after_rst_lbl}")
+                lines.append(f"{rst_lbl}:")
+                lines.append(
+                    f"  call void @llvm.memset.p0.i32(ptr align 8 %rm_state_{ci}, i8 0, i32 {rm.state_bytes}, i1 false)"
+                )
+                if reset_sym is not None:
+                    lines.append(f"  call void @{reset_sym}(ptr %rm_state_{ci})")
+                lines.append(f"  br label %{after_rst_lbl}")
+                lines.append(f"{after_rst_lbl}:")
+                self._cur_label = after_rst_lbl
+
             do_step = next_ssa("rmds")
-            lines.append(f"  {do_step} = and i1 {active_unfrozen_val}, {step_cond}")
+            lines.append(f"  {do_step} = and i1 {cmp_active_val}, {step_cond}")
 
             pre_lbl = self._cur_label
             step_lbl = self._new_label(f"rm_step_{ci}")
             cont_lbl = self._new_label(f"rm_cont_{ci}")
 
-            entry_sym, _ = self._ref_sym_map.get(ci, (rm.entry, rm.reset_entry))
             lines.append(f"  br i1 {do_step}, label %{step_lbl}, label %{cont_lbl}")
             skip_preds = [pre_lbl]
 
@@ -1891,11 +1951,12 @@ class WordVerifyAdapter:
                 lines,
                 next_ssa,
                 _merge_fail,
-                active_unfrozen_val=active_unfrozen_val,
+                active_unfrozen_val=cmp_active_val,
+                keep_state_val=cmp_keep_val,
             )
             # Accumulate compare generated/accepted/compared/pending counters (gated by inst_valid & unfrozen)
             c_em0 = next_ssa("ceem")
-            lines.append(f"  {c_em0} = and i1 {active_unfrozen_val}, {emit_cond}")
+            lines.append(f"  {c_em0} = and i1 {cmp_active_val}, {emit_cond}")
             c_em = c_em0
             c_acc_i1 = do_step
             c_cmp_i1 = cmp_eff["cmp_i1"]
@@ -1964,6 +2025,11 @@ class WordVerifyAdapter:
             checker_id = len(self.vir.compares) + len(self.vir.assertions) + ri + 1
             a_v = assemble_bits(rcell.connections.get("A", ["1"]))[0]
             en_v = assemble_bits(rcell.connections.get("EN", ["1"]))[0]
+            f_ck = _formal_clk_en(rcell)
+            if f_ck is not None:
+                en_ck = next_ssa("rack")
+                lines.append(f"  {en_ck} = and i1 {en_v}, {f_ck}")
+                en_v = en_ck
             rbad = next_ssa("rabad")
             rg1 = next_ssa("raga")
             rg_act = next_ssa("ragb")
@@ -2020,10 +2086,12 @@ class WordVerifyAdapter:
 
         def _record_cov_witness(hit_i1: str, bidx: int) -> None:
             wu = next_ssa("cwu")
+            wa = next_ssa("cwa")
             wc = next_ssa("cwc")
             wn = next_ssa("cwn")
             lines.append(f"  {wu} = icmp eq i32 %v_cov_w_{bidx}, -1")
-            lines.append(f"  {wc} = and i1 {wu}, {hit_i1}")
+            lines.append(f"  {wa} = and i1 {hit_i1}, %is_active")
+            lines.append(f"  {wc} = and i1 {wu}, {wa}")
             lines.append(f"  {wn} = select i1 {wc}, i32 {active_cyc}, i32 %v_cov_w_{bidx}")
             self._cov_wcyc_next.append(wn)
 
@@ -2090,6 +2158,11 @@ class WordVerifyAdapter:
         for _, ccell in self._rtl_covers:
             a_v = assemble_bits(ccell.connections.get("A", ["1"]))[0]
             en_v = assemble_bits(ccell.connections.get("EN", ["1"]))[0]
+            f_ck = _formal_clk_en(ccell)
+            if f_ck is not None:
+                en_ck = next_ssa("rcvck")
+                lines.append(f"  {en_ck} = and i1 {en_v}, {f_ck}")
+                en_v = en_ck
             g1 = next_ssa("rcvg1")
             g2 = next_ssa("rcvg2")
             hit = next_ssa("rcvh")
@@ -2109,11 +2182,23 @@ class WordVerifyAdapter:
 
         for _, pcell in self._rtl_prints:
             en_v = assemble_bits(pcell.connections.get("EN", ["1"]))[0]
+            f_ck = _formal_clk_en(pcell)
+            if f_ck is not None:
+                en_ck = next_ssa("rprck")
+                lines.append(f"  {en_ck} = and i1 {en_v}, {f_ck}")
+                en_v = en_ck
+            trg_en = parse_param_int(pcell.parameters.get("TRG_ENABLE", 0))
+            is_init_only_print = bool(trg_en and len(pcell.connections.get("TRG", [])) == 0)
             g1 = next_ssa("rprg1")
             hit = next_ssa("rprh")
             inc = next_ssa("rpri")
             nxt = next_ssa("rprn")
-            lines.append(f"  {g1} = and i1 {active_unfrozen_val}, {en_v}")
+            if is_init_only_print:
+                is_c0 = next_ssa("rprc0")
+                lines.append(f"  {is_c0} = icmp eq i32 %cyc, 0")
+                lines.append(f"  {g1} = and i1 {is_c0}, {en_v}")
+            else:
+                lines.append(f"  {g1} = and i1 {active_unfrozen_val}, {en_v}")
             if inst_valid != "true":
                 lines.append(f"  {hit} = and i1 {g1}, {inst_valid}")
             else:
@@ -2123,6 +2208,112 @@ class WordVerifyAdapter:
             self._cov_next.append(nxt)
             _record_cov_witness(hit, flat_idx)
             flat_idx += 1
+
+        # 5c. R24 v1 lowered-cell outcome line-coverage bitmap (bounded <= 32 u32 SSA words)
+        self._lcov_next.clear()
+        if self.line_probes:
+            assert self._netlist is not None
+            comb_by_name = {c.name: c for c in self._netlist.comb_cells}
+            dff_by_name = {d.name: d for d in self._netlist.dff_cells}
+            word_acc = [f"%v_lcov_{wi}" for wi in range(self.line_cov_u32_count)]
+            if inst_valid != "true":
+                lcov_gate = next_ssa("lcg")
+                lines.append(f"  {lcov_gate} = and i1 {active_unfrozen_val}, {inst_valid}")
+            else:
+                lcov_gate = active_unfrozen_val
+
+            def _pin_active_i1(cell_obj: Any, pin: str, pol_param: str) -> str:
+                raw_v = assemble_bits(cell_obj.connections.get(pin, ["0"]))[0]
+                if parse_param_int(cell_obj.parameters.get(pol_param, 1)) == 0:
+                    inv_v = next_ssa("lcpn")
+                    lines.append(f"  {inv_v} = xor i1 {raw_v}, true")
+                    return inv_v
+                return raw_v
+
+            for pr in self.line_probes:
+                pkind = pr.kind
+                cond_v: str
+                if pkind in ("mux_true", "mux_false"):
+                    c_obj = comb_by_name[pr.cell_name]
+                    s_v = assemble_bits(c_obj.connections["S"])[0]
+                    if pkind == "mux_true":
+                        cond_v = s_v
+                    else:
+                        cond_v = next_ssa("lcmf")
+                        lines.append(f"  {cond_v} = xor i1 {s_v}, true")
+                elif pkind in ("pmux_arm", "pmux_default"):
+                    c_obj = comb_by_name[pr.cell_name]
+                    s_bits = c_obj.connections["S"]
+                    s_width = parse_param_int(c_obj.parameters.get("S_WIDTH", len(s_bits)))
+                    if pkind == "pmux_default":
+                        all_s, all_w = assemble_bits(s_bits[:s_width])
+                        cond_v = next_ssa("lcpd")
+                        lines.append(f"  {cond_v} = icmp eq i{all_w} {all_s}, 0")
+                    else:
+                        arm_i = int(pr.arm_index)
+                        arm_s = assemble_bits([s_bits[arm_i]])[0]
+                        if arm_i < s_width - 1:
+                            hi_s, hi_w = assemble_bits(s_bits[arm_i + 1 : s_width])
+                            hi_z = next_ssa("lcphz")
+                            cond_v = next_ssa("lcpa")
+                            lines.append(f"  {hi_z} = icmp eq i{hi_w} {hi_s}, 0")
+                            lines.append(f"  {cond_v} = and i1 {arm_s}, {hi_z}")
+                        else:
+                            cond_v = arm_s
+                else:
+                    d_obj = dff_by_name[pr.cell_name]
+                    dt = d_obj.cell_type
+                    if dt == "$dffe":
+                        cond_v = _pin_active_i1(d_obj, "EN", "EN_POLARITY")
+                    elif dt == "$sdff":
+                        cond_v = _pin_active_i1(d_obj, "SRST", "SRST_POLARITY")
+                    elif dt == "$adff":
+                        cond_v = _pin_active_i1(d_obj, "ARST", "ARST_POLARITY")
+                    elif dt == "$sdffe":
+                        srst_a = _pin_active_i1(d_obj, "SRST", "SRST_POLARITY")
+                        if pkind == "dff_rst":
+                            cond_v = srst_a
+                        else:
+                            en_a = _pin_active_i1(d_obj, "EN", "EN_POLARITY")
+                            ns = next_ssa("lcns")
+                            cond_v = next_ssa("lcde")
+                            lines.append(f"  {ns} = xor i1 {srst_a}, true")
+                            lines.append(f"  {cond_v} = and i1 {en_a}, {ns}")
+                    elif dt == "$sdffce":
+                        en_a = _pin_active_i1(d_obj, "EN", "EN_POLARITY")
+                        srst_a = _pin_active_i1(d_obj, "SRST", "SRST_POLARITY")
+                        if pkind == "dff_rst":
+                            cond_v = next_ssa("lcdr")
+                            lines.append(f"  {cond_v} = and i1 {en_a}, {srst_a}")
+                        else:
+                            ns = next_ssa("lcns")
+                            cond_v = next_ssa("lcde")
+                            lines.append(f"  {ns} = xor i1 {srst_a}, true")
+                            lines.append(f"  {cond_v} = and i1 {en_a}, {ns}")
+                    elif dt == "$adffe":
+                        arst_a = _pin_active_i1(d_obj, "ARST", "ARST_POLARITY")
+                        if pkind == "dff_rst":
+                            cond_v = arst_a
+                        else:
+                            en_a = _pin_active_i1(d_obj, "EN", "EN_POLARITY")
+                            na = next_ssa("lcna")
+                            cond_v = next_ssa("lcde")
+                            lines.append(f"  {na} = xor i1 {arst_a}, true")
+                            lines.append(f"  {cond_v} = and i1 {en_a}, {na}")
+                    else:
+                        cond_v = "false"
+
+                hit_v = next_ssa("lch")
+                msk_v = next_ssa("lcm")
+                nxt_w = next_ssa("lcw")
+                widx = pr.probe_id >> 5
+                bidx = pr.probe_id & 31
+                bit_mask = 1 << bidx
+                lines.append(f"  {hit_v} = and i1 {lcov_gate}, {cond_v}")
+                lines.append(f"  {msk_v} = select i1 {hit_v}, i32 {bit_mask}, i32 0")
+                lines.append(f"  {nxt_w} = or i32 {word_acc[widx]}, {msk_v}")
+                word_acc[widx] = nxt_w
+            self._lcov_next = word_acc
 
         # 6. Capture 1-cycle prev(port) next values
         self._prev_next.clear()
@@ -2146,6 +2337,7 @@ class WordVerifyAdapter:
         next_ssa: Callable[[str], str],
         merge_fail: Callable[[str, int | str, str, list[str], list[str]], None],
         active_unfrozen_val: str = "%is_active",
+        keep_state_val: str = "%is_active",
     ) -> dict[str, str]:
         flat_exp = [limb for limbs in out_exp_limbs for limb in limbs]
         flat_dut = [limb for limbs in out_dut_limbs for limb in limbs]
@@ -2185,8 +2377,8 @@ class WordVerifyAdapter:
                 src_v = f"%cmp_{ci}_sr_v_{s - 1}" if s > 0 else emit_cond
                 nv0 = next_ssa("srv0")
                 nv = next_ssa("srv")
-                lines.append(f"  {nv0} = and i1 %is_active, {src_v}")
-                if active_unfrozen_val != "%is_active":
+                lines.append(f"  {nv0} = and i1 {keep_state_val}, {src_v}")
+                if active_unfrozen_val != keep_state_val and self.vir.stop_on_all_done:
                     lines.append(f"  {nv} = select i1 %v_lane_frozen, i1 %cmp_{ci}_sr_v_{s}, i1 {nv0}")
                 else:
                     nv = nv0
@@ -2195,8 +2387,8 @@ class WordVerifyAdapter:
                     src_l = f"%cmp_{ci}_sr_l_{s - 1}_{li}" if s > 0 else flat_exp[li]
                     nl0 = next_ssa("srl0")
                     nl = next_ssa("srl")
-                    lines.append(f"  {nl0} = select i1 %is_active, i32 {src_l}, i32 0")
-                    if active_unfrozen_val != "%is_active":
+                    lines.append(f"  {nl0} = select i1 {keep_state_val}, i32 {src_l}, i32 0")
+                    if active_unfrozen_val != keep_state_val and self.vir.stop_on_all_done:
                         lines.append(f"  {nl} = select i1 %v_lane_frozen, i32 %cmp_{ci}_sr_l_{s}_{li}, i32 {nl0}")
                     else:
                         nl = nl0
@@ -2333,6 +2525,13 @@ class WordVerifyAdapter:
         lines.append(f"  {real_push} = and i1 {rp1}, {not_byp}")
         lines.append(f"  {real_pop} = and i1 {valid_pop}, {not_byp}")
 
+        # Preserve frozen lane's pending queue when stop_on_all_done=True and another lane hits mid-reset
+        if self.vir.stop_on_all_done:
+            ord_keep_val = next_ssa("qkeep")
+            lines.append(f"  {ord_keep_val} = or i1 {keep_state_val}, %v_lane_frozen")
+        else:
+            ord_keep_val = keep_state_val
+
         for s in range(depth):
             eq_t = next_ssa("qet")
             wr_s = next_ssa("qws")
@@ -2341,13 +2540,13 @@ class WordVerifyAdapter:
             nc = next_ssa("qsc")
             nc_r = next_ssa("qscr")
             lines.append(f"  {nc} = select i1 {wr_s}, i32 {active_cyc}, i32 %q_{ci}_cyc_{s}")
-            lines.append(f"  {nc_r} = select i1 %is_active, i32 {nc}, i32 0")
+            lines.append(f"  {nc_r} = select i1 {ord_keep_val}, i32 {nc}, i32 0")
             self._cmp_phis.append((f"%q_{ci}_cyc_{s}", "i32", "0", nc_r))
             for li in range(n_limbs):
                 nl = next_ssa("qsl")
                 nl_r = next_ssa("qslr")
                 lines.append(f"  {nl} = select i1 {wr_s}, i32 {flat_exp[li]}, i32 %q_{ci}_l_{s}_{li}")
-                lines.append(f"  {nl_r} = select i1 %is_active, i32 {nl}, i32 0")
+                lines.append(f"  {nl_r} = select i1 {ord_keep_val}, i32 {nl}, i32 0")
                 self._cmp_phis.append((f"%q_{ci}_l_{s}_{li}", "i32", "0", nl_r))
 
         tinc = next_ssa("qtinc")
@@ -2359,7 +2558,7 @@ class WordVerifyAdapter:
         lines.append(f"  {twrap} = icmp eq i32 {tinc}, {depth}")
         lines.append(f"  {tadv} = select i1 {twrap}, i32 0, i32 {tinc}")
         lines.append(f"  {tn1} = select i1 {real_push}, i32 {tadv}, i32 {tail}")
-        lines.append(f"  {tnext} = select i1 %is_active, i32 {tn1}, i32 0")
+        lines.append(f"  {tnext} = select i1 {ord_keep_val}, i32 {tn1}, i32 0")
 
         hinc = next_ssa("qhinc")
         hwrap = next_ssa("qhwr")
@@ -2370,7 +2569,7 @@ class WordVerifyAdapter:
         lines.append(f"  {hwrap} = icmp eq i32 {hinc}, {depth}")
         lines.append(f"  {hadv} = select i1 {hwrap}, i32 0, i32 {hinc}")
         lines.append(f"  {hn1} = select i1 {real_pop}, i32 {hadv}, i32 {head}")
-        lines.append(f"  {hnext} = select i1 %is_active, i32 {hn1}, i32 0")
+        lines.append(f"  {hnext} = select i1 {ord_keep_val}, i32 {hn1}, i32 0")
 
         push32 = next_ssa("qp32")
         pop32 = next_ssa("qpo32")
@@ -2381,7 +2580,7 @@ class WordVerifyAdapter:
         lines.append(f"  {pop32} = zext i1 {real_pop} to i32")
         lines.append(f"  {cadd} = add i32 {cnt}, {push32}")
         lines.append(f"  {csub} = sub i32 {cadd}, {pop32}")
-        lines.append(f"  {cnext} = select i1 %is_active, i32 {csub}, i32 0")
+        lines.append(f"  {cnext} = select i1 {ord_keep_val}, i32 {csub}, i32 0")
 
         self._cmp_phis.append((head, "i32", "0", hnext))
         self._cmp_phis.append((tail, "i32", "0", tnext))
@@ -2429,6 +2628,9 @@ class WordVerifyAdapter:
         # Coverage witness first-hit active cycle PHIs (0xFFFFFFFF sentinel = not hit)
         for bi, wn in enumerate(self._cov_wcyc_next):
             phis.append(f"  %v_cov_w_{bi} = phi i32 [ -1, %init ], [ {wn}, %{loop_back_label} ]")
+        # R24 line-coverage bitmap PHIs
+        for wi, lnxt in enumerate(self._lcov_next):
+            phis.append(f"  %v_lcov_{wi} = phi i32 [ 0, %init ], [ {lnxt}, %{loop_back_label} ]")
 
         # RTL $assume invalidation sticky PHI
         if self._rtl_assume_bad_next is not None:
@@ -2630,6 +2832,30 @@ class WordVerifyAdapter:
                 lines.append(f"vw_nxt_{bi}:")
             lines.append(f"  br label %{next_lbl}")
 
+        def _emit_lcov_flush_block(next_label: str) -> None:
+            lbase = self.line_cov_u32_offset
+            lines.append("v_lcov_flush:")
+            if self._rtl_assume_bad_next is not None:
+                lines.append(
+                    f"  br i1 {self._rtl_assume_bad_next}, label %{next_label}, label %v_lcov_do"
+                )
+                lines.append("v_lcov_do:")
+            for wi, lval in enumerate(self._lcov_next):
+                lines.append(f"  %lc_nz_{wi} = icmp ne i32 {lval}, 0")
+                lines.append(f"  br i1 %lc_nz_{wi}, label %v_lcov_wr_{wi}, label %v_lcov_nxt_{wi}")
+                lines.append(f"v_lcov_wr_{wi}:")
+                lines.append(
+                    f"  %lc_p_{wi} = getelementptr inbounds i32, ptr addrspace(1) %cov_counts, i64 {lbase + wi}"
+                )
+                lines.append(
+                    f"  %lc_old_{wi} = atomicrmw or ptr addrspace(1) %lc_p_{wi}, i32 {lval} monotonic, align 4"
+                )
+                lines.append(f"  br label %v_lcov_nxt_{wi}")
+                lines.append(f"v_lcov_nxt_{wi}:")
+            lines.append(f"  br label %{next_label}")
+
+        has_lcov = self.line_cov_u32_count > 0
+
         if self.use_block_fail_reduce:
             # D3: Capability-gated .tape tail slot export: write updated %v_act_cnt_next to tape_out[total_cyc * wpc]
             lines.extend([
@@ -2651,11 +2877,9 @@ class WordVerifyAdapter:
             lines.append("  %fk_g64 = zext i32 %gid to i64")
             lines.append("  %fk_raw = or i64 %fk_sh, %fk_g64")
             lines.append(f"  %my_fail_key = select i1 {final_failed}, i64 %fk_raw, i64 -1")
-            after_fail_sh = (
-                "v_meas_flush"
-                if has_metrics
-                else ("v_cov_local" if self.total_cov_bins > 0 else "v_inb_to_bar")
-            )
+            after_cov_local = "v_lcov_flush" if has_lcov else "v_inb_to_bar"
+            after_metrics = "v_cov_local" if self.total_cov_bins > 0 else after_cov_local
+            after_fail_sh = "v_meas_flush" if has_metrics else after_metrics
             lines.append(f"  br i1 {final_failed}, label %v_sh_fail_add, label %{after_fail_sh}")
             lines.append("v_sh_fail_add:")
             lines.append("  %sf_oc = atomicrmw add ptr addrspace(3) @sh_fail_cnt, i32 1 monotonic")
@@ -2663,9 +2887,11 @@ class WordVerifyAdapter:
             lines.append(f"  br label %{after_fail_sh}")
 
             if has_metrics:
-                _emit_metrics_flush_block("v_cov_local" if self.total_cov_bins > 0 else "v_inb_to_bar")
+                _emit_metrics_flush_block(after_metrics)
             if self.total_cov_bins > 0:
-                _emit_cov_local_block("v_inb_to_bar")
+                _emit_cov_local_block(after_cov_local)
+            if has_lcov:
+                _emit_lcov_flush_block("v_inb_to_bar")
 
             lines.append("v_inb_to_bar:")
             lines.append("  br label %v_blk_barrier")

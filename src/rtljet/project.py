@@ -71,10 +71,14 @@ PROJECT_TOML_PROJECT_KEYS: frozenset[str] = frozenset({
     "filelists",
     "filelists_rel",
     "include_dirs",
+    "lib_dirs",
+    "lib_exts",
     "defines",
+    "params",
     "frontend",
     "mode",
     "reset_cycles",
+    "clocks",
     "plugins",
 })
 PROJECT_TOML_PROFILE_KEYS: frozenset[str] = frozenset({
@@ -2677,6 +2681,10 @@ class ProjectConfig:
     benchmark: ProjectBenchmarkConfig = field(default_factory=ProjectBenchmarkConfig)
     plugins: tuple[str, ...] = ()
     plugin_configs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    lib_dirs: tuple[str, ...] = ()
+    lib_exts: tuple[str, ...] = ()
+    params: Mapping[str, int | str] = field(default_factory=dict)
+    clocks: Mapping[str, tuple[int, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -3000,12 +3008,38 @@ def _as_str_tuple(raw: Any, *, field_name: str) -> tuple[str, ...]:
     raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: '{field_name}' must be a list of strings")
 
 
-def _as_opt_int(raw: Any, *, field_name: str) -> int | None:
+def _as_opt_int(
+    raw: Any,
+    *,
+    field_name: str,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int | None:
     if raw is None:
         return None
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: '{field_name}' must be an integer")
+    if min_value is not None and raw < min_value:
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: '{field_name}' must be >= {min_value}, got {raw}"
+        )
+    if max_value is not None and raw > max_value:
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: '{field_name}' must be <= {max_value}, got {raw}"
+        )
     return raw
+
+
+def _as_int_default(
+    raw: Any,
+    default: int,
+    *,
+    field_name: str,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    val = _as_opt_int(raw, field_name=field_name, min_value=min_value, max_value=max_value)
+    return default if val is None else val
 
 
 def resolve_project_config_path(target: str | Path | None = None) -> Path | None:
@@ -3149,24 +3183,41 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
             profiles[pname] = ProjectProfile(
                 name=pname,
                 backend=backend,
-                instances=_as_opt_int(pdata.get("instances", 256), field_name=f"profiles.{pname}.instances") or 256,
-                cpu_instances=_as_opt_int(pdata.get("cpu_instances"), field_name=f"profiles.{pname}.cpu_instances"),
-                cycles=_as_opt_int(pdata.get("cycles", 200), field_name=f"profiles.{pname}.cycles") or 200,
-                frames=_as_opt_int(pdata.get("frames"), field_name=f"profiles.{pname}.frames"),
-                seed=_as_opt_int(pdata.get("seed", 1), field_name=f"profiles.{pname}.seed") or 1,
+                instances=_as_int_default(
+                    pdata.get("instances"), 256, field_name=f"profiles.{pname}.instances", min_value=1
+                ),
+                cpu_instances=_as_opt_int(
+                    pdata.get("cpu_instances"), field_name=f"profiles.{pname}.cpu_instances", min_value=1
+                ),
+                cycles=_as_int_default(
+                    pdata.get("cycles"), 200, field_name=f"profiles.{pname}.cycles", min_value=1
+                ),
+                frames=_as_opt_int(pdata.get("frames"), field_name=f"profiles.{pname}.frames", min_value=1),
+                seed=_as_int_default(pdata.get("seed"), 1, field_name=f"profiles.{pname}.seed"),
                 mode=prof_mode,
                 arch=str(pdata.get("arch", "auto")),
-                kway=_as_opt_int(pdata.get("kway", 2), field_name=f"profiles.{pname}.kway") or 2,
-                block_size=_as_opt_int(pdata.get("block_size"), field_name=f"profiles.{pname}.block_size"),
+                kway=_as_int_default(
+                    pdata.get("kway"), 2, field_name=f"profiles.{pname}.kway", min_value=1
+                ),
+                block_size=_as_opt_int(
+                    pdata.get("block_size"),
+                    field_name=f"profiles.{pname}.block_size",
+                    min_value=1,
+                    max_value=1024,
+                ),
                 max_registers=max_regs,
-                device_id=_as_opt_int(pdata.get("device_id", 0), field_name=f"profiles.{pname}.device_id") or 0,
+                device_id=_as_int_default(
+                    pdata.get("device_id"), 0, field_name=f"profiles.{pname}.device_id", min_value=0
+                ),
                 warmup=bool(pdata.get("warmup", False)),
                 fast_compile=bool(pdata.get("fast_compile", False)),
                 waveform=str(pdata["waveform"]) if pdata.get("waveform") is not None else None,
-                waveform_instance=_as_opt_int(
-                    pdata.get("waveform_instance", 0), field_name=f"profiles.{pname}.waveform_instance"
-                )
-                or 0,
+                waveform_instance=_as_int_default(
+                    pdata.get("waveform_instance"),
+                    0,
+                    field_name=f"profiles.{pname}.waveform_instance",
+                    min_value=0,
+                ),
                 out_dir=str(pdata["out_dir"]) if pdata.get("out_dir") is not None else None,
                 params=dict(raw_params) if isinstance(raw_params, dict) else {},
                 raw=dict(pdata),
@@ -3195,15 +3246,19 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
             cfg_path=cfg_path,
         )
         bench_cfg = ProjectBenchmarkConfig(
-            gpu_instances=_as_opt_int(raw_bench.get("gpu_instances", 16384), field_name="benchmark.gpu_instances")
-            or 16384,
-            cpu_instances=_as_opt_int(raw_bench.get("cpu_instances", 128), field_name="benchmark.cpu_instances") or 128,
-            cycles=_as_opt_int(raw_bench.get("cycles"), field_name="benchmark.cycles"),
-            parity_instances=_as_opt_int(
-                raw_bench.get("parity_instances", 16), field_name="benchmark.parity_instances"
-            )
-            or 16,
-            parity_cycles=_as_opt_int(raw_bench.get("parity_cycles"), field_name="benchmark.parity_cycles"),
+            gpu_instances=_as_int_default(
+                raw_bench.get("gpu_instances"), 16384, field_name="benchmark.gpu_instances", min_value=1
+            ),
+            cpu_instances=_as_int_default(
+                raw_bench.get("cpu_instances"), 128, field_name="benchmark.cpu_instances", min_value=1
+            ),
+            cycles=_as_opt_int(raw_bench.get("cycles"), field_name="benchmark.cycles", min_value=1),
+            parity_instances=_as_int_default(
+                raw_bench.get("parity_instances"), 16, field_name="benchmark.parity_instances", min_value=0
+            ),
+            parity_cycles=_as_opt_int(
+                raw_bench.get("parity_cycles"), field_name="benchmark.parity_cycles", min_value=1
+            ),
             seed=_as_opt_int(raw_bench.get("seed"), field_name="benchmark.seed"),
         )
 
@@ -3240,6 +3295,34 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
                 )
             plugin_configs[pname] = dict(pcfg)
 
+    raw_proj_params = proj_tbl.get("params")
+    if raw_proj_params is not None and not isinstance(raw_proj_params, dict):
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: project.params in {cfg_path} must be a table of KEY = VALUE"
+        )
+    proj_params: dict[str, int | str] = {}
+    if isinstance(raw_proj_params, dict):
+        for pk, pv in raw_proj_params.items():
+            if not isinstance(pv, (int, str)):
+                raise ProjectError(
+                    f"RTLJ_PROJECT_CONFIG_INVALID: project.params.{pk} in {cfg_path} must be an int or string"
+                )
+            proj_params[str(pk)] = pv
+
+    raw_proj_clocks = proj_tbl.get("clocks")
+    if raw_proj_clocks is not None and not isinstance(raw_proj_clocks, dict):
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: project.clocks in {cfg_path} must be a table of PORT = DIV or PORT = [DIV, PHASE]"
+        )
+    proj_clocks: dict[str, tuple[int, int]] = {}
+    if isinstance(raw_proj_clocks, dict):
+        from rtljet.frontend.netlist import normalize_clocks
+
+        try:
+            proj_clocks = normalize_clocks(raw_proj_clocks)
+        except ValueError as exc:
+            raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: {exc}") from exc
+
     return ProjectConfig(
         config_path=cfg_path,
         project_dir=proj_dir,
@@ -3251,10 +3334,16 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
         filelists=_as_str_tuple(proj_tbl.get("filelists"), field_name="project.filelists"),
         filelists_rel=_as_str_tuple(proj_tbl.get("filelists_rel"), field_name="project.filelists_rel"),
         include_dirs=_as_str_tuple(proj_tbl.get("include_dirs"), field_name="project.include_dirs"),
+        lib_dirs=_as_str_tuple(proj_tbl.get("lib_dirs"), field_name="project.lib_dirs"),
+        lib_exts=_as_str_tuple(proj_tbl.get("lib_exts"), field_name="project.lib_exts"),
         defines=_as_str_tuple(proj_tbl.get("defines"), field_name="project.defines"),
+        params=proj_params,
+        clocks=proj_clocks,
         frontend=proj_frontend,
         mode=proj_mode,
-        reset_cycles=_as_opt_int(proj_tbl.get("reset_cycles", 2), field_name="project.reset_cycles") or 2,
+        reset_cycles=_as_int_default(
+            proj_tbl.get("reset_cycles"), 2, field_name="project.reset_cycles", min_value=0
+        ),
         profiles=profiles,
         benchmark=bench_cfg,
         plugins=proj_plugins,
@@ -3273,37 +3362,60 @@ def _load_bench_from_entry(entry_path: Path, *, project_dir: Path, profile: Proj
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
 
+    pre_modules = set(sys.modules.keys())
     added_paths: list[str] = []
+    project_roots = (project_dir.resolve(), entry_path.parent.resolve())
     for p in (str(project_dir), str(entry_path.parent)):
         if p not in sys.path:
             sys.path.insert(0, p)
             added_paths.append(p)
     try:
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        sys.modules.pop(mod_name, None)
-        raise ProjectError(f"RTLJ_PROJECT_ENTRY_INVALID: failed to import {entry_path}: {exc}") from exc
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            raise ProjectError(f"RTLJ_PROJECT_ENTRY_INVALID: failed to import {entry_path}: {exc}") from exc
+
+        builder = getattr(module, "build_bench", None)
+        if callable(builder):
+            sig = inspect.signature(builder)
+            positional = [
+                p
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if positional:
+                tb = builder(profile)
+            else:
+                tb = builder()
+        else:
+            tb = getattr(module, "bench", None)
     finally:
         for p in added_paths:
             try:
                 sys.path.remove(p)
             except ValueError:
                 pass
-
-    builder = getattr(module, "build_bench", None)
-    if callable(builder):
-        sig = inspect.signature(builder)
-        positional = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if positional:
-            tb = builder(profile)
-        else:
-            tb = builder()
-    else:
-        tb = getattr(module, "bench", None)
+        sys.modules.pop(mod_name, None)
+        for mname in list(sys.modules.keys()):
+            if mname in pre_modules:
+                continue
+            mod_obj = sys.modules.get(mname)
+            cand_paths: list[str] = []
+            mfile = getattr(mod_obj, "__file__", None)
+            if mfile:
+                cand_paths.append(str(mfile))
+            else:
+                mpath_list = getattr(mod_obj, "__path__", None)
+                if mpath_list:
+                    cand_paths.extend(str(p) for p in mpath_list)
+            for raw_p in cand_paths:
+                try:
+                    mpath = Path(raw_p).resolve()
+                except OSError:
+                    continue
+                if any(mpath.is_relative_to(root) for root in project_roots):
+                    sys.modules.pop(mname, None)
+                    break
 
     if not isinstance(tb, Bench):
         raise ProjectError(
@@ -3338,6 +3450,7 @@ def run_project(
     waveform_instance: int | None = None,
     out_dir: str | Path | None = None,
     repro_fail: str | Path | None = None,
+    extra_plugins: Sequence[Any] = (),
 ) -> ProjectRunResult:
     """Load `rtljet.toml`, apply profile + CLI overrides, and run the project immediately."""
     cfg = load_project_config(target)
@@ -3379,6 +3492,10 @@ def run_project(
         if cfg.plugins:
             toml_plugins = load_plugins_from_names(cfg.plugins, cfg.plugin_configs)
             tb._plugins = (*toml_plugins, *tb._plugins)
+        if extra_plugins:
+            tb._plugins = (*tb._plugins, *extra_plugins)
+        if cfg.clocks and not tb.clocks:
+            tb.clocks = dict(cfg.clocks)
         eff_mode = mode if mode is not None else prof.mode
         if eff_mode is not None:
             tb.mode = eff_mode
@@ -3464,6 +3581,7 @@ def run_project(
     fl_paths = [_resolve_project_path(cfg.project_dir, f) for f in cfg.filelists]
     fl_rel_paths = [_resolve_project_path(cfg.project_dir, f) for f in cfg.filelists_rel]
     inc_paths = [_resolve_project_path(cfg.project_dir, d) for d in cfg.include_dirs]
+    lib_paths = [_resolve_project_path(cfg.project_dir, d) for d in cfg.lib_dirs]
     eff_mode = mode or prof.mode or cfg.mode
     eff_bs = block_size if block_size is not None else prof.block_size
 
@@ -3475,9 +3593,13 @@ def run_project(
         arch=eff_arch,
         include_dirs=inc_paths,
         defines=cfg.defines,
+        lib_dirs=lib_paths,
+        lib_exts=cfg.lib_exts,
+        params=cfg.params or None,
         filelists=fl_paths,
         filelists_rel=fl_rel_paths,
         frontend=cfg.frontend,
+        clocks=cfg.clocks or None,
         reset_cycles=cfg.reset_cycles,
         kway=prof.kway if eff_mode == "warp-kway" else None,
         block_size=eff_bs,
@@ -3698,6 +3820,8 @@ def benchmark_project(
         if cfg.plugins:
             toml_plugins = load_plugins_from_names(cfg.plugins, cfg.plugin_configs)
             tb._plugins = (*toml_plugins, *tb._plugins)
+        if cfg.clocks and not tb.clocks:
+            tb.clocks = dict(cfg.clocks)
         eff_mode_b = mode if mode is not None else prof.mode
         if eff_mode_b is not None:
             tb.mode = eff_mode_b
@@ -3870,6 +3994,7 @@ def benchmark_project(
     fl_paths = [_resolve_project_path(cfg.project_dir, f) for f in cfg.filelists]
     fl_rel_paths = [_resolve_project_path(cfg.project_dir, f) for f in cfg.filelists_rel]
     inc_paths = [_resolve_project_path(cfg.project_dir, d) for d in cfg.include_dirs]
+    lib_paths = [_resolve_project_path(cfg.project_dir, d) for d in cfg.lib_dirs]
     eff_mode = mode or prof.mode or cfg.mode
     eff_bs = block_size if block_size is not None else prof.block_size
 
@@ -3882,9 +4007,13 @@ def benchmark_project(
         arch=eff_arch if not cpu_only else "sm_89",
         include_dirs=inc_paths,
         defines=cfg.defines,
+        lib_dirs=lib_paths,
+        lib_exts=cfg.lib_exts,
+        params=cfg.params or None,
         filelists=fl_paths,
         filelists_rel=fl_rel_paths,
         frontend=cfg.frontend,
+        clocks=cfg.clocks or None,
         reset_cycles=cfg.reset_cycles,
         kway=prof.kway if eff_mode == "warp-kway" else None,
         block_size=eff_bs,

@@ -219,7 +219,16 @@ def load_plugins_from_names(
     if not names:
         return ()
     cfgs = plugin_configs or {}
-    factories = dict(registry) if registry is not None else discover_plugins()
+    ep_by_name: dict[str, list[Any]] = {}
+    if registry is None:
+        for ep in _select_entry_points(PLUGIN_ENTRY_POINT_GROUP):
+            ep_by_name.setdefault(str(ep.name), []).append(ep)
+        available_names = sorted(ep_by_name.keys())
+        factories: dict[str, Callable[..., Any]] = {}
+    else:
+        factories = dict(registry)
+        available_names = sorted(factories.keys())
+
     loaded: list[Any] = []
     seen: set[str] = set()
     for raw_name in names:
@@ -229,12 +238,35 @@ def load_plugins_from_names(
         if pname in seen:
             raise ValueError(f"RTLJ_PLUGIN_DUPLICATE: duplicate plugin '{pname}' in configuration")
         seen.add(pname)
-        factory = factories.get(pname)
-        if factory is None:
-            raise ValueError(
-                f"RTLJ_PLUGIN_NOT_FOUND: plugin '{pname}' not found in entry_points group "
-                f"'{PLUGIN_ENTRY_POINT_GROUP}' (available: {sorted(factories.keys())})"
-            )
+        if registry is None:
+            eps = ep_by_name.get(pname)
+            if not eps:
+                raise ValueError(
+                    f"RTLJ_PLUGIN_NOT_FOUND: plugin '{pname}' not found in entry_points group "
+                    f"'{PLUGIN_ENTRY_POINT_GROUP}' (available: {available_names})"
+                )
+            if len(eps) > 1:
+                raise ValueError(
+                    f"RTLJ_PLUGIN_DUPLICATE: multiple installed packages register entry point '{pname}' "
+                    f"in group '{PLUGIN_ENTRY_POINT_GROUP}'"
+                )
+            try:
+                factory = eps[0].load()
+            except Exception as exc:
+                raise ValueError(
+                    f"RTLJ_PLUGIN_LOAD_FAILED: failed to load plugin entry point '{pname}': {exc}"
+                ) from exc
+            if not callable(factory):
+                raise ValueError(
+                    f"RTLJ_PLUGIN_LOAD_FAILED: plugin entry point '{pname}' loaded non-callable {type(factory).__name__}"
+                )
+        else:
+            factory = factories.get(pname)
+            if factory is None:
+                raise ValueError(
+                    f"RTLJ_PLUGIN_NOT_FOUND: plugin '{pname}' not found in entry_points group "
+                    f"'{PLUGIN_ENTRY_POINT_GROUP}' (available: {available_names})"
+                )
         p_cfg = dict(cfgs.get(pname, {}))
         try:
             inst = factory(p_cfg)

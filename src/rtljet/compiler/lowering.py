@@ -16,7 +16,7 @@ SUPPORTED_WORD_COMB_TYPES = frozenset({
 })
 
 
-def dff_ctrl_key(cell: CellInfo) -> str:
+def dff_ctrl_key(cell: CellInfo, *, include_clock: bool = False) -> str:
     """Return a canonical grouping key for a word-level DFF's control pins and polarities."""
     en = (
         ",".join(str(b) for b in cell.connections["EN"])
@@ -41,6 +41,10 @@ def dff_ctrl_key(cell: CellInfo) -> str:
         )
     else:
         rst = "none"
+    if include_clock:
+        ck_bits = cell.connections.get("CLK") or cell.connections.get("C") or []
+        ck = ",".join(str(b) for b in ck_bits)
+        return f"{cell.cell_type}|{en}|{rst}|CLK:{ck}"
     return f"{cell.cell_type}|{en}|{rst}"
 
 
