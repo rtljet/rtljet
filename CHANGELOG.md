@@ -5,6 +5,17 @@ All notable changes to `rtljet` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2027-01-02
+
+### Added
+- **Filelist Library Directory Search (`-y` / `+libext+`)**: Added library search directory and extension support (`lib_dirs`, `lib_exts`, `-y <dir>`, `+libext+.v+.sv`) across `Bench`, `compile`, `inspect_design`, `rtljet.toml`, and CLI with 3-way parity across native Yosys, `read_slang`, and Verilator, plus full dependency tracking and `.tape v2` relocation support.
+- **Top-Level Scalar Parameter Overrides (`-G KEY=VAL` / `params=`)**: Added scalar parameter override support (`params`, `-G KEY=VAL`, `[project.params]`) mirrored across native Yosys (`chparam -set`, including negative integers), `read_slang -G` (with AST validation for unknown or non-scalar parameters), and Verilator (`-GKEY=VAL`), with full cache-key, manifest, and `.tape v2` repro isolation.
+- **Source Line Coverage (GPU `word` + CPU Verilator)**: Added `enable_line_coverage=True` on `Bench` using Yosys `src`-attributed surviving-cell bitmap instrumentation on GPU (`word`) and multi-instance Verilator `--coverage-line` merging on CPU (`backend="cpu"`), surfacing `LineCoverageReport` on `BenchResult`.
+- **Built-in CI Export Plugin (JUnit XML & Cobertura XML)**: Added zero-dependency `CiExportPlugin` (`rtljet.ci_plugin`, registered as `ci` under `rtljet.plugins`) exporting native JUnit XML (with `--strict-vacuity` to fail CI on vacuous or never-enabled assertions) and Cobertura line-coverage XML via `rtljet run --junit-xml ... --cobertura-xml ...`.
+
+### Fixed
+- **Verilator Warning Flag Probing**: Replaced version-number checks for `-Wno-USEBEFOREDECL` with a cached per-binary probe so all Verilator 4.x/5.x versions (including Verilator 5.054 on Windows) work cleanly without unknown-warning errors.
+
 ## [0.1.5] - 2027-01-02
 
 ### Added

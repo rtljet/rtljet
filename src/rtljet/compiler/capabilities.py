@@ -25,6 +25,7 @@ class BackendCapabilities:
     tape_repro: bool
     rtl_formal_cells: bool
     actors: bool = False
+    line_coverage: bool = False
 
     def supports(self, feature: str) -> bool:
         try:
@@ -43,6 +44,7 @@ class BackendCapabilities:
             "tape_repro": self.tape_repro,
             "rtl_formal_cells": self.rtl_formal_cells,
             "actors": self.actors,
+            "line_coverage": self.line_coverage,
         }
 
 
@@ -53,6 +55,7 @@ CAPABILITY_FEATURES: tuple[str, ...] = (
     "tape_repro",
     "rtl_formal_cells",
     "actors",
+    "line_coverage",
 )
 
 BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
@@ -64,6 +67,7 @@ BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
         tape_repro=True,
         rtl_formal_cells=True,
         actors=True,
+        line_coverage=True,
     ),
     "bitsliced": BackendCapabilities(
         mode="bitsliced",
@@ -73,6 +77,7 @@ BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
         tape_repro=True,
         rtl_formal_cells=True,
         actors=False,
+        line_coverage=False,
     ),
     "warp-kway": BackendCapabilities(
         mode="warp-kway",
@@ -82,6 +87,7 @@ BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
         tape_repro=True,
         rtl_formal_cells=True,
         actors=False,
+        line_coverage=False,
     ),
 }
 
@@ -101,6 +107,7 @@ def requested_features(
     tape_repro: bool = False,
     rtl_formal_cells: bool = False,
     actors: bool = False,
+    line_coverage: bool = False,
 ) -> tuple[str, ...]:
     reqs: list[str] = []
     if random_init:
@@ -122,6 +129,8 @@ def requested_features(
         reqs.append("rtl_formal_cells")
     if actors:
         reqs.append("actors")
+    if line_coverage:
+        reqs.append("line_coverage")
     return tuple(reqs)
 
 

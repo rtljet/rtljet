@@ -183,6 +183,7 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "FullRandom",
         "InspectBlockedError",
         "KernelRef",
+        "LineCoverageReport",
         "Mask",
         "RandomBits",
         "RandomWords",

@@ -20,7 +20,11 @@ from rtljet.compiler.prng import StreamMatrix
 from rtljet.compiler.stimulus import InputConstraint
 from rtljet.compiler.warp_kway import emit_warp_kway_ir
 from rtljet.compiler.word import emit_word_ir
-from rtljet.frontend.filelist import resolve_design_inputs, validate_top_identifier
+from rtljet.frontend.filelist import (
+    normalize_param_overrides,
+    resolve_design_inputs,
+    validate_top_identifier,
+)
 from rtljet.frontend.inspect import inspect_netlist
 from rtljet.frontend.netlist import Netlist, load_yosys_json
 from rtljet.frontend.yosys import SynthesisResult, synthesize_design, validate_frontend_name
@@ -65,6 +69,12 @@ from rtljet.verify.ir import (
     pack_runtime_params,
 )
 from rtljet.verify.kernel import KernelRef
+from rtljet.verify.line_coverage import (
+    LineCoverageReport,
+    LineProbe,
+    build_line_coverage_report_from_bitmap,
+    extract_line_probes,
+)
 from rtljet.verify.word_adapter import FAIL_HEADER_U32, WordVerifyAdapter
 
 _FAIL_SUBCODES = {
@@ -240,6 +250,8 @@ class BenchFailRecord:
         tape_out: str | Path | None = None,
         sources: Sequence[str | Path] = (),
         include_dirs: Sequence[str | Path] = (),
+        lib_dirs: Sequence[str | Path] = (),
+        lib_exts: Sequence[str] = (),
         filelists: Sequence[str | Path] = (),
         filelists_rel: Sequence[str | Path] = (),
         ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -254,6 +266,8 @@ class BenchFailRecord:
                 tape_out=tape_out,
                 sources=sources,
                 include_dirs=include_dirs,
+                lib_dirs=lib_dirs,
+                lib_exts=lib_exts,
                 filelists=filelists,
                 filelists_rel=filelists_rel,
                 ordered_filelists=ordered_filelists,
@@ -280,6 +294,8 @@ class BenchFailRecord:
             },
             sources=sources,
             include_dirs=include_dirs,
+            lib_dirs=lib_dirs,
+            lib_exts=lib_exts,
             filelists=filelists,
             filelists_rel=filelists_rel,
             ordered_filelists=ordered_filelists,
@@ -363,6 +379,8 @@ class CoverageWitness:
         tape_out: str | Path | None = None,
         sources: Sequence[str | Path] = (),
         include_dirs: Sequence[str | Path] = (),
+        lib_dirs: Sequence[str | Path] = (),
+        lib_exts: Sequence[str] = (),
         filelists: Sequence[str | Path] = (),
         filelists_rel: Sequence[str | Path] = (),
         ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -378,6 +396,8 @@ class CoverageWitness:
                 tape_out=tape_out,
                 sources=sources,
                 include_dirs=include_dirs,
+                lib_dirs=lib_dirs,
+                lib_exts=lib_exts,
                 filelists=filelists,
                 filelists_rel=filelists_rel,
                 ordered_filelists=ordered_filelists,
@@ -390,6 +410,8 @@ class CoverageWitness:
             manifest_data,
             sources=sources,
             include_dirs=include_dirs,
+            lib_dirs=lib_dirs,
+            lib_exts=lib_exts,
             filelists=filelists,
             filelists_rel=filelists_rel,
             ordered_filelists=ordered_filelists,
@@ -421,6 +443,8 @@ class CoverageWitness:
             waveform_out=wf_path,
             sources=sources,
             include_dirs=include_dirs,
+            lib_dirs=lib_dirs,
+            lib_exts=lib_exts,
             filelists=filelists,
             filelists_rel=filelists_rel,
             ordered_filelists=ordered_filelists,
@@ -469,6 +493,7 @@ class BenchResult:
     actor_metrics: dict[str, dict[str, int]] = field(default_factory=dict)
     plugin_outputs: dict[str, Any] = field(default_factory=dict)
     runtime_params: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    line_coverage: LineCoverageReport | None = None
     _vir: VerificationIR | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -486,6 +511,8 @@ class BenchResult:
         tape_out: str | Path | None = None,
         sources: Sequence[str | Path] = (),
         include_dirs: Sequence[str | Path] = (),
+        lib_dirs: Sequence[str | Path] = (),
+        lib_exts: Sequence[str] = (),
         filelists: Sequence[str | Path] = (),
         filelists_rel: Sequence[str | Path] = (),
         ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -499,6 +526,8 @@ class BenchResult:
             tape_out=tape_out,
             sources=sources,
             include_dirs=include_dirs,
+            lib_dirs=lib_dirs,
+            lib_exts=lib_exts,
             filelists=filelists,
             filelists_rel=filelists_rel,
             ordered_filelists=ordered_filelists,
@@ -553,6 +582,9 @@ class CompiledBench:
     max_fail_limbs: int = 1
     total_cov_bins: int = 0
     witness_u32_offset: int = 0
+    line_cov_u32_offset: int = 0
+    line_cov_u32_count: int = 0
+    line_probes: tuple[LineProbe, ...] = ()
     cov_u32_count: int = 0
     total_metric_slots: int = 0
     fail_u32: int = 0
@@ -726,6 +758,9 @@ class Bench:
         smem_dff_slots: int | None = None,
         include_dirs: Sequence[str | Path] = (),
         defines: Sequence[str] = (),
+        lib_dirs: Sequence[str | Path] = (),
+        lib_exts: Sequence[str] = (),
+        params: Mapping[str, int | str] | None = None,
         filelists: Sequence[str | Path] = (),
         filelists_rel: Sequence[str | Path] = (),
         ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -737,6 +772,7 @@ class Bench:
         random_init: bool = False,
         stop_on_all_done: bool = False,
         default_undriven: Literal["random", "zero"] = "random",
+        enable_line_coverage: bool = False,
         plugins: Sequence[Any] = (),
     ) -> None:
         validate_top_identifier(top)
@@ -748,11 +784,16 @@ class Bench:
             ordered_filelists=ordered_filelists,
             include_dirs=include_dirs,
             defines=defines,
+            lib_dirs=lib_dirs,
+            lib_exts=lib_exts,
             allow_empty=False,
         )
         self.sources = list(fl_spec.sources)
         self.include_dirs = list(fl_spec.include_dirs)
         self.defines = list(fl_spec.defines)
+        self.lib_dirs = list(fl_spec.lib_dirs)
+        self.lib_exts = list(fl_spec.lib_exts)
+        self.params: dict[str, str] = dict(normalize_param_overrides(params))
         self.filelist_paths: tuple[Path, ...] = fl_spec.filelist_paths
         self.filelist_hashes: dict[str, str] = dict(fl_spec.filelist_hashes)
         self.filelist_digest: str = fl_spec.resolved_digest if fl_spec.filelist_paths else ""
@@ -787,6 +828,7 @@ class Bench:
         self.mid_reset_prob = float(mid_reset_prob)
         self.random_init = bool(random_init)
         self.default_undriven: Literal["random", "zero"] = default_undriven
+        self.enable_line_coverage: bool = bool(enable_line_coverage)
         self._input_constraints: dict[str, InputConstraint] = dict(input_constraints or {})
 
         self._next_stream_id = 1
@@ -815,6 +857,9 @@ class Bench:
         cloned.sources = list(self.sources)
         cloned.include_dirs = list(self.include_dirs)
         cloned.defines = list(self.defines)
+        cloned.lib_dirs = list(self.lib_dirs)
+        cloned.lib_exts = list(self.lib_exts)
+        cloned.params = dict(self.params)
         cloned.filelist_paths = tuple(self.filelist_paths)
         cloned.filelist_hashes = dict(self.filelist_hashes)
         cloned.filelist_digest = self.filelist_digest
@@ -835,6 +880,7 @@ class Bench:
         cloned.mid_reset_prob = self.mid_reset_prob
         cloned.random_init = self.random_init
         cloned.default_undriven = self.default_undriven
+        cloned.enable_line_coverage = self.enable_line_coverage
         cloned._input_constraints = dict(self._input_constraints)
         cloned._next_stream_id = self._next_stream_id
         sm = StreamMatrix()
@@ -1070,6 +1116,7 @@ class Bench:
             mid_reset_prob=self.mid_reset_prob,
             random_init=self.random_init,
             default_undriven=self.default_undriven,
+            enable_line_coverage=self.enable_line_coverage,
         )
 
     def _resolve_backend(
@@ -1084,6 +1131,7 @@ class Bench:
             input_constraints=bool(vir.input_constraints),
             mid_reset_prob=vir.mid_reset_prob,
             actors=bool(vir.actors),
+            line_coverage=vir.enable_line_coverage,
         )
         if self.mode == "auto":
             if vir.has_ref_model or not vir.is_bitsliced_compatible(netlist):
@@ -1095,6 +1143,11 @@ class Bench:
             validate_backend_features("word", reqs)
             return "word"
         if self.mode == "bitsliced":
+            if vir.enable_line_coverage:
+                raise ValueError(
+                    "RTLJ_LINE_COV_UNSUPPORTED_MODE: enable_line_coverage=True is not supported on mode='bitsliced'; "
+                    "use mode='word' or mode='auto'."
+                )
             validate_backend_features("bitsliced", reqs)
             if not vir.is_bitsliced_compatible(netlist):
                 raise ValueError(
@@ -1103,6 +1156,11 @@ class Bench:
                 )
             return "bitsliced"
         if self.mode == "warp-kway":
+            if vir.enable_line_coverage:
+                raise ValueError(
+                    "RTLJ_LINE_COV_UNSUPPORTED_MODE: enable_line_coverage=True is not supported on mode='warp-kway'; "
+                    "use mode='word' or mode='auto'."
+                )
             validate_backend_features("warp-kway", reqs)
             return "warp-kway"
         raise ValueError(f"Unsupported Bench backend mode: {self.mode!r}")
@@ -1158,6 +1216,11 @@ class Bench:
         aliases_arg = self.clock_aliases or None
         rst_aliases_arg = self.reset_aliases or None
         is_json_input = len(self.sources) == 1 and self.sources[0].suffix.lower() == ".json"
+        if vir.enable_line_coverage and is_json_input:
+            raise ValueError(
+                "RTLJ_LINE_COV_UNSUPPORTED_MODE: enable_line_coverage=True is not supported for prebuilt .json netlist inputs."
+            )
+        synth_cwd = Path.cwd().resolve()
         synth_res: SynthesisResult | None = None
         ppa_ff_bits: int | None = None
         ppa_comb_cells: int | None = None
@@ -1199,6 +1262,9 @@ class Bench:
                     mode="bitsliced",
                     include_dirs=self.include_dirs,
                     defines=self.defines,
+                    lib_dirs=self.lib_dirs,
+                    lib_exts=self.lib_exts,
+                    params=self.params or None,
                     frontend=self.frontend,
                     synthesis_define=self.synthesis_define,
                     ignore_assertions=self.ignore_assertions,
@@ -1222,6 +1288,9 @@ class Bench:
                     mode="word",
                     include_dirs=self.include_dirs,
                     defines=self.defines,
+                    lib_dirs=self.lib_dirs,
+                    lib_exts=self.lib_exts,
+                    params=self.params or None,
                     frontend=self.frontend,
                     synthesis_define=self.synthesis_define,
                     ignore_assertions=self.ignore_assertions,
@@ -1252,6 +1321,9 @@ class Bench:
                         mode="bitsliced",
                         include_dirs=self.include_dirs,
                         defines=self.defines,
+                        lib_dirs=self.lib_dirs,
+                        lib_exts=self.lib_exts,
+                        params=self.params or None,
                         frontend=self.frontend,
                         synthesis_define=self.synthesis_define,
                         ignore_assertions=self.ignore_assertions,
@@ -1303,6 +1375,8 @@ class Bench:
                 "frontend_requested": "prebuilt_json",
                 "sources": [str(p) for p in self.sources],
                 "include_dirs": [str(d) for d in self.include_dirs],
+                "lib_dirs": [str(d) for d in self.lib_dirs],
+                "lib_exts": list(self.lib_exts),
                 "filelists": [],
                 "filelist_hashes": {},
                 "filelist_digest": "",
@@ -1320,6 +1394,8 @@ class Bench:
                 "frontend_requested": fe_requested,
                 "sources": [str(p) for p in self.sources],
                 "include_dirs": [str(d) for d in self.include_dirs],
+                "lib_dirs": [str(d) for d in self.lib_dirs],
+                "lib_exts": list(self.lib_exts),
                 "filelists": [str(f) for f in self.filelist_paths],
                 "filelist_hashes": dict(self.filelist_hashes),
                 "filelist_digest": self.filelist_digest,
@@ -1336,6 +1412,9 @@ class Bench:
         resolved_bs = self.block_size
         runtime_param_layout: tuple[dict[str, int | str], ...] = ()
         total_runtime_params_u32 = 0
+        line_probes: tuple[LineProbe, ...] = ()
+        line_cov_u32_offset = 0
+        line_cov_u32_count = 0
         if chosen_mode == "bitsliced":
             bs_meta = BitslicedVerifyAdapter(vir)
             bs_meta.validate(netlist, clk_name, rst_name)
@@ -1383,11 +1462,19 @@ class Bench:
             checkers_meta = adapter_meta.checkers
             use_opt5a = self.opt5a
         else:
+            if vir.enable_line_coverage:
+                allowed_cov_files = [*self.sources, *(Path(p) for p in resolved_dep_paths)]
+                line_probes = extract_line_probes(
+                    netlist,
+                    synth_cwd=synth_cwd,
+                    allowed_files=allowed_cov_files,
+                )
             adapter_meta = WordVerifyAdapter(
                 vir,
                 block_size=resolved_bs,
                 use_block_fail_reduce=True,
                 max_total_actor_bytes=self._max_total_actor_bytes,
+                line_probes=line_probes,
             )
             adapter_meta.validate(netlist, clk_name, rst_name)
             emit = emit_word_ir(
@@ -1405,11 +1492,14 @@ class Bench:
                 verification_ir=vir,
                 mid_reset_prob=vir.mid_reset_prob,
                 random_init=vir.random_init,
+                line_probes=line_probes,
                 deadline=deadline,
             )
             max_fail_limbs = adapter_meta.max_fail_limbs
             total_cov_bins = adapter_meta.total_cov_bins
             witness_u32_offset = adapter_meta.witness_u32_offset
+            line_cov_u32_offset = adapter_meta.line_cov_u32_offset
+            line_cov_u32_count = adapter_meta.line_cov_u32_count
             cov_u32_count = adapter_meta.cov_u32_count
             total_metric_slots = adapter_meta.total_metric_slots
             fail_u32 = adapter_meta.fail_buf_u32_count
@@ -1501,6 +1591,8 @@ class Bench:
             "checker_payload_specs": {str(k): list(v) for k, v in checker_payload_specs.items()},
             "total_cov_bins": total_cov_bins,
             "witness_u32_offset": witness_u32_offset,
+            "line_cov_u32_offset": line_cov_u32_offset,
+            "line_cov_u32_count": line_cov_u32_count,
             "cov_u32_count": cov_u32_count,
             "total_metric_u32": total_metric_slots,
             "metric_layout": metric_layout.to_dict(),
@@ -1514,7 +1606,10 @@ class Bench:
             "sources": provenance_block["sources"],
             "source_hashes": pre_compile_source_hashes,
             "include_dirs": provenance_block["include_dirs"],
+            "lib_dirs": provenance_block["lib_dirs"],
+            "lib_exts": provenance_block["lib_exts"],
             "defines": list(self.defines),
+            **({"params": dict(self.params)} if self.params else {}),
             "filelists": provenance_block["filelists"],
             "filelist_hashes": provenance_block["filelist_hashes"],
             "filelist_digest": provenance_block["filelist_digest"],
@@ -1571,6 +1666,9 @@ class Bench:
             max_fail_limbs=max_fail_limbs,
             total_cov_bins=total_cov_bins,
             witness_u32_offset=witness_u32_offset,
+            line_cov_u32_offset=line_cov_u32_offset,
+            line_cov_u32_count=line_cov_u32_count,
+            line_probes=line_probes,
             cov_u32_count=cov_u32_count,
             total_metric_slots=total_metric_slots,
             fail_u32=fail_u32,
@@ -1686,14 +1784,18 @@ class Bench:
         wit_base_u32: int,
         cov_u32_count: int,
     ) -> None:
-        if total_cov_bins <= 0:
+        if cov_u32_count <= 0:
             ctx.zero_u32(d_cov, 1)
             return
         if wit_base_u32 > 0:
             ctx.zero_u32(d_cov, wit_base_u32)
-        wit_words = cov_u32_count - wit_base_u32
+        wit_words = 2 * total_cov_bins
         if wit_words > 0:
             ctx.fill_u32(ctypes.c_uint64(d_cov.value + wit_base_u32 * 4), wit_words, 0xFFFFFFFF)
+        tail_off = wit_base_u32 + wit_words
+        tail_words = cov_u32_count - tail_off
+        if tail_words > 0:
+            ctx.zero_u32(ctypes.c_uint64(d_cov.value + tail_off * 4), tail_words)
 
     def _grid_x(self, cb: _CompiledBench, instances: int) -> int:
         if cb.chosen_mode == "bitsliced":
@@ -2135,7 +2237,7 @@ def _execute_compiled_gpu_on_ctx(
                     best_fail_key = w_key
                     fail_host = w_rec
 
-        cov_host = ctx.dtoh_u32(d_cov, cov_u32_count) if total_cov_bins else []
+        cov_host = ctx.dtoh_u32(d_cov, cov_u32_count) if cov_u32_count > 0 else []
         metrics_host = ctx.dtoh_u64(d_metrics, n_metrics) if total_metric_slots > 0 else []
         sigs_host: tuple[int, ...] | None = (
             tuple(int(x) for x in ctx.dtoh_u32(d_sig, instances)) if return_sigs else None
@@ -2303,6 +2405,13 @@ def _execute_compiled_gpu_on_ctx(
         red_flags=tuple(red_flags),
     )
 
+    line_cov_report: LineCoverageReport | None = None
+    if vir.enable_line_coverage:
+        l_off = cb.line_cov_u32_offset
+        l_cnt = cb.line_cov_u32_count
+        l_words = cov_host[l_off : l_off + l_cnt] if l_cnt > 0 else []
+        line_cov_report = build_line_coverage_report_from_bitmap(cb.line_probes, l_words)
+
     return BenchResult(
         module=cb.top,
         mode=chosen_mode,
@@ -2329,5 +2438,6 @@ def _execute_compiled_gpu_on_ctx(
         comb_cells=cb.comb_cells,
         actor_metrics=actor_metrics,
         runtime_params=by_actor_rp,
+        line_coverage=line_cov_report,
         _vir=vir,
     )

@@ -243,6 +243,10 @@ int32_t <name>_step (void *ctx, const void *dut_in, const void *dut_out);
 | | `RTLJ_METRIC_INVALID` | Invalid metric name or arity in `record_metric()` |
 | | `RTLJ_INSPECT_BLOCKED` | `Bench.compile(inspect_before_compile=True)` blocked RTL (carries `.report`) |
 | | `RTLJ_PLUGIN_INVALID` | Invalid `RTLJetPlugin` metadata or transform return type |
+| **Line Coverage** | `RTLJ_LINE_COV_UNSUPPORTED_MODE` | `enable_line_coverage=True` used on unsupported `bitsliced`/`warp-kway` mode or prebuilt `.json` netlist |
+| | `RTLJ_LINE_COV_LIMIT_EXCEEDED` | Extracted line-coverage probe count exceeds `MAX_LINE_PROBES` (1024) |
+| | `RTLJ_LINE_COV_DAT_MISSING` | Verilator `--coverage-line` output `coverage.dat` missing |
+| | `RTLJ_LINE_COV_DAT_MALFORMED` | Malformed Verilator `coverage.dat` header or record |
 
 ---
 

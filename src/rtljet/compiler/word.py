@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from rtljet.compiler.bitsliced import EmitResult
 from rtljet.compiler.capabilities import (
@@ -66,6 +66,7 @@ def emit_word_ir(
     input_constraints: Mapping[str, InputConstraint] | None = None,
     mid_reset_prob: float = 0.0,
     random_init: bool = False,
+    line_probes: Sequence[Any] = (),
     deadline: float | None = None,
 ) -> EmitResult:
     """Emit a word-level NVPTX64 LLVM IR kernel."""
@@ -159,7 +160,12 @@ def emit_word_ir(
         from rtljet.verify.word_adapter import WordVerifyAdapter
 
         reset_cycles = verification_ir.reset_cycles
-        vir_adapter = WordVerifyAdapter(verification_ir, block_size=block_size, use_block_fail_reduce=True)
+        vir_adapter = WordVerifyAdapter(
+            verification_ir,
+            block_size=block_size,
+            use_block_fail_reduce=True,
+            line_probes=line_probes,
+        )
         vir_adapter.validate(netlist, clk_name, rst_name)
         vir_adapter.prepare_external_modules(use_llvm_link=True)
 

@@ -650,6 +650,9 @@ def inspect_design(
     top: str | None = None,
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Mapping[str, int | str] | None = None,
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -672,6 +675,8 @@ def inspect_design(
         ordered_filelists=ordered_filelists,
         include_dirs=include_dirs,
         defines=defines,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         allow_empty=False,
     )
     src_paths = list(fl_spec.sources)
@@ -692,6 +697,9 @@ def inspect_design(
                 mode="word",
                 include_dirs=fl_spec.include_dirs,
                 defines=fl_spec.defines,
+                lib_dirs=fl_spec.lib_dirs,
+                lib_exts=fl_spec.lib_exts,
+                params=params,
                 frontend=frontend,
                 synthesis_define=synthesis_define,
                 ignore_assertions=ignore_assertions,

@@ -553,6 +553,12 @@ def _derive_prebuild_dep_args(manifest: dict) -> tuple[list[str], list[str]]:
     if recipe.get("frontend_used") == "slang":
         sv_std = str(recipe.get("sv_std") or "1800-2017")
         flags.extend(["--default-language", sv_std])
+    if recipe.get("ignore_timing", True):
+        flags.append("--no-timing")
+    raw_params = recipe.get("params")
+    if isinstance(raw_params, dict):
+        for pk, pv in sorted(raw_params.items()):
+            flags.append(f"-G{pk}={pv}")
     return defines, flags
 
 
@@ -562,6 +568,8 @@ def verify_manifest_source_hashes(
     *,
     label: str = "target",
     include_dirs: Sequence[str | Path] | None = None,
+    lib_dirs: Sequence[str | Path] | None = None,
+    lib_exts: Sequence[str] | None = None,
     filelists: Sequence[str | Path] | None = None,
 ) -> bool:
     """Verify on-disk RTL source, header, and filelist SHA-256 hashes match manifest provenance.
@@ -786,6 +794,20 @@ def verify_manifest_source_hashes(
             raw_incs = prov.get("include_dirs") if "include_dirs" in prov else manifest.get("include_dirs", [])
             eff_incs = [Path(d).resolve() for d in (raw_incs or ())]
 
+        if lib_dirs is not None:
+            eff_libs = [Path(d).resolve() for d in lib_dirs]
+        else:
+            prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+            raw_libs = prov.get("lib_dirs") if "lib_dirs" in prov else manifest.get("lib_dirs", [])
+            eff_libs = [Path(d).resolve() for d in (raw_libs or ())]
+
+        if lib_exts is not None:
+            eff_lexts = [str(e) for e in lib_exts]
+        else:
+            prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+            raw_lexts = prov.get("lib_exts") if "lib_exts" in prov else manifest.get("lib_exts", [])
+            eff_lexts = [str(e) for e in (raw_lexts or ())]
+
         from rtljet.toolchain import find_verilator
 
         verilator_exe = find_verilator()
@@ -803,6 +825,9 @@ def verify_manifest_source_hashes(
                 effective_sources,
                 include_dirs=verilator_incs,
                 defines=pre_defs,
+                lib_dirs=eff_libs,
+                lib_exts=eff_lexts,
+                top=str(manifest.get("module") or "") or None,
                 extra_flags=pre_flags,
                 verilator_exe=verilator_exe,
             )
@@ -811,7 +836,7 @@ def verify_manifest_source_hashes(
                 f"{label} pre-build dependency resolution failed during provenance verification: {exc}"
             ) from exc
         actual_logical = sorted(
-            (compute_logical_dep_name(dep_p, effective_sources, eff_incs), dep_sha)
+            (compute_logical_dep_name(dep_p, effective_sources, eff_incs, lib_dirs=eff_libs), dep_sha)
             for dep_p, dep_sha in live_deps
         )
         if actual_logical != expected_logical:
@@ -997,12 +1022,16 @@ def export_gpu_tape(
                 d_metrics = ctx.alloc_u64(n_metrics)
                 ctx.zero_u32(d_sig, d_sig_count)
                 ctx.zero_u32(d_fail, fail_u32_count)
-                if raw_cov_bins > 0:
+                if cov_u32_count > 0:
                     if wit_base_u32 > 0:
                         ctx.zero_u32(d_cov, wit_base_u32)
-                    wit_words = cov_u32_count - wit_base_u32
+                    wit_words = 2 * raw_cov_bins
                     if wit_words > 0:
                         ctx.fill_u32(ctypes.c_uint64(d_cov.value + wit_base_u32 * 4), wit_words, 0xFFFFFFFF)
+                    tail_off = wit_base_u32 + wit_words
+                    tail_words = cov_u32_count - tail_off
+                    if tail_words > 0:
+                        ctx.zero_u32(ctypes.c_uint64(d_cov.value + tail_off * 4), tail_words)
                 else:
                     ctx.zero_u32(d_cov, n_cov)
                 ctx.zero_u32(d_tape, d_tape_alloc)
@@ -1524,6 +1553,8 @@ def replay_tape_verilator(
     waveform_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -1585,14 +1616,26 @@ def replay_tape_verilator(
         validate_tape_manifest_compat(manifest, header, label="target")
 
     # Verify provenance BEFORE Verilator build or cache lookup (for both strict and cross_build replay)
+    from rtljet.repro.verilator import resolve_manifest_lib_args
+
     src_list, eff_incdirs, eff_defines, _rtl_prov_ok = resolve_repro_overrides(
         manifest,
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
         label="manifest",
+    )
+    eff_libdirs, eff_libexts = resolve_manifest_lib_args(
+        manifest,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
+        filelists=filelists,
+        filelists_rel=filelists_rel,
+        ordered_filelists=ordered_filelists,
     )
 
     wf_path = Path(waveform_out).resolve() if waveform_out else None
@@ -1623,6 +1666,8 @@ def replay_tape_verilator(
             extra_flags=("--no-assert",),
             include_dirs=eff_incdirs,
             defines=eff_defines,
+            lib_dirs=eff_libdirs,
+            lib_exts=eff_libexts,
             trace_fmt=trace_fmt,
             public_flat_rw=bool(resolve_injectable_unreset_dffs(manifest)),
             clock_aliases=manifest_aliases,
@@ -1705,6 +1750,8 @@ def reproduce_from_tape(
     tape_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -1722,6 +1769,8 @@ def reproduce_from_tape(
         manifest,
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
@@ -1755,6 +1804,8 @@ def reproduce_from_tape(
         waveform_out=wf_path,
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,

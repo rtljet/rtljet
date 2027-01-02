@@ -39,7 +39,7 @@ from rtljet.verify import (
     u64,
 )
 
-__version__ = "0.1.5"
+__version__ = "0.2.0"
 
 
 def compile(
@@ -51,6 +51,9 @@ def compile(
     arch: str = "auto",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Mapping[str, int | str] | None = None,
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -80,6 +83,9 @@ def compile(
         arch=arch,
         include_dirs=include_dirs,
         defines=defines,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
+        params=params,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,

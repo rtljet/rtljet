@@ -105,6 +105,7 @@ class CellInfo:
     cell_type: str
     parameters: dict[str, Any]
     connections: dict[str, list[int | str]]
+    src: str = ""
 
 
 @dataclass(frozen=True)
@@ -944,6 +945,7 @@ def apply_clock_aliases(
                 cell_type=cell.cell_type,
                 parameters=cell.parameters,
                 connections=new_conns,
+                src=cell.src,
             )
 
         netlist.dff_cells = [_rewire_cell(d, ("CLK", "C")) for d in netlist.dff_cells]
@@ -1129,6 +1131,7 @@ def apply_reset_aliases(
                 cell_type=cell.cell_type,
                 parameters=cell.parameters,
                 connections=new_conns,
+                src=cell.src,
             )
 
         netlist.comb_cells = [_rewire_cell_inputs(c, ("Y",)) for c in netlist.comb_cells]
@@ -1215,6 +1218,7 @@ def load_yosys_json(
             cell_type=cdata["type"],
             parameters=dict(cdata.get("parameters", {})),
             connections={k: list(v) for k, v in cdata.get("connections", {}).items()},
+            src=str(cdata.get("attributes", {}).get("src", "") or ""),
         )
         if info.cell_type in IGNORED_CELL_TYPES:
             continue

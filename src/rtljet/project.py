@@ -71,7 +71,10 @@ PROJECT_TOML_PROJECT_KEYS: frozenset[str] = frozenset({
     "filelists",
     "filelists_rel",
     "include_dirs",
+    "lib_dirs",
+    "lib_exts",
     "defines",
+    "params",
     "frontend",
     "mode",
     "reset_cycles",
@@ -2677,6 +2680,9 @@ class ProjectConfig:
     benchmark: ProjectBenchmarkConfig = field(default_factory=ProjectBenchmarkConfig)
     plugins: tuple[str, ...] = ()
     plugin_configs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    lib_dirs: tuple[str, ...] = ()
+    lib_exts: tuple[str, ...] = ()
+    params: Mapping[str, int | str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -3240,6 +3246,20 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
                 )
             plugin_configs[pname] = dict(pcfg)
 
+    raw_proj_params = proj_tbl.get("params")
+    if raw_proj_params is not None and not isinstance(raw_proj_params, dict):
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: project.params in {cfg_path} must be a table of KEY = VALUE"
+        )
+    proj_params: dict[str, int | str] = {}
+    if isinstance(raw_proj_params, dict):
+        for pk, pv in raw_proj_params.items():
+            if not isinstance(pv, (int, str)):
+                raise ProjectError(
+                    f"RTLJ_PROJECT_CONFIG_INVALID: project.params.{pk} in {cfg_path} must be an int or string"
+                )
+            proj_params[str(pk)] = pv
+
     return ProjectConfig(
         config_path=cfg_path,
         project_dir=proj_dir,
@@ -3251,7 +3271,10 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
         filelists=_as_str_tuple(proj_tbl.get("filelists"), field_name="project.filelists"),
         filelists_rel=_as_str_tuple(proj_tbl.get("filelists_rel"), field_name="project.filelists_rel"),
         include_dirs=_as_str_tuple(proj_tbl.get("include_dirs"), field_name="project.include_dirs"),
+        lib_dirs=_as_str_tuple(proj_tbl.get("lib_dirs"), field_name="project.lib_dirs"),
+        lib_exts=_as_str_tuple(proj_tbl.get("lib_exts"), field_name="project.lib_exts"),
         defines=_as_str_tuple(proj_tbl.get("defines"), field_name="project.defines"),
+        params=proj_params,
         frontend=proj_frontend,
         mode=proj_mode,
         reset_cycles=_as_opt_int(proj_tbl.get("reset_cycles", 2), field_name="project.reset_cycles") or 2,
@@ -3338,6 +3361,7 @@ def run_project(
     waveform_instance: int | None = None,
     out_dir: str | Path | None = None,
     repro_fail: str | Path | None = None,
+    extra_plugins: Sequence[Any] = (),
 ) -> ProjectRunResult:
     """Load `rtljet.toml`, apply profile + CLI overrides, and run the project immediately."""
     cfg = load_project_config(target)
@@ -3379,6 +3403,8 @@ def run_project(
         if cfg.plugins:
             toml_plugins = load_plugins_from_names(cfg.plugins, cfg.plugin_configs)
             tb._plugins = (*toml_plugins, *tb._plugins)
+        if extra_plugins:
+            tb._plugins = (*tb._plugins, *extra_plugins)
         eff_mode = mode if mode is not None else prof.mode
         if eff_mode is not None:
             tb.mode = eff_mode
@@ -3464,6 +3490,7 @@ def run_project(
     fl_paths = [_resolve_project_path(cfg.project_dir, f) for f in cfg.filelists]
     fl_rel_paths = [_resolve_project_path(cfg.project_dir, f) for f in cfg.filelists_rel]
     inc_paths = [_resolve_project_path(cfg.project_dir, d) for d in cfg.include_dirs]
+    lib_paths = [_resolve_project_path(cfg.project_dir, d) for d in cfg.lib_dirs]
     eff_mode = mode or prof.mode or cfg.mode
     eff_bs = block_size if block_size is not None else prof.block_size
 
@@ -3475,6 +3502,9 @@ def run_project(
         arch=eff_arch,
         include_dirs=inc_paths,
         defines=cfg.defines,
+        lib_dirs=lib_paths,
+        lib_exts=cfg.lib_exts,
+        params=cfg.params or None,
         filelists=fl_paths,
         filelists_rel=fl_rel_paths,
         frontend=cfg.frontend,
@@ -3870,6 +3900,7 @@ def benchmark_project(
     fl_paths = [_resolve_project_path(cfg.project_dir, f) for f in cfg.filelists]
     fl_rel_paths = [_resolve_project_path(cfg.project_dir, f) for f in cfg.filelists_rel]
     inc_paths = [_resolve_project_path(cfg.project_dir, d) for d in cfg.include_dirs]
+    lib_paths = [_resolve_project_path(cfg.project_dir, d) for d in cfg.lib_dirs]
     eff_mode = mode or prof.mode or cfg.mode
     eff_bs = block_size if block_size is not None else prof.block_size
 
@@ -3882,6 +3913,9 @@ def benchmark_project(
         arch=eff_arch if not cpu_only else "sm_89",
         include_dirs=inc_paths,
         defines=cfg.defines,
+        lib_dirs=lib_paths,
+        lib_exts=cfg.lib_exts,
+        params=cfg.params or None,
         filelists=fl_paths,
         filelists_rel=fl_rel_paths,
         frontend=cfg.frontend,

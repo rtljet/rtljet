@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from rtljet.compiler.stimulus import InputConstraint, emit_constrained_word_llvm
-from rtljet.frontend.netlist import Netlist
+from rtljet.frontend.netlist import Netlist, parse_param_int
 from rtljet.verify.actor import (
     ACTOR_RESET_EPOCH_MIX,
     DEFAULT_GPU_MAX_ACTOR_STATE_BYTES,
@@ -169,12 +169,14 @@ class WordVerifyAdapter:
         use_block_fail_reduce: bool = False,
         max_actor_state_bytes: int = DEFAULT_GPU_MAX_ACTOR_STATE_BYTES,
         max_total_actor_bytes: int = DEFAULT_GPU_MAX_TOTAL_ACTOR_BYTES,
+        line_probes: Sequence[Any] = (),
     ) -> None:
         self.vir = vir
         self.block_size = block_size
         self.use_block_fail_reduce = use_block_fail_reduce
         self.max_actor_state_bytes = max_actor_state_bytes
         self.max_total_actor_bytes = max_total_actor_bytes
+        self.line_probes: tuple[Any, ...] = tuple(line_probes)
         self.checkers: list[_CheckerMeta] = []
         self.max_fail_limbs: int = 1
         self.total_cov_bins: int = vir.total_cov_bins()
@@ -200,6 +202,7 @@ class WordVerifyAdapter:
         self._drv_eff_next: list[dict[str, str]] = []
         self._cov_next: list[str] = []
         self._cov_wcyc_next: list[str] = []
+        self._lcov_next: list[str] = []
         self._rtl_asserts: list[tuple[str, object]] = []
         self._rtl_assumes: list[tuple[str, object]] = []
         self._rtl_covers: list[tuple[str, object]] = []
@@ -236,10 +239,18 @@ class WordVerifyAdapter:
         return (self.total_cov_bins + 1) & ~1 if self.total_cov_bins > 0 else 0
 
     @property
-    def cov_u32_count(self) -> int:
-        if self.total_cov_bins <= 0:
-            return 0
+    def line_cov_u32_offset(self) -> int:
         return self.witness_u32_offset + 2 * self.total_cov_bins
+
+    @property
+    def line_cov_u32_count(self) -> int:
+        return (len(self.line_probes) + 31) // 32
+
+    @property
+    def cov_u32_count(self) -> int:
+        if self.total_cov_bins <= 0 and self.line_cov_u32_count <= 0:
+            return 0
+        return self.line_cov_u32_offset + self.line_cov_u32_count
 
     @property
     def shmem_bytes(self) -> int:
@@ -2124,6 +2135,112 @@ class WordVerifyAdapter:
             _record_cov_witness(hit, flat_idx)
             flat_idx += 1
 
+        # 5c. R24 v1 lowered-cell outcome line-coverage bitmap (bounded <= 32 u32 SSA words)
+        self._lcov_next.clear()
+        if self.line_probes:
+            assert self._netlist is not None
+            comb_by_name = {c.name: c for c in self._netlist.comb_cells}
+            dff_by_name = {d.name: d for d in self._netlist.dff_cells}
+            word_acc = [f"%v_lcov_{wi}" for wi in range(self.line_cov_u32_count)]
+            if inst_valid != "true":
+                lcov_gate = next_ssa("lcg")
+                lines.append(f"  {lcov_gate} = and i1 {active_unfrozen_val}, {inst_valid}")
+            else:
+                lcov_gate = active_unfrozen_val
+
+            def _pin_active_i1(cell_obj: Any, pin: str, pol_param: str) -> str:
+                raw_v = assemble_bits(cell_obj.connections.get(pin, ["0"]))[0]
+                if parse_param_int(cell_obj.parameters.get(pol_param, 1)) == 0:
+                    inv_v = next_ssa("lcpn")
+                    lines.append(f"  {inv_v} = xor i1 {raw_v}, true")
+                    return inv_v
+                return raw_v
+
+            for pr in self.line_probes:
+                pkind = pr.kind
+                cond_v: str
+                if pkind in ("mux_true", "mux_false"):
+                    c_obj = comb_by_name[pr.cell_name]
+                    s_v = assemble_bits(c_obj.connections["S"])[0]
+                    if pkind == "mux_true":
+                        cond_v = s_v
+                    else:
+                        cond_v = next_ssa("lcmf")
+                        lines.append(f"  {cond_v} = xor i1 {s_v}, true")
+                elif pkind in ("pmux_arm", "pmux_default"):
+                    c_obj = comb_by_name[pr.cell_name]
+                    s_bits = c_obj.connections["S"]
+                    s_width = parse_param_int(c_obj.parameters.get("S_WIDTH", len(s_bits)))
+                    if pkind == "pmux_default":
+                        all_s, all_w = assemble_bits(s_bits[:s_width])
+                        cond_v = next_ssa("lcpd")
+                        lines.append(f"  {cond_v} = icmp eq i{all_w} {all_s}, 0")
+                    else:
+                        arm_i = int(pr.arm_index)
+                        arm_s = assemble_bits([s_bits[arm_i]])[0]
+                        if arm_i < s_width - 1:
+                            hi_s, hi_w = assemble_bits(s_bits[arm_i + 1 : s_width])
+                            hi_z = next_ssa("lcphz")
+                            cond_v = next_ssa("lcpa")
+                            lines.append(f"  {hi_z} = icmp eq i{hi_w} {hi_s}, 0")
+                            lines.append(f"  {cond_v} = and i1 {arm_s}, {hi_z}")
+                        else:
+                            cond_v = arm_s
+                else:
+                    d_obj = dff_by_name[pr.cell_name]
+                    dt = d_obj.cell_type
+                    if dt == "$dffe":
+                        cond_v = _pin_active_i1(d_obj, "EN", "EN_POLARITY")
+                    elif dt == "$sdff":
+                        cond_v = _pin_active_i1(d_obj, "SRST", "SRST_POLARITY")
+                    elif dt == "$adff":
+                        cond_v = _pin_active_i1(d_obj, "ARST", "ARST_POLARITY")
+                    elif dt == "$sdffe":
+                        srst_a = _pin_active_i1(d_obj, "SRST", "SRST_POLARITY")
+                        if pkind == "dff_rst":
+                            cond_v = srst_a
+                        else:
+                            en_a = _pin_active_i1(d_obj, "EN", "EN_POLARITY")
+                            ns = next_ssa("lcns")
+                            cond_v = next_ssa("lcde")
+                            lines.append(f"  {ns} = xor i1 {srst_a}, true")
+                            lines.append(f"  {cond_v} = and i1 {en_a}, {ns}")
+                    elif dt == "$sdffce":
+                        en_a = _pin_active_i1(d_obj, "EN", "EN_POLARITY")
+                        srst_a = _pin_active_i1(d_obj, "SRST", "SRST_POLARITY")
+                        if pkind == "dff_rst":
+                            cond_v = next_ssa("lcdr")
+                            lines.append(f"  {cond_v} = and i1 {en_a}, {srst_a}")
+                        else:
+                            ns = next_ssa("lcns")
+                            cond_v = next_ssa("lcde")
+                            lines.append(f"  {ns} = xor i1 {srst_a}, true")
+                            lines.append(f"  {cond_v} = and i1 {en_a}, {ns}")
+                    elif dt == "$adffe":
+                        arst_a = _pin_active_i1(d_obj, "ARST", "ARST_POLARITY")
+                        if pkind == "dff_rst":
+                            cond_v = arst_a
+                        else:
+                            en_a = _pin_active_i1(d_obj, "EN", "EN_POLARITY")
+                            na = next_ssa("lcna")
+                            cond_v = next_ssa("lcde")
+                            lines.append(f"  {na} = xor i1 {arst_a}, true")
+                            lines.append(f"  {cond_v} = and i1 {en_a}, {na}")
+                    else:
+                        cond_v = "false"
+
+                hit_v = next_ssa("lch")
+                msk_v = next_ssa("lcm")
+                nxt_w = next_ssa("lcw")
+                widx = pr.probe_id >> 5
+                bidx = pr.probe_id & 31
+                bit_mask = 1 << bidx
+                lines.append(f"  {hit_v} = and i1 {lcov_gate}, {cond_v}")
+                lines.append(f"  {msk_v} = select i1 {hit_v}, i32 {bit_mask}, i32 0")
+                lines.append(f"  {nxt_w} = or i32 {word_acc[widx]}, {msk_v}")
+                word_acc[widx] = nxt_w
+            self._lcov_next = word_acc
+
         # 6. Capture 1-cycle prev(port) next values
         self._prev_next.clear()
         for pname in self.prev_ports:
@@ -2429,6 +2546,9 @@ class WordVerifyAdapter:
         # Coverage witness first-hit active cycle PHIs (0xFFFFFFFF sentinel = not hit)
         for bi, wn in enumerate(self._cov_wcyc_next):
             phis.append(f"  %v_cov_w_{bi} = phi i32 [ -1, %init ], [ {wn}, %{loop_back_label} ]")
+        # R24 line-coverage bitmap PHIs
+        for wi, lnxt in enumerate(self._lcov_next):
+            phis.append(f"  %v_lcov_{wi} = phi i32 [ 0, %init ], [ {lnxt}, %{loop_back_label} ]")
 
         # RTL $assume invalidation sticky PHI
         if self._rtl_assume_bad_next is not None:
@@ -2630,6 +2750,30 @@ class WordVerifyAdapter:
                 lines.append(f"vw_nxt_{bi}:")
             lines.append(f"  br label %{next_lbl}")
 
+        def _emit_lcov_flush_block(next_label: str) -> None:
+            lbase = self.line_cov_u32_offset
+            lines.append("v_lcov_flush:")
+            if self._rtl_assume_bad_next is not None:
+                lines.append(
+                    f"  br i1 {self._rtl_assume_bad_next}, label %{next_label}, label %v_lcov_do"
+                )
+                lines.append("v_lcov_do:")
+            for wi, lval in enumerate(self._lcov_next):
+                lines.append(f"  %lc_nz_{wi} = icmp ne i32 {lval}, 0")
+                lines.append(f"  br i1 %lc_nz_{wi}, label %v_lcov_wr_{wi}, label %v_lcov_nxt_{wi}")
+                lines.append(f"v_lcov_wr_{wi}:")
+                lines.append(
+                    f"  %lc_p_{wi} = getelementptr inbounds i32, ptr addrspace(1) %cov_counts, i64 {lbase + wi}"
+                )
+                lines.append(
+                    f"  %lc_old_{wi} = atomicrmw or ptr addrspace(1) %lc_p_{wi}, i32 {lval} monotonic, align 4"
+                )
+                lines.append(f"  br label %v_lcov_nxt_{wi}")
+                lines.append(f"v_lcov_nxt_{wi}:")
+            lines.append(f"  br label %{next_label}")
+
+        has_lcov = self.line_cov_u32_count > 0
+
         if self.use_block_fail_reduce:
             # D3: Capability-gated .tape tail slot export: write updated %v_act_cnt_next to tape_out[total_cyc * wpc]
             lines.extend([
@@ -2651,11 +2795,9 @@ class WordVerifyAdapter:
             lines.append("  %fk_g64 = zext i32 %gid to i64")
             lines.append("  %fk_raw = or i64 %fk_sh, %fk_g64")
             lines.append(f"  %my_fail_key = select i1 {final_failed}, i64 %fk_raw, i64 -1")
-            after_fail_sh = (
-                "v_meas_flush"
-                if has_metrics
-                else ("v_cov_local" if self.total_cov_bins > 0 else "v_inb_to_bar")
-            )
+            after_cov_local = "v_lcov_flush" if has_lcov else "v_inb_to_bar"
+            after_metrics = "v_cov_local" if self.total_cov_bins > 0 else after_cov_local
+            after_fail_sh = "v_meas_flush" if has_metrics else after_metrics
             lines.append(f"  br i1 {final_failed}, label %v_sh_fail_add, label %{after_fail_sh}")
             lines.append("v_sh_fail_add:")
             lines.append("  %sf_oc = atomicrmw add ptr addrspace(3) @sh_fail_cnt, i32 1 monotonic")
@@ -2663,9 +2805,11 @@ class WordVerifyAdapter:
             lines.append(f"  br label %{after_fail_sh}")
 
             if has_metrics:
-                _emit_metrics_flush_block("v_cov_local" if self.total_cov_bins > 0 else "v_inb_to_bar")
+                _emit_metrics_flush_block(after_metrics)
             if self.total_cov_bins > 0:
-                _emit_cov_local_block("v_inb_to_bar")
+                _emit_cov_local_block(after_cov_local)
+            if has_lcov:
+                _emit_lcov_flush_block("v_inb_to_bar")
 
             lines.append("v_inb_to_bar:")
             lines.append("  br label %v_blk_barrier")

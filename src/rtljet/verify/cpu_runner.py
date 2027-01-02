@@ -1519,6 +1519,61 @@ def _generate_cpu_bench_cpp(
         trace_close = "      if (trace) { trace->close(); delete trace; }"
 
     r06_hdr = f'#include "V{top}___024root.h"' if public_unreset else ""
+    cov_enabled = bool(vir.enable_line_coverage)
+    cov_hdr = '#include <string>\n#include "verilated_cov.h"\n' if cov_enabled else ""
+    cov_argv_cpp = (
+        '  const char* cov_dat_path = (argc >= 12 && !is_empty_arg(argv[11])) ? argv[11] : "";\n'
+        "  const bool want_cov = (cov_dat_path[0] != '\\0');\n"
+        "  if (want_cov) {\n"
+        '    if (std::FILE* cf = std::fopen(cov_dat_path, "wb")) { std::fclose(cf); }\n'
+        "  }\n"
+        if cov_enabled
+        else ""
+    )
+    allow_mt_expr = (
+        "(!want_tape) && (!want_cov) && (wave_path[0] == '\\0') && (inst_count > 1u)"
+        if cov_enabled
+        else "(!want_tape) && (wave_path[0] == '\\0') && (inst_count > 1u)"
+    )
+    cov_ctx_init_cpp = (
+        "      if (want_cov && !trace_ctx_guard) {\n"
+        "        trace_ctx_guard = std::make_unique<VerilatedContext>();\n"
+        "        trace_ctx_guard->threads(1);\n"
+        "        trace_ctx_guard->quiet(true);\n"
+        "        trace_ctx_guard->commandArgs(argc, argv);\n"
+        "        inst_ctxp = trace_ctx_guard.get();\n"
+        "        Verilated::threadContextp(inst_ctxp);\n"
+        "      }\n"
+        if cov_enabled
+        else ""
+    )
+    cov_zero_cpp = (
+        "        if (want_cov && RESET_CYCLES > 0u && cyc == RESET_CYCLES) {\n"
+        "          inst_ctxp->coveragep()->zero();\n"
+        "        }\n"
+        if cov_enabled
+        else ""
+    )
+    cov_write_cpp = (
+        "      if (want_cov) {\n"
+        '        std::string inst_cov_tmp = std::string(cov_dat_path) + ".inst_" + std::to_string(li) + ".tmp";\n'
+        "        inst_ctxp->coveragep()->write(inst_cov_tmp.c_str());\n"
+        '        std::FILE* fin = std::fopen(inst_cov_tmp.c_str(), "rb");\n'
+        '        std::FILE* fout = std::fopen(cov_dat_path, "ab");\n'
+        "        if (fin && fout) {\n"
+        "          char buf[4096];\n"
+        "          size_t nr = 0;\n"
+        "          while ((nr = std::fread(buf, 1, sizeof(buf), fin)) > 0) {\n"
+        "            std::fwrite(buf, 1, nr, fout);\n"
+        "          }\n"
+        "        }\n"
+        "        if (fin) std::fclose(fin);\n"
+        "        if (fout) std::fclose(fout);\n"
+        "        std::remove(inst_cov_tmp.c_str());\n"
+        "      }\n"
+        if cov_enabled
+        else ""
+    )
     return f"""// RTLJet CPU Bench Harness (default_undriven={vir.default_undriven})
 #include <atomic>
 #include <chrono>
@@ -1532,7 +1587,7 @@ def _generate_cpu_bench_cpp(
 #include "V{top}.h"
 {r06_hdr}
 #include "verilated.h"
-{trace_hdr}
+{cov_hdr}{trace_hdr}
 
 {PHILOX_CPP_HELPER}
 {SIG_MIX_CPP_HELPER}
@@ -1614,7 +1669,7 @@ int main(int argc, char** argv) {{
   const char* tape_bin_path = (argc >= 9 && !is_empty_arg(argv[8])) ? argv[8] : "";
   const uint32_t req_threads = (argc >= 10) ? static_cast<uint32_t>(std::strtoul(argv[9], nullptr, 10)) : 1u;
   const char* rt_params_path = (argc >= 11 && !is_empty_arg(argv[10])) ? argv[10] : "";
-  std::vector<uint32_t> rt_params({max(1, adapter_meta.total_runtime_params_u32)}u, 0u);
+{cov_argv_cpp}  std::vector<uint32_t> rt_params({max(1, adapter_meta.total_runtime_params_u32)}u, 0u);
   if (rt_params_path[0] != '\\0' && {adapter_meta.total_runtime_params_u32}u > 0u) {{
     std::FILE* rf = std::fopen(rt_params_path, "rb");
     if (!rf) {{
@@ -1638,7 +1693,7 @@ int main(int argc, char** argv) {{
     tape_buf.assign(static_cast<size_t>(total_cyc) * TAPE_WPC, 0u);
   }}
 
-  const bool allow_mt = (!want_tape) && (wave_path[0] == '\\0') && (inst_count > 1u);
+  const bool allow_mt = {allow_mt_expr};
   uint32_t eff_threads = (allow_mt && req_threads > 1u)
                              ? ((req_threads < inst_count) ? req_threads : inst_count)
                              : 1u;
@@ -1669,7 +1724,7 @@ int main(int argc, char** argv) {{
       std::unique_ptr<VerilatedContext> trace_ctx_guard;
       VerilatedContext* inst_ctxp = vl_ctxp;
 {trace_ctx_init}
-      inst_ctxp->gotFinish(false);
+{cov_ctx_init_cpp}      inst_ctxp->gotFinish(false);
       inst_ctxp->time(0);
       V{top}* dut = new V{top}(inst_ctxp);
 {chr(10).join(r06_lines)}
@@ -1698,7 +1753,7 @@ int main(int argc, char** argv) {{
 {chr(10).join(act_drive_lines)}
 {chr(10).join(drv_drive_lines)}
 {chr(10).join(stim_lines)}
-        dut->eval();
+{cov_zero_cpp}        dut->eval();
 
         if (want_tape && inst_id == wave_inst && TAPE_WPC > 0) {{
 {chr(10).join(tape_rec_lines)}
@@ -1724,7 +1779,7 @@ int main(int argc, char** argv) {{
         if (lane_frozen) break;
       }}
 {trace_close}
-      delete dut;
+{cov_write_cpp}      delete dut;
       if (trace_ctx_guard) {{
         Verilated::threadContextp(vl_ctxp);
       }}
@@ -1862,6 +1917,7 @@ class CpuCompiledArtifact:
     ff_bits: int
     comb_cells: int
     cache_hit: bool
+    allowed_cov_files: tuple[str, ...] = ()
 
 
 def compile_bench_cpu(
@@ -1895,6 +1951,9 @@ def compile_bench_cpu(
     validate_top_identifier(bench.top)
 
     _dl_kw = {"deadline": deadline} if deadline is not None else {}
+    bench_lib_dirs = list(getattr(bench, "lib_dirs", ()))
+    bench_lib_exts = list(getattr(bench, "lib_exts", ()))
+    bench_params = dict(getattr(bench, "params", {}) or {})
     synth_res = synthesize_design(
         bench.sources,
         bench.top,
@@ -1902,6 +1961,9 @@ def compile_bench_cpu(
         mode="word",
         include_dirs=bench.include_dirs,
         defines=bench.defines,
+        lib_dirs=bench_lib_dirs,
+        lib_exts=bench_lib_exts,
+        params=bench_params or None,
         frontend=getattr(bench, "frontend", "yosys"),
         synthesis_define=getattr(bench, "synthesis_define", True),
         ignore_assertions=getattr(bench, "ignore_assertions", False),
@@ -1987,6 +2049,9 @@ def compile_bench_cpu(
             bench.sources,
             include_dirs=v_incdirs,
             defines=v_eff_defs,
+            lib_dirs=bench_lib_dirs,
+            lib_exts=bench_lib_exts,
+            top=bench.top,
             extra_flags=("--no-assert", *rec_flags),
             verilator_exe=verilator,
             deadline=deadline,
@@ -2001,7 +2066,7 @@ def compile_bench_cpu(
         (str(d["logical_name"]), str(d["sha256"])) for d in synth_res.recipe.resolved_deps
     )
     veril_logical = sorted(
-        (compute_logical_dep_name(dep_p, bench.sources, bench.include_dirs), dep_sha)
+        (compute_logical_dep_name(dep_p, bench.sources, bench.include_dirs, lib_dirs=bench_lib_dirs), dep_sha)
         for dep_p, dep_sha in v_live_deps
     )
     if veril_logical != synth_logical:
@@ -2029,6 +2094,7 @@ def compile_bench_cpu(
             trace_fmt=trace_fmt,
         )
 
+        cpu_extra_flags = ("--no-assert", "--coverage-line") if vir.enable_line_coverage else ("--no-assert",)
         exe_path, cache_hit = _build_cached_verilator_binary(
             verilator_exe=verilator,
             top=bench.top,
@@ -2036,9 +2102,11 @@ def compile_bench_cpu(
             cpp_filename=f"tb_cpu_{bench.top}.cpp",
             sources=bench.sources,
             build_dir=td_p / "vbuild",
-            extra_flags=("--no-assert",),
+            extra_flags=cpu_extra_flags,
             include_dirs=bench.include_dirs,
             defines=bench.defines,
+            lib_dirs=bench_lib_dirs,
+            lib_exts=bench_lib_exts,
             trace_fmt=trace_fmt,
             public_flat_rw=bool(unreset_manifest),
             extra_link_objects=(host_obj,) if host_obj is not None else (),
@@ -2069,6 +2137,7 @@ def compile_bench_cpu(
         "ignore_timing": recipe.ignore_timing,
         "ignore_assertions": recipe.ignore_assertions,
         "single_unit": recipe.single_unit,
+        **({"params": {k: v for k, v in recipe.params}} if recipe.params else {}),
     }
     unreset_fp = _unreset_dffs_fingerprint(manifest_stub)
     artifact_basis = {
@@ -2098,6 +2167,7 @@ def compile_bench_cpu(
         "recipe_semantics": recipe_semantic_basis,
         "source_content_digests": list(recipe.source_content_digests),
         "resolved_dep_digests": logical_dep_digests,
+        **({"enable_line_coverage": True} if vir.enable_line_coverage else {}),
     }
     exe_hash = hashlib.sha256(
         json.dumps(artifact_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -2111,6 +2181,8 @@ def compile_bench_cpu(
         "frontend_requested": fe_req,
         "sources": [str(p) for p in bench.sources],
         "include_dirs": [str(d) for d in bench.include_dirs],
+        "lib_dirs": [str(d) for d in bench_lib_dirs],
+        "lib_exts": list(bench_lib_exts),
         "filelists": fl_paths,
         "filelist_hashes": fl_hashes,
         "filelist_digest": fl_digest,
@@ -2125,6 +2197,9 @@ def compile_bench_cpu(
         "sources": provenance_block["sources"],
         "source_hashes": pre_hashes,
         "include_dirs": provenance_block["include_dirs"],
+        "lib_dirs": provenance_block["lib_dirs"],
+        "lib_exts": provenance_block["lib_exts"],
+        **({"params": bench_params} if bench_params else {}),
         "filelists": fl_paths,
         "filelist_hashes": fl_hashes,
         "filelist_digest": fl_digest,
@@ -2179,6 +2254,11 @@ def compile_bench_cpu(
         ff_bits=int(nl_stats.ff_bits),
         comb_cells=int(nl_stats.comb_cells),
         cache_hit=bool(cache_hit),
+        allowed_cov_files=(
+            tuple(str(p) for p in (*bench.sources, *(Path(dp) for dp in resolved_dep_paths)))
+            if vir.enable_line_coverage
+            else ()
+        ),
     )
 
 
@@ -2247,6 +2327,13 @@ def execute_compiled_cpu(
             rt_bin = td_p / "rt_params.bin"
             rt_bin.write_bytes(struct.pack(f"<{len(flat_rp)}I", *flat_rp))
             run_cmd.append(str(rt_bin))
+        elif vir.enable_line_coverage:
+            run_cmd.append("-")
+
+        cov_dat_path: Path | None = None
+        if vir.enable_line_coverage:
+            cov_dat_path = td_p / "coverage.dat"
+            run_cmd.append(str(cov_dat_path))
 
         t0 = time.perf_counter()
         proc = subprocess.run(run_cmd, capture_output=True, text=True)
@@ -2255,6 +2342,15 @@ def execute_compiled_cpu(
             raise RuntimeError(f"CPU Verilator runner failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}")
         if proc.stderr:
             sys.stderr.write(proc.stderr)
+
+        line_cov_report = None
+        if cov_dat_path is not None:
+            from rtljet.verify.line_coverage import parse_verilator_coverage_dat
+
+            line_cov_report = parse_verilator_coverage_dat(
+                cov_dat_path,
+                allowed_files=cpu_art.allowed_cov_files,
+            )
 
         data = json.loads(res_json.read_text(encoding="utf-8"))
         raw_sim_ms = data.get("sim_elapsed_ms")
@@ -2450,6 +2546,7 @@ def execute_compiled_cpu(
         comb_cells=cpu_art.comb_cells,
         actor_metrics=actor_metrics,
         runtime_params=by_actor_rp,
+        line_coverage=line_cov_report,
         _vir=vir,
     )
 
@@ -2512,6 +2609,8 @@ def _prepare_relocated_cpu_bench(
     *,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -2525,14 +2624,26 @@ def _prepare_relocated_cpu_bench(
         )
 
     manifest = json.loads(Path(manifest_path).resolve().read_text(encoding="utf-8"))
+    from rtljet.repro.verilator import resolve_manifest_lib_args
+
     eff_sources, eff_incdirs, eff_defines, rtl_prov_ok = resolve_repro_overrides(
         manifest,
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
         label=label,
+    )
+    eff_libdirs, eff_libexts = resolve_manifest_lib_args(
+        manifest,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
+        filelists=filelists,
+        filelists_rel=filelists_rel,
+        ordered_filelists=ordered_filelists,
     )
     if orig_bench is not None:
         cloned = copy.copy(orig_bench)
@@ -2546,6 +2657,8 @@ def _prepare_relocated_cpu_bench(
             top=str(manifest["module"]),
             include_dirs=eff_incdirs,
             defines=list(eff_defines),
+            lib_dirs=eff_libdirs,
+            lib_exts=eff_libexts,
             clock_port=manifest.get("clock_port"),
             clock_aliases=manifest.get("clock_aliases") or None,
             reset_port=manifest.get("reset_port"),
@@ -2563,6 +2676,13 @@ def _prepare_relocated_cpu_bench(
     cloned.sources = eff_sources
     cloned.include_dirs = eff_incdirs
     cloned.defines = list(eff_defines)
+    cloned.lib_dirs = eff_libdirs
+    cloned.lib_exts = eff_libexts
+    raw_m_params = manifest.get("params")
+    if isinstance(raw_m_params, dict) and raw_m_params:
+        cloned.params = {str(k): str(v) for k, v in raw_m_params.items()}
+    elif not hasattr(cloned, "params"):
+        cloned.params = {}
     # Lock relocated bench to the original manifest's frontend_used and recipe semantics
     rec = manifest.get("effective_recipe")
     if isinstance(rec, dict):
@@ -2595,6 +2715,8 @@ def reproduce_cpu_fail(
     tape_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -2616,6 +2738,8 @@ def reproduce_cpu_fail(
         getattr(fail_rec, "manifest_path", None),
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,
@@ -2692,6 +2816,8 @@ def reproduce_cpu_witness(
     tape_out: str | Path | None = None,
     sources: Sequence[str | Path] = (),
     include_dirs: Sequence[str | Path] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -2713,6 +2839,8 @@ def reproduce_cpu_witness(
         getattr(witness, "manifest_path", None),
         sources=sources,
         include_dirs=include_dirs,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         filelists=filelists,
         filelists_rel=filelists_rel,
         ordered_filelists=ordered_filelists,

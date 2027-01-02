@@ -25,7 +25,11 @@ from rtljet.compiler.prng import StreamMatrix
 from rtljet.compiler.stimulus import InputConstraint
 from rtljet.compiler.warp_kway import emit_warp_kway_ir
 from rtljet.compiler.word import emit_word_ir
-from rtljet.frontend.filelist import resolve_design_inputs, validate_top_identifier
+from rtljet.frontend.filelist import (
+    normalize_param_overrides,
+    resolve_design_inputs,
+    validate_top_identifier,
+)
 from rtljet.frontend.netlist import Netlist, load_yosys_json
 from rtljet.frontend.yosys import SynthesisResult, synthesize_design, validate_frontend_name
 from rtljet.runtime.cuda import detect_gpu
@@ -653,6 +657,9 @@ def compile_design(
     arch: str = "auto",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    lib_dirs: Sequence[str | Path] = (),
+    lib_exts: Sequence[str] = (),
+    params: Mapping[str, int | str] | None = None,
     filelists: Sequence[str | Path] = (),
     filelists_rel: Sequence[str | Path] = (),
     ordered_filelists: Sequence[tuple[str | Path, bool]] = (),
@@ -684,11 +691,16 @@ def compile_design(
         ordered_filelists=ordered_filelists,
         include_dirs=include_dirs,
         defines=defines,
+        lib_dirs=lib_dirs,
+        lib_exts=lib_exts,
         allow_empty=False,
     )
     src_paths = list(fl_spec.sources)
     eff_incdirs = list(fl_spec.include_dirs)
     eff_defines = list(fl_spec.defines)
+    eff_libdirs = list(fl_spec.lib_dirs)
+    eff_libexts = list(fl_spec.lib_exts)
+    eff_params = dict(normalize_param_overrides(params))
 
     validate_frontend_name(frontend)
     if arch == "auto":
@@ -741,6 +753,9 @@ def compile_design(
                     mode="word",
                     include_dirs=eff_incdirs,
                     defines=eff_defines,
+                    lib_dirs=eff_libdirs,
+                    lib_exts=eff_libexts,
+                    params=eff_params or None,
                     frontend=frontend,
                     synthesis_define=synthesis_define,
                     ignore_assertions=ignore_assertions,
@@ -760,6 +775,9 @@ def compile_design(
                         mode="bitsliced",
                         include_dirs=eff_incdirs,
                         defines=eff_defines,
+                        lib_dirs=eff_libdirs,
+                        lib_exts=eff_libexts,
+                        params=eff_params or None,
                         frontend=frontend,
                         synthesis_define=synthesis_define,
                         ignore_assertions=ignore_assertions,
@@ -782,6 +800,9 @@ def compile_design(
                     mode=synth_mode,
                     include_dirs=eff_incdirs,
                     defines=eff_defines,
+                    lib_dirs=eff_libdirs,
+                    lib_exts=eff_libexts,
+                    params=eff_params or None,
                     frontend=frontend,
                     synthesis_define=synthesis_define,
                     ignore_assertions=ignore_assertions,
@@ -920,6 +941,8 @@ def compile_design(
                 "frontend_requested": "prebuilt_json",
                 "sources": [str(p.resolve()) for p in src_paths],
                 "include_dirs": [str(d.resolve()) for d in eff_incdirs],
+                "lib_dirs": [str(d.resolve()) for d in eff_libdirs],
+                "lib_exts": list(eff_libexts),
                 "filelists": [],
                 "filelist_hashes": {},
                 "filelist_digest": "",
@@ -937,6 +960,8 @@ def compile_design(
                 "frontend_requested": fe_requested,
                 "sources": [str(p.resolve()) for p in src_paths],
                 "include_dirs": [str(d.resolve()) for d in eff_incdirs],
+                "lib_dirs": [str(d.resolve()) for d in eff_libdirs],
+                "lib_exts": list(eff_libexts),
                 "filelists": [str(f) for f in fl_spec.filelist_paths],
                 "filelist_hashes": dict(fl_spec.filelist_hashes),
                 "filelist_digest": fl_spec.resolved_digest if fl_spec.filelist_paths else "",
@@ -975,7 +1000,10 @@ def compile_design(
             "ignore_assertions": bool(ignore_assertions) if not is_json_input else False,
             "sources": provenance_block["sources"],
             "include_dirs": provenance_block["include_dirs"],
+            "lib_dirs": provenance_block["lib_dirs"],
+            "lib_exts": provenance_block["lib_exts"],
             "defines": eff_defines,
+            **({"params": eff_params} if eff_params else {}),
             "filelists": provenance_block["filelists"],
             "filelist_hashes": provenance_block["filelist_hashes"],
             "filelist_digest": provenance_block["filelist_digest"],

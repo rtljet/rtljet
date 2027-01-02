@@ -73,7 +73,7 @@ During `0.x` evolution, RTLJet divides public interfaces into three stability ti
 `load_project_config()` enforces a **strict key whitelist** (unknown keys fail fast with `RTLJ_PROJECT_CONFIG_INVALID` and typo suggestions):
 
 * **Top-level allowed keys**: `schema_version` (optional, currently `1` only), `project` (required), `profiles`, `benchmark`, `plugins`.
-* **`[project]` allowed keys**: `schema_version`, `name`, `entry`, `default_profile`, `top`, `sources`, `filelists`, `filelists_rel`, `include_dirs`, `defines`, `frontend` (`auto` | `yosys` | `slang`), `mode` (`auto` | `bitsliced` | `word` | `warp-kway`), `reset_cycles`, `plugins` (`Bench` projects only; raw-RTL projects declaring `plugins` fail with `RTLJ_PROJECT_CONFIG_INVALID`). At least one of `entry` or `top` is required.
+* **`[project]` allowed keys**: `schema_version`, `name`, `entry`, `default_profile`, `top`, `sources`, `filelists`, `filelists_rel`, `include_dirs`, `lib_dirs`, `lib_exts`, `defines`, `params`, `frontend` (`auto` | `yosys` | `slang`), `mode` (`auto` | `bitsliced` | `word` | `warp-kway`), `reset_cycles`, `plugins` (`Bench` projects only; raw-RTL projects declaring `plugins` fail with `RTLJ_PROJECT_CONFIG_INVALID`). At least one of `entry` or `top` is required.
 * **`[plugins.<name>]`**: Only plugin names listed in `[project].plugins` are permitted; their table is passed as `config` to `create_plugin(config)`.
 * **`[profiles.<name>]` allowed keys**: `backend` (`auto` | `gpu` | `cpu`), `instances`, `cpu_instances`, `cycles`, `frames`, `seed`, `mode`, `arch`, `kway`, `block_size`, `max_registers`, `device_id`, `warmup`, `fast_compile`, `waveform`, `waveform_instance`, `out_dir`, `params` (user-defined custom parameters read via `profile.params`).
 * **`[benchmark]` allowed keys**: `gpu_instances`, `cpu_instances`, `cycles`, `parity_instances`, `parity_cycles`, `seed`.
@@ -103,7 +103,7 @@ All Tier 1 functions follow **keyword-only (`*`) additive evolution**.
 
 ### 4.2 Core Signatures (Tier 1)
 
-* `rtljet.compile(sources=(), *, top=None, out_dir=..., mode="auto", arch="auto", include_dirs=(), defines=(), filelists=(), filelists_rel=(), ordered_filelists=(), frontend="auto", synthesis_define=True, ignore_assertions=False, clock_port=None, clock_aliases=None, reset_port=None, reset_aliases=None, reset_active_low=None, reset_cycles=2, kway=None, block_size=None, emit_cubin=False, input_constraints=None, mid_reset_prob=0.0, random_init=False) -> CompiledSimulation`
+* `rtljet.compile(sources=(), *, top=None, out_dir=..., mode="auto", arch="auto", include_dirs=(), defines=(), lib_dirs=(), lib_exts=(), params=None, filelists=(), filelists_rel=(), ordered_filelists=(), frontend="auto", synthesis_define=True, ignore_assertions=False, clock_port=None, clock_aliases=None, reset_port=None, reset_aliases=None, reset_active_low=None, reset_cycles=2, kway=None, block_size=None, emit_cubin=False, input_constraints=None, mid_reset_prob=0.0, random_init=False) -> CompiledSimulation`
 * `rtljet.run(target, *, instances=65536, cycles=1000, seed=1, mode=None, kernel_name=None, block_size=None, max_registers="auto", device_id=0, warmup=False) -> RunResult`
 * `rtljet.inspect_design(...) -> InspectReport`
 * `rtljet.detect_gpu(device_id=0) -> CudaDeviceInfo | None`
@@ -111,14 +111,14 @@ All Tier 1 functions follow **keyword-only (`*`) additive evolution**.
 ### 4.3 Verification Frontend (`rtljet.verify`)
 
 * **`Bench`**:
-  * `Bench(*, sources=(), top, mode="auto", clock_port=None, clock_aliases=None, reset_port=None, reset_aliases=None, reset_active_low=None, reset_cycles=2, block_size=128, include_dirs=(), defines=(), filelists=(), filelists_rel=(), ordered_filelists=(), frontend="auto", synthesis_define=True, ignore_assertions=False, input_constraints=None, mid_reset_prob=0.0, random_init=False, stop_on_all_done=False, default_undriven="random", plugins=())` (Tier 2 tuning knobs: `opt5a: bool = True`, `smem_dff_slots: int | None = None`)
+  * `Bench(*, sources=(), top, mode="auto", clock_port=None, clock_aliases=None, reset_port=None, reset_aliases=None, reset_active_low=None, reset_cycles=2, block_size=128, include_dirs=(), defines=(), lib_dirs=(), lib_exts=(), params=None, filelists=(), filelists_rel=(), ordered_filelists=(), frontend="auto", synthesis_define=True, ignore_assertions=False, input_constraints=None, mid_reset_prob=0.0, random_init=False, stop_on_all_done=False, default_undriven="random", enable_line_coverage=False, plugins=())` (Tier 2 tuning knobs: `opt5a: bool = True`, `smem_dff_slots: int | None = None`)
   * `attach()`, `seq()`, `drive_stream()`, `drive_ready()`, `drive_const()`, `constrain_input()`, `compare()`, `assert_always()`, `cover()`, `cross()`, `lower() -> VerificationIR`
   * `compile(*, backend="auto", kway=2, out_dir=..., arch="auto", device_id=0, gpu_info=None, fast_compile=False, deadline=None, inspect_before_compile=False, trace_fmt=None) -> CompiledBench`
   * `CompiledBench.run(*, instances=4096, cycles=None, frames=None, seed=1, max_registers="auto", device_id=0, warmup=False, return_sigs=False, waveform=None, waveform_instance=0, num_threads=1, runtime_params=None, cuda_ctx=None, scratch_pool=None, plugins=()) -> BenchResult`
   * `run(*, instances=4096, cycles=None, frames=None, seed=1, kway=2, out_dir=..., arch="auto", max_registers="auto", device_id=0, warmup=False, return_sigs=False, backend="auto", waveform=None, waveform_instance=0, num_threads=1, fast_compile=False, runtime_params=None) -> BenchResult`
 * **Reusable handles, counters, samplers & external models**: `CompiledBench`, `CudaScratchPool`, `InspectBlockedError`, `record_metric(name, delta=1)`, `FullRandom`, `Range`, `Mask`, `Weighted`, `RandomWords`, `RandomBits`, `RefModel.from_c(...)`, `ActorModel.from_c(...)` / `from_llvm(...)` / `from_sidecar(...)`.
 * **Result objects**:
-  * `BenchResult` Tier 1: `passed`, `failed_instances`, `total_instances`, `total_cycles`, `elapsed_ms`, `gcycles_per_sec`, `mode`, `gpu_name`, `seed`, `first_fail`, `coverage`, `effectiveness`, `manifest_path`, `jit_registers`, `jit_spill_bytes`, `witnesses`, `actor_metrics`, `plugin_outputs`, `runtime_params`, `repro(...)` (Tier 2: `valid_samples`, `prng_streams`, `output_sigs`, `ff_bits`, `comb_cells`)
+  * `BenchResult` Tier 1: `passed`, `failed_instances`, `total_instances`, `total_cycles`, `elapsed_ms`, `gcycles_per_sec`, `mode`, `gpu_name`, `seed`, `first_fail`, `coverage`, `line_coverage`, `effectiveness`, `manifest_path`, `jit_registers`, `jit_spill_bytes`, `witnesses`, `actor_metrics`, `plugin_outputs`, `runtime_params`, `repro(...)` (Tier 2: `valid_samples`, `prng_streams`, `output_sigs`, `ff_bits`, `comb_cells`)
   * `BenchFailRecord` Tier 1: `artifact_hash`, `instance_id`, `seed`, `fail_cycle`, `checker_id`, `checker_name`, `checker_kind`, `subcode`, `reason`, `actual`, `expected`, `manifest_path`, `runtime_params`, `repro(...)`
   * `CoverageWitness` Tier 1: `cover_name`, `bin_name`, `bin_index`, `cycle`, `instance_id`, `seed`, `artifact_hash`, `mode`, `runtime_params`, `to_repro_key()`, `repro(...)`
 
@@ -156,8 +156,8 @@ All user-facing diagnostic codes follow `RTLJ_<DOMAIN>_<REASON>`. Every `RTLJ_*`
 | :--- | :--- |
 | **Frontend & Synthesis** | `RTLJ_FILELIST_`, `RTLJ_FRONTEND_`, `RTLJ_INSPECT_`, `RTLJ_SLANG_`, `RTLJ_SYNTHESIS_`, `RTLJ_INVALID_` |
 | **Compiler, CUDA & Toolchain** | `RTLJ_COMPILE_`, `RTLJ_CUDA_`, `RTLJ_TOOLCHAIN_` |
-| **Project, Plugins & Benchmark** | `RTLJ_PROJECT_`, `RTLJ_PLUGIN_`, `RTLJ_BENCHMARK_` |
-| **Verify Types, Expr & State** | `RTLJ_TYPE_`, `RTLJ_EXPR_`, `RTLJ_ARR_`, `RTLJ_RNG_`, `RTLJ_KERNEL_`, `RTLJ_MEM_`, `RTLJ_PORT_`, `RTLJ_RESET_`, `RTLJ_PARAM_`, `RTLJ_METRIC_` |
+| **Project, Plugins & Benchmark** | `RTLJ_PROJECT_`, `RTLJ_PLUGIN_`, `RTLJ_BENCHMARK_`, `RTLJ_CI_` |
+| **Verify Types, Expr & State** | `RTLJ_TYPE_`, `RTLJ_EXPR_`, `RTLJ_ARR_`, `RTLJ_RNG_`, `RTLJ_KERNEL_`, `RTLJ_MEM_`, `RTLJ_PORT_`, `RTLJ_RESET_`, `RTLJ_PARAM_`, `RTLJ_METRIC_`, `RTLJ_LINE_` |
 | **Actors, BFM, Sequencer & ABI** | `RTLJ_ABI_`, `RTLJ_BFM_`, `RTLJ_DEBUG_`, `RTLJ_SEQ_` |
 | **CPU Backend, Stdlib & Repro** | `RTLJ_CPU_`, `RTLJ_DEP_`, `RTLJ_STDLIB_`, `RTLJ_ASSERT_` |
 

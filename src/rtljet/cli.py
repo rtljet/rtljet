@@ -13,6 +13,7 @@ from typing import Sequence
 
 from rtljet import __version__
 from rtljet.compiler import InputConstraint, compile_design
+from rtljet.frontend.filelist import parse_cli_param_entry
 from rtljet.frontend.inspect import inspect_design
 from rtljet.frontend.yosys import FrontendSynthesisError, discover_yosys_slang, find_yosys, get_yosys_version
 from rtljet.project import (
@@ -193,6 +194,31 @@ def _parse_aliases_arg(items: Sequence[str] | None, flag_name: str) -> dict[str,
     return out
 
 
+def _parse_libext_args(items: Sequence[str] | None) -> list[str]:
+    if not items:
+        return []
+    out: list[str] = []
+    for raw in items:
+        s = raw.strip()
+        if s.startswith("+libext+"):
+            s = s[len("+libext+") :]
+        for part in s.split("+"):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def _parse_params_arg(items: Sequence[str] | None) -> dict[str, str] | None:
+    if not items:
+        return None
+    out: dict[str, str] = {}
+    for raw in items:
+        k, v = parse_cli_param_entry(raw)
+        out[k] = v
+    return out
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     rst_low: bool | None = None
     if args.reset_active_low:
@@ -201,12 +227,17 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         rst_low = False
     clock_aliases = _parse_aliases_arg(args.clock_alias, "--clock-alias")
     reset_aliases = _parse_aliases_arg(args.reset_alias, "--reset-alias")
+    lib_exts = _parse_libext_args(args.libext)
+    params = _parse_params_arg(args.param)
     try:
         rep = inspect_design(
             args.sources,
             top=args.top,
             include_dirs=args.include_dir,
             defines=args.define,
+            lib_dirs=args.lib_dir,
+            lib_exts=lib_exts,
+            params=params,
             ordered_filelists=args.ordered_filelists,
             frontend=args.frontend,
             synthesis_define=not args.no_synthesis_define,
@@ -326,6 +357,8 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     input_constraints = _load_input_constraints_arg(args.input_constraints)
     clock_aliases = _parse_aliases_arg(args.clock_alias, "--clock-alias")
     reset_aliases = _parse_aliases_arg(args.reset_alias, "--reset-alias")
+    lib_exts = _parse_libext_args(args.libext)
+    params = _parse_params_arg(args.param)
     artifacts = compile_design(
         args.sources,
         top=args.top,
@@ -334,6 +367,9 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         arch=args.arch,
         include_dirs=args.include_dir,
         defines=args.define,
+        lib_dirs=args.lib_dir,
+        lib_exts=lib_exts,
+        params=params,
         ordered_filelists=args.ordered_filelists,
         frontend=args.frontend,
         synthesis_define=not args.no_synthesis_define,
@@ -831,6 +867,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
             is_project_mode = True
 
     if is_project_mode:
+        extra_plugins: list[object] = []
+        if args.junit_xml or args.cobertura_xml or args.strict_vacuity:
+            from rtljet.ci_plugin import CiExportPlugin
+
+            extra_plugins.append(
+                CiExportPlugin(
+                    name="cli-ci",
+                    junit_xml=args.junit_xml,
+                    cobertura_xml=args.cobertura_xml,
+                    strict_vacuity=bool(args.strict_vacuity),
+                )
+            )
         try:
             pres = run_project(
                 args.kernel,
@@ -850,6 +898,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 waveform=args.wave,
                 out_dir=args.out_dir,
                 repro_fail=args.repro_fail,
+                extra_plugins=extra_plugins,
             )
         except ProjectError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -859,18 +908,38 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(f"[rtljet] note: {pres.fallback_note}", file=sys.stderr)
 
         if pres.kind == "raw" and pres.raw_result is not None:
+            if args.junit_xml or args.cobertura_xml or args.strict_vacuity:
+                print(
+                    "error: RTLJ_CI_UNSUPPORTED_TARGET: --junit-xml, --cobertura-xml, and --strict-vacuity "
+                    "require a Bench verification project (with `entry = \"tb/bench.py\"`), not a raw-RTL project.",
+                    file=sys.stderr,
+                )
+                return 1
             _print_raw_run_summary(pres.raw_result, args.json_out, emit_json=emit_json)
             return 0
 
         bres = pres.bench_result
         assert bres is not None
+        from rtljet.ci_plugin import CiExportReport
+
+        all_ci_reps = [
+            v for v in bres.plugin_outputs.values() if isinstance(v, CiExportReport)
+        ]
+        all_vacuity_failures: list[str] = []
+        ci_strict_failed = False
+        for rep_i in all_ci_reps:
+            if rep_i.strict_vacuity and rep_i.vacuity_failures:
+                ci_strict_failed = True
+                all_vacuity_failures.extend(rep_i.vacuity_failures)
+        ci_rep = bres.plugin_outputs.get("cli-ci") or bres.plugin_outputs.get("ci") or (all_ci_reps[0] if all_ci_reps else None)
+        eff_passed = bool(bres.passed) and not ci_strict_failed
         summary: dict[str, object] = {
             "project": pres.project_name,
             "profile": pres.profile_name,
             "backend": pres.effective_backend,
             "module": bres.module,
             "mode": bres.mode,
-            "passed": bres.passed,
+            "passed": eff_passed,
             "failed_instances": bres.failed_instances,
             "total_instances": bres.total_instances,
             "total_cycles": bres.total_cycles,
@@ -878,6 +947,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "elapsed_ms": bres.elapsed_ms,
             "gcycles_per_sec": bres.gcycles_per_sec,
             "coverage": bres.coverage,
+            "line_coverage": bres.line_coverage.to_dict() if bres.line_coverage is not None else None,
+            "ci_export": ci_rep.to_dict() if (ci_rep is not None and hasattr(ci_rep, "to_dict")) else None,
             "waveform": str(pres.waveform_path) if pres.waveform_path else None,
             "repro_waveform": str(pres.repro_waveform_path) if pres.repro_waveform_path else None,
         }
@@ -887,9 +958,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             out_p.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         if emit_json:
             print(json.dumps(summary, indent=2))
-            return 0 if bres.passed else 1
+            return 0 if eff_passed else 1
 
-        status_str = "PASS" if bres.passed else "FAIL"
+        status_str = "PASS" if eff_passed else "FAIL"
         print(
             f"[rtljet] {status_str} '{bres.module}' "
             f"[project={pres.project_name}, profile={pres.profile_name}, backend={pres.effective_backend}, mode={bres.mode}] "
@@ -924,7 +995,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 print("  hint:       re-run with `--repro-fail fail.vcd` or `--profile cpu` to capture a waveform")
         if args.json_out:
             print(f"  report:     {Path(args.json_out).resolve()}")
-        return 0 if bres.passed else 1
+        if ci_strict_failed:
+            for vf in all_vacuity_failures:
+                print(f"  vacuity:    {vf}")
+        return 0 if eff_passed else 1
+
+    if args.junit_xml or args.cobertura_xml or args.strict_vacuity:
+        print(
+            "error: RTLJ_CI_UNSUPPORTED_TARGET: --junit-xml, --cobertura-xml, and --strict-vacuity "
+            "require a Bench project directory or rtljet.toml (not a raw .manifest.json/.ptx/.cubin artifact).",
+            file=sys.stderr,
+        )
+        return 1
 
     res = run_batch(
         args.kernel,
@@ -943,6 +1025,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_repro(args: argparse.Namespace) -> int:
     emit_json = bool(getattr(args, "json", False))
+    lib_exts = _parse_libext_args(args.libext)
     if args.verify_parity:
         rep = verify_parity(
             args.manifest,
@@ -951,6 +1034,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             seed=args.seed,
             sources=args.sources,
             include_dirs=args.include_dir,
+            lib_dirs=args.lib_dir,
+            lib_exts=lib_exts,
             ordered_filelists=args.ordered_filelists,
             device_id=args.device,
         )
@@ -992,6 +1077,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         waveform_out=args.wave,
         sources=args.sources,
         include_dirs=args.include_dir,
+        lib_dirs=args.lib_dir,
+        lib_exts=lib_exts,
         ordered_filelists=args.ordered_filelists,
         check_gpu=not args.no_gpu_check,
         device_id=args.device,
@@ -1270,6 +1357,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("--ignore-assertions", action="store_true", help="Ignore RTL assertions during synthesis")
     p_inspect.add_argument("-I", "--include-dir", action="append", default=[], help="Verilog include directory")
     p_inspect.add_argument("-D", "--define", action="append", default=[], help="Verilog preprocessor macro")
+    p_inspect.add_argument("-y", "--lib-dir", action="append", default=[], help="Library directory to search for undefined modules (repeatable)")
+    p_inspect.add_argument("--libext", action="append", default=[], help="Library file extension(s), e.g. .v, .sv, or +libext+.v+.sv (repeatable)")
+    p_inspect.add_argument("-G", "--param", action="append", default=[], metavar="KEY=VAL", help="Override top-level scalar RTL parameter (repeatable)")
     p_inspect.add_argument("--clock", default=None, help="Explicit clock port name")
     p_inspect.add_argument(
         "--clock-alias",
@@ -1341,6 +1431,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_compile.add_argument("-I", "--include-dir", action="append", default=[], help="Verilog include directory")
     p_compile.add_argument("-D", "--define", action="append", default=[], help="Verilog preprocessor macro")
+    p_compile.add_argument("-y", "--lib-dir", action="append", default=[], help="Library directory to search for undefined modules (repeatable)")
+    p_compile.add_argument("--libext", action="append", default=[], help="Library file extension(s), e.g. .v, .sv, or +libext+.v+.sv (repeatable)")
+    p_compile.add_argument("-G", "--param", action="append", default=[], metavar="KEY=VAL", help="Override top-level scalar RTL parameter (repeatable)")
     p_compile.add_argument("--clock", default=None, help="Explicit clock port name")
     p_compile.add_argument(
         "--clock-alias",
@@ -1476,6 +1569,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="On verification failure in project mode, auto-export a Verilator waveform (.vcd/.fst) to this path",
     )
     p_run.add_argument("-o", "--out-dir", default=None, help="Override build/cache directory for project runs")
+    p_run.add_argument("--junit-xml", default=None, help="Export JUnit XML report via rtljet-ci plugin (project mode)")
+    p_run.add_argument("--cobertura-xml", default=None, help="Export Cobertura line-coverage XML via rtljet-ci plugin (project mode)")
+    p_run.add_argument(
+        "--strict-vacuity",
+        action="store_true",
+        help="Fail CI export / exit non-zero if any assertion is never_enabled or any compare is vacuous",
+    )
     p_run.add_argument("--json", action="store_true", help="Output JSON summary report to stdout")
     p_run.add_argument("--json-out", default=None, help="Write JSON summary report to this path")
     p_run.set_defaults(func=_cmd_run)
@@ -1578,6 +1678,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_repro.add_argument("-n", "--instances", type=int, default=64, help="Instances for --verify-parity (default: 64)")
     p_repro.add_argument("--sources", nargs="*", default=[], help="Override Verilog/SV source paths")
     p_repro.add_argument("-I", "--include-dir", action="append", default=[], help="Override Verilog include directory")
+    p_repro.add_argument("-y", "--lib-dir", action="append", default=[], help="Override library directory (repeatable)")
+    p_repro.add_argument("--libext", action="append", default=[], help="Override library file extension(s) (repeatable)")
     p_repro.add_argument(
         "-f",
         "--filelist",
