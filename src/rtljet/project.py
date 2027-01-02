@@ -217,13 +217,13 @@ module acc_dut (
 endmodule
 """
     starter_bench = """\
-\"\"\"RTLJet verification bench for {{project_name}} (@bfm + stateful @kernel + assertions + coverage).\"\"\"
+\"\"\"RTLJet verification bench for {{project_name}} (@bfm + stateful @ref_model + assertions + coverage).\"\"\"
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from rtljet.verify import Bench, State, bfm, kernel, u1, u8
+from rtljet.verify import Bench, State, bfm, ref_model, u1, u8
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -253,7 +253,7 @@ class AccState(State):
     acc: u8 = 0
 
 
-@kernel
+@ref_model
 def acc_ref(st: AccState, step: u8) -> u8:
     st.acc = (st.acc + step) & u8(0xFF)
     return st.acc
@@ -820,7 +820,7 @@ rtljet run --profile stress
     return {
         "starter": BuiltinTemplate(
             name="starter",
-            summary="Verify starter with @bfm driver, stateful @kernel reference model, assertions & coverage (GPU+CPU)",
+            summary="Verify starter with @bfm driver, stateful @ref_model reference model, assertions & coverage (GPU+CPU)",
             files={
                 "rtljet.toml": starter_toml,
                 "rtl/design.f": "acc_dut.sv\n",
@@ -1531,7 +1531,7 @@ from rtljet.verify import (
     await_until,
     bfm,
     check_eq,
-    seq_helper,
+    seq_task,
     sequencer,
     tick,
     u1,
@@ -1608,7 +1608,7 @@ class SramSlaveBfm:
         st.ready = u1(1) if rng.bits(3) >= u32(3) else u1(0)
 
 
-@seq_helper
+@seq_task
 async def apb_write(bus, addr: u8, data: u32) -> None:
     bus.psel = u1(1)
     bus.penable = u1(0)
@@ -1623,7 +1623,7 @@ async def apb_write(bus, addr: u8, data: u32) -> None:
     await tick(1)
 
 
-@seq_helper
+@seq_task
 async def apb_read(bus, addr: u8) -> u32:
     bus.psel = u1(1)
     bus.penable = u1(0)
@@ -1639,7 +1639,7 @@ async def apb_read(bus, addr: u8) -> u32:
     return val
 
 
-@seq_helper
+@seq_task
 async def dma_start_transfer(bus, src: u32, dst: u32, xfer_len: u32) -> None:
     await apb_write(bus, u8(0x00), src)
     await apb_write(bus, u8(0x04), dst)

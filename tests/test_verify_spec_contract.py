@@ -1,7 +1,7 @@
 """Contract and regression tests for the unified `rtljet.verify` language specification.
 
 Verifies:
-1. Unified semantics across `@kernel`, `@bfm`, and `@sequencer` (UB guards, `IfExp`, subscript
+1. Unified semantics across `@ref_model`, `@bfm`, and `@sequencer` (UB guards, `IfExp`, subscript
    `AugAssign`, `rng.*` validation & exact 0/1 probability bounds, strict narrowing, constant-if pruning).
 2. Known-Bits upper-bound elimination of redundant array OOB checks.
 3. Compact Split-Array GPU layout (`gpu_scalar_state_bytes` has zero dead array hole).
@@ -27,7 +27,7 @@ from rtljet.verify import (
     bfm,
     check_eq,
     i32,
-    kernel,
+    ref_model,
     sequencer,
     tick,
     u1,
@@ -66,7 +66,7 @@ def test_unified_error_codes_across_kernel_bfm_and_sequencer() -> None:
     # 1. Mixed signed/unsigned -> RTLJ_TYPE_MIXED_SIGN in all 3 frontends
     with pytest.raises(ValueError, match="RTLJ_TYPE_MIXED_SIGN"):
 
-        @kernel
+        @ref_model
         def _bad_k_sign(a: u32, b: i32) -> u32:
             return a + b
 
@@ -96,10 +96,10 @@ def test_unified_error_codes_across_kernel_bfm_and_sequencer() -> None:
             st.x = st.x + st.y
             await tick(1)
 
-    # 2. Constant shift OOB -> RTLJ_EXPR_SHIFT_OOB in @sequencer & @kernel
+    # 2. Constant shift OOB -> RTLJ_EXPR_SHIFT_OOB in @sequencer & @ref_model
     with pytest.raises(ValueError, match="RTLJ_EXPR_SHIFT_OOB"):
 
-        @kernel
+        @ref_model
         def _bad_k_sh(a: u32) -> u32:
             return a << 32
 
@@ -166,18 +166,18 @@ def test_known_bits_eliminates_oob_and_compact_split_array_removes_dead_hole() -
         flag: u1 = 1
         acc: u32 = 0
 
-    # 1. @kernel accepts masked dynamic index via Known-Bits (0 <= (x & 63) < 64)
-    @kernel
+    # 1. @ref_model accepts masked dynamic index via Known-Bits (0 <= (x & 63) < 64)
+    @ref_model
     def _kb_kernel(st: _KbState, idx: u32, val: u32) -> u32:
         st.mem[idx & u32(0x3F)] += val
         return st.mem[idx & u32(0x3F)]
 
     assert "@_kb_kernel" in _kb_kernel.llvm_ir
 
-    # Unmasked u32 index is still rejected in @kernel
+    # Unmasked u32 index is still rejected in @ref_model
     with pytest.raises(ValueError, match="RTLJ_KERNEL_DYNAMIC_ARR_IDX"):
 
-        @kernel
+        @ref_model
         def _bad_kb_kernel(st: _KbState, idx: u32) -> u32:
             return st.mem[idx]
 

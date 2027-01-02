@@ -1,6 +1,6 @@
 """Shared fixed-width type system, compile-time constant-if pruning, and scalar LLVM IR codegen mixin.
 
-Used as the single source of truth by `@kernel`, `@bfm`, and `@sequencer` frontends so integer
+Used as the single source of truth by `@ref_model`, `@bfm`, and `@sequencer` frontends so integer
 semantics, UB guards (division by zero, INT_MIN // -1, dynamic/constant shift bounds), Known-Bits
 non-negative upper bounds, `IfExp`, `BoolOp`, `Compare`, and `AugAssign` behave identically across
 all Python-to-LLVM verification frontends.
@@ -19,7 +19,7 @@ from typing import Any, Mapping, Sequence, get_args, get_origin
 
 @dataclass(frozen=True)
 class ScalarType:
-    """Fixed-width integer type marker for @kernel / @bfm / @sequencer annotations and casts."""
+    """Fixed-width integer type marker for @ref_model / @bfm / @sequencer annotations and casts."""
 
     name: str
     width: int
@@ -180,7 +180,7 @@ class StateLayout:
 
 
 class State:
-    """Base class for fixed-width @kernel / @bfm / @sequencer state structs.
+    """Base class for fixed-width @ref_model / @bfm / @sequencer state structs.
 
     Example::
 

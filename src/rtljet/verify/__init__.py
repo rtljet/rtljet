@@ -1,4 +1,4 @@
-"""RTLJet Verify: Bench frontend, VerificationIR, fused RefModel/ActorModel, @kernel, @bfm, @sequencer, assertions, and coverage."""
+"""RTLJet Verify: Bench frontend, VerificationIR, fused RefModel/ActorModel, @ref_model, @bfm, @sequencer, assertions, and coverage."""
 
 from __future__ import annotations
 
@@ -38,21 +38,23 @@ from rtljet.verify.ir import (
 from rtljet.verify.kernel import (
     Array,
     ArrayType,
+    CombRef,
     KernelRef,
     ScalarType,
     State,
+    comb,
     i8,
     i16,
     i32,
     i64,
-    kernel,
+    ref_model,
     u1,
     u8,
     u16,
     u32,
     u64,
 )
-from rtljet.verify.sequencer import SeqHelperRef, await_until, seq_helper, sequencer, tick
+from rtljet.verify.sequencer import SeqHelperRef, await_until, seq_task, sequencer, tick
 
 __all__ = [
     "ActorFaultDesc",
@@ -64,6 +66,7 @@ __all__ = [
     "Bench",
     "BenchFailRecord",
     "BenchResult",
+    "CombRef",
     "CompiledBench",
     "CoverHandle",
     "CoverageWitness",
@@ -87,14 +90,15 @@ __all__ = [
     "bfm",
     "check",
     "check_eq",
+    "comb",
     "debug_log",
     "i16",
     "i32",
     "i64",
     "i8",
-    "kernel",
     "record_metric",
-    "seq_helper",
+    "ref_model",
+    "seq_task",
     "sequencer",
     "tick",
     "u1",

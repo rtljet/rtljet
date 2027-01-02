@@ -1,4 +1,4 @@
-"""Tests for @kernel Python AST-to-LLVM frontend and external .c RefModel.from_c()."""
+"""Tests for @ref_model Python AST-to-LLVM frontend and external .c RefModel.from_c()."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from rtljet.verify import (
     RefModel,
     State,
     i8,
-    kernel,
+    ref_model,
     u1,
     u8,
     u16,
@@ -191,7 +191,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
             cnt: u8 = 5
             acc: u64 = 0x1234
 
-        @kernel
+        @ref_model
         def mix_step(st: MixState, data: u64, last: u1) -> u64:
             """Stateful step with outer constant and ternary."""
             rot = (st.acc << 1) | (st.acc >> 63)
@@ -216,7 +216,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
         self.assertEqual(reset_sig.param_types, ("ptr",))
 
     def test_multi_output_kernel_ir(self) -> None:
-        @kernel
+        @ref_model
         def split_word(x: u32) -> tuple[u16, u16]:
             lo = u16(x & 0xFFFF)
             hi = u16((x >> 16) & 0xFFFF)
@@ -228,7 +228,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
         self.assertEqual(resolved.output_ports, ("lo_p", "hi_p"))
 
     def test_for_loop_break_continue_ir(self) -> None:
-        @kernel
+        @ref_model
         def pop_prefix(x: u8) -> u8:
             cnt: u8 = 0
             for i in range(8):
@@ -245,14 +245,14 @@ class KernelFrontendUnitTests(unittest.TestCase):
         # 1. Float division rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_div(a: u32, b: u32) -> u32:
                 return a / b
 
         # 2. While loop rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_while(a: u32) -> u32:
                 while a > 0:
                     a -= 1
@@ -261,14 +261,14 @@ class KernelFrontendUnitTests(unittest.TestCase):
         # 3. Arbitrary call rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_call(a: u32) -> u32:
                 return len(a)  # type: ignore[arg-type]
 
         # 4. Missing return path rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_path(a: u32) -> u32:
                 if a > 0:
                     return a
@@ -276,7 +276,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
         # 5. Out-of-range shift constant rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_shift(a: u8) -> u8:
                 return a << 8
 
@@ -286,21 +286,21 @@ class KernelFrontendUnitTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_state(st: EmptyState, x: u8) -> u8:
                 return x
 
         # 7. Mixed signed/unsigned rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_mix(a: u16, b: i8) -> u1:
                 return a > b
 
         # 8. Uninitialized local across branch rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_uninit(c: u1) -> u32:
                 if c:
                     x = u32(7)
@@ -309,7 +309,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
         # 9. Cross-branch implicit narrowing rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_narrow(c: u1, a: u32, b: u64) -> u32:
                 if c:
                     x = a
@@ -320,7 +320,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
         # 10. for-loop target colliding with narrower u8 param rejected
         with self.assertRaises(ValueError):
 
-            @kernel
+            @ref_model
             def bad_for_target(i: u8) -> u8:
                 for i in range(4):
                     pass
@@ -328,7 +328,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
 
     def test_stage3_hardening_bool_collisions_inheritance_shortcircuit_and_keys(self) -> None:
         # 1. bool(2) -> 1 (truthiness, not LSB truncation)
-        @kernel
+        @ref_model
         def bool_check(x: u8) -> tuple[u1, u1]:
             return (bool(2), bool(x))
 
@@ -336,7 +336,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
         self.assertIn("icmp ne i8", bool_check.llvm_ir)
 
         # 2. Parameter names 'entry', 'ld0', 'loc_x' do not collide with generated IR labels/SSA
-        @kernel
+        @ref_model
         def tricky_names(entry: u32, ld0: u32, loc_x: u32) -> u32:
             x = entry + ld0 + loc_x
             return x
@@ -351,7 +351,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
         class ChildSt(BaseSt):
             b: u32 = 7
 
-        @kernel
+        @ref_model
         def inherit_step(st: ChildSt, x: u32) -> u32:
             st.a += u8(1)
             st.b += x
@@ -362,7 +362,7 @@ class KernelFrontendUnitTests(unittest.TestCase):
         self.assertIn("store i32 7", inherit_step.llvm_ir)
 
         # 4. Short-circuit BoolOp & IfExp + dynamic shift guard
-        @kernel
+        @ref_model
         def safe_ops(x: u32, sh: u8) -> u32:
             ok = (x != 0) and ((u32(10) // x) != 0)
             v = (u32(10) // x) if ok else u32(0)
@@ -403,7 +403,7 @@ class KernelAndExternalCGpuTests(unittest.TestCase):
         class Crc64State(State):
             acc: u64 = 0
 
-        @kernel
+        @ref_model
         def crc64_step(st: Crc64State, data: u64, last: u1) -> u64:
             rot = (st.acc << 1) | (st.acc >> 63)
             nxt = rot ^ data ^ CRC64_POLY
@@ -473,7 +473,7 @@ class KernelAndExternalCGpuTests(unittest.TestCase):
             self.assertEqual(res_bug.first_fail.actual ^ res_bug.first_fail.expected, 1 << 32)
 
     def test_kernel_multi_output_and_for_loop_gpu_pass(self) -> None:
-        @kernel
+        @ref_model
         def alu_ref(a: u32, b: u32, op: u8) -> tuple[u32, u8]:
             sel = op & u8(3)
             if sel == 0:
@@ -488,7 +488,7 @@ class KernelAndExternalCGpuTests(unittest.TestCase):
         class Crc8State(State):
             reg: u8 = 0xFF
 
-        @kernel
+        @ref_model
         def crc8_byte_step(st: Crc8State, din: u8) -> u8:
             c = st.reg
             for k in range(7, -1, -1):
@@ -510,7 +510,7 @@ class KernelAndExternalCGpuTests(unittest.TestCase):
                 latency=1,
             )
             res1 = tb1.run(instances=256, cycles=64, seed=42, out_dir=Path(td) / "out1")
-            self.assertTrue(res1.passed, f"Multi-output @kernel mismatch: {res1.first_fail}")
+            self.assertTrue(res1.passed, f"Multi-output @ref_model mismatch: {res1.first_fail}")
 
             sv2 = Path(td) / "crc8_byte.sv"
             sv2.write_text(CRC8_BYTE_SV, encoding="utf-8")
@@ -522,7 +522,7 @@ class KernelAndExternalCGpuTests(unittest.TestCase):
                 latency=1,
             )
             res2 = tb2.run(instances=256, cycles=64, seed=99, out_dir=Path(td) / "out2")
-            self.assertTrue(res2.passed, f"Loop @kernel CRC8 mismatch: {res2.first_fail}")
+            self.assertTrue(res2.passed, f"Loop @ref_model CRC8 mismatch: {res2.first_fail}")
 
     @unittest.skipUnless(HAS_CLANG, "Requires clang")
     def test_external_c_file_viterbi_metric_gpu_pass(self) -> None:

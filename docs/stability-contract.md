@@ -13,7 +13,7 @@ During `0.x` evolution, RTLJet divides public interfaces into three stability ti
 
 | Tier | Covered Surfaces | Guarantee | Evolution Discipline |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 (Strong Compatibility)** | Public CLI commands/flags/JSON top-level keys/exit codes, `rtljet.toml` & `tb/bench.py` entrypoints, 39 top-level `rtljet` symbols, `rtljet.plugins` high-level hooks & discovery, core `rtljet.verify` / `rtljet.stdlib` / `rtljet.repro` / `rtljet.toolchain` APIs, `verify-spec.md` semantics & 3-entry Actor C-ABI, `.tape v2` format, registered `RTLJ_*` prefixes | Backward-compatible across minor releases (`0.x` → `0.y`); no silent removal, rename, or observable semantic drift | Functions add keyword-only parameters with defaults; CLI adds new flags/aliases only; optimizations preserve observable semantics |
+| **Tier 1 (Strong Compatibility)** | Public CLI commands/flags/JSON top-level keys/exit codes, `rtljet.toml` & `tb/bench.py` entrypoints, 40 top-level `rtljet` symbols, `rtljet.plugins` high-level hooks & discovery, core `rtljet.verify` / `rtljet.stdlib` / `rtljet.repro` / `rtljet.toolchain` APIs, `verify-spec.md` semantics & 3-entry Actor C-ABI, `.tape v2` format, registered `RTLJ_*` prefixes | Backward-compatible across minor releases (`0.x` → `0.y`); no silent removal, rename, or observable semantic drift | Functions add keyword-only parameters with defaults; CLI adds new flags/aliases only; optimizations preserve observable semantics |
 | **Tier 2 (Submodule / Advanced)** | Advanced submodule APIs & data structures (`rtljet.project`, `rtljet.compiler.compile_design`, `rtljet.runtime.run_batch`, `rtljet.plugins` `transform_netlist` / `transform_vir` and future `SimulationBackend` SPI, `VerificationIR`, `ActorMeta`, `CompileArtifacts`, `EmitResult`) | Core fields and signatures remain stable; breaking changes receive at least 1 minor-version deprecation notice | Additive read-only properties or optional metadata fields allowed |
 | **Private (`_*`)** | Any module, class, function, parameter starting with `_`, or internal GPU optimization variants (`_ast_codegen.py`, `_actor_emitter.py`, internal GPU split-array ABI) | No compatibility guarantee | May be refactored freely without affecting Tier 1/2 |
 
@@ -92,13 +92,13 @@ Programmatic helpers (`rtljet.project.load_project_config`, `run_project`, `benc
 
 All Tier 1 functions follow **keyword-only (`*`) additive evolution**.
 
-### 4.1 Slim Top-Level `rtljet` Export Surface (39 Symbols, Tier 1)
+### 4.1 Slim Top-Level `rtljet` Export Surface (40 Symbols, Tier 1)
 
 * **Version & submodules (8)**: `__version__`, `compiler`, `frontend`, `repro`, `runtime`, `stdlib`, `toolchain`, `verify`
 * **Core top-level functions (4)**: `compile`, `run`, `inspect_design`, `detect_gpu`
-* **Core Verify DSL, streams & models (27)**:
+* **Core Verify DSL, streams & models (28)**:
   * Containers & specs: `Bench`, `State`, `Array`, `RefModel`, `ActorModel`, `InputConstraint`, `RandomWords`, `RandomBits`
-  * Decorators & primitives: `kernel`, `bfm`, `sequencer`, `seq_helper`, `tick`, `await_until`, `check`, `check_eq`, `debug_log`, `record_metric`
+  * Decorators & primitives: `ref_model`, `bfm`, `sequencer`, `comb`, `seq_task`, `tick`, `await_until`, `check`, `check_eq`, `debug_log`, `record_metric`
   * Fixed-width scalar types: `u1`, `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`
 
 ### 4.2 Core Signatures (Tier 1)
@@ -124,7 +124,7 @@ All Tier 1 functions follow **keyword-only (`*`) additive evolution**.
 
 ### 4.4 Public Submodules (`plugins`, `stdlib`, `repro`, `compiler`, `toolchain`)
 
-* **`rtljet.plugins`** (public submodule; does not expand the 39 top-level exports):
+* **`rtljet.plugins`** (public submodule; does not expand the 40 top-level exports):
   * **Tier 1**: `RTLJetPlugin`, `BasePlugin`, `PluginContext`, `PLUGIN_API_VERSION = 1`, `PLUGIN_ENTRY_POINT_GROUP = "rtljet.plugins"`, `discover_plugins`, `load_plugins_from_names`, `resolve_plugins`; high-level hooks `fingerprint()`, `on_bench_build(tb, ctx)`, `on_compiled(manifest_path, ctx)`, `on_run_result(result, ctx) -> Any | None`.
   * **Tier 2**: `transform_netlist(netlist, ctx)` (must set `apply="gpu"`, fails fast with `RTLJ_PLUGIN_CPU_NETLIST_UNSUPPORTED` on `backend="cpu"`; topology rewrites are not guaranteed `.tape`-equivalent to unmodified Verilator RTL) and `transform_vir(vir, ctx)`.
 * **`rtljet.stdlib`**: `apb3`, `axi4_lite`, `axi4_stream`, `sram`, `scoreboard`.
@@ -137,7 +137,7 @@ All Tier 1 functions follow **keyword-only (`*`) additive evolution**.
 ## 5. `rtljet.verify` Invariants, Actor C-ABI & `.tape v2` Contract
 
 1. **Fixed-width arithmetic & UB protection**: Two's-complement `u1..u64`/`i8..i64`; wrapping `+ - *`; truncate-toward-zero `// %` returning `0` on div-by-zero and `INT_MIN // -1 == INT_MIN`; mixed signed/unsigned forbidden (`RTLJ_TYPE_MIXED_SIGN`); constant OOB shifts fail (`RTLJ_EXPR_SHIFT_OOB`) and dynamic OOB shifts zero/sign-fill.
-2. **Declaration styles**: `@bfm` uses class attributes (`state`, `drive_ports`, `observe_ports`, `drive`/`step`); `@sequencer` uses decorator args + `async def`; `@kernel` uses typed function signatures.
+2. **Declaration styles**: `@bfm` uses class attributes (`state`, `drive_ports`, `observe_ports`, `drive`/`step`); `@sequencer` uses decorator args + `async def`; `@ref_model` uses typed function signatures.
 3. **Moore 2-phase cycle order & NBA writes**: `eff_reset` → Phase A Moore `drive()` → DUT comb → Phase B `step()`/`compare()`/assertions/coverage → DFF clock edge; `@sequencer` `bus.<drive_port>` writes take effect next cycle for GPU/CPU 0-Diff.
 4. **External Actor Bare-Metal C-ABI (immutable)**:
    * 3-entry ABI: `void <name>_init(void *ctx, uint64_t seed)`, `void <name>_drive(void *ctx, void *dut_in)`, `int32_t <name>_step(void *ctx, const void *dut_in, const void *dut_out)`;
@@ -169,6 +169,6 @@ Every push, PR, and release runs 5 fail-closed contract gates (`tests/test_publi
 
 1. **Bidirectional CLI gate**: Locks all 10 top-level commands, `bench` alias, `toolchain {install,status,env}`, uniform `-o/--out-dir`, `--wave/--waveform`, `--json`, and `--json-out` against this document.
 2. **`rtljet.toml` schema gate**: Verifies `PROJECT_TOML_*_KEYS`, `schema_version = 1`, typo suggestions, and `[profiles.<name>.params]`.
-3. **Python surface & ABI gate**: Locks the 39 top-level `rtljet.__all__` exports, submodule `__all__`, Tier 1 signatures, and Actor ABI constants.
+3. **Python surface & ABI gate**: Locks the 40 top-level `rtljet.__all__` exports, submodule `__all__`, Tier 1 signatures, and Actor ABI constants.
 4. **Package-wide `RTLJ_*` prefix gate**: Scans `src/rtljet/**/*.py` to ensure zero unregistered prefixes.
 5. **Verify Spec & monorepo mirror gate**: Verifies `docs/verify-spec.md` covers all `verify/` error codes, `ScalarType`s, and `Expr` operators, and stays byte-identical with `docs/reference/`.

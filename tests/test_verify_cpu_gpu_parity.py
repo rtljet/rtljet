@@ -9,7 +9,7 @@ import pytest
 import rtljet
 from rtljet.frontend.yosys import find_yosys
 from rtljet.toolchain import find_tool, find_verilator
-from rtljet.verify import Bench, State, bfm, check_eq, kernel, u1, u8
+from rtljet.verify import Bench, State, bfm, check_eq, ref_model, u1, u8
 
 SIMPLE_REG_SV = """
 module simple_reg (
@@ -65,7 +65,7 @@ def test_gpu_vs_cpu_zero_diff_with_bfm_kernel_and_default_undriven_zero(tmp_path
     sv = tmp_path / "simple_reg.sv"
     sv.write_text(SIMPLE_REG_SV, encoding="utf-8")
 
-    @kernel
+    @ref_model
     def add_ref(d: u8, bias: u8) -> u8:
         return (d + bias) & u8(0xFF)
 

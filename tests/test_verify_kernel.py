@@ -1,4 +1,4 @@
-"""Tests for @kernel DSL, State/Array compilation, and C99 RefModel fusion in Bench."""
+"""Tests for @ref_model DSL, State/Array compilation, and C99 RefModel fusion in Bench."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 import rtljet
 from rtljet.frontend.yosys import find_yosys
 from rtljet.toolchain import find_tool, find_verilator
-from rtljet.verify import Array, Bench, RefModel, State, kernel, u8, u32
+from rtljet.verify import Array, Bench, RefModel, State, ref_model, u8, u32
 
 MAC_SV = """
 module mac_dut (
@@ -56,7 +56,7 @@ def test_kernel_dsl_state_and_array_ir_generation() -> None:
         acc: u32 = 0
         hist: Array[u8, 4]
 
-    @kernel
+    @ref_model
     def mac_step(st: MacState, a: u8, b: u8) -> u32:
         st.hist[0] = a
         st.acc = (st.acc + u32(a) * u32(b)) & u32(0xFFFF)
@@ -75,7 +75,7 @@ def test_stateful_kernel_refmodel_gpu_pass_and_bug_catch(tmp_path: Path) -> None
     class MacState(State):
         acc: u32 = 0
 
-    @kernel
+    @ref_model
     def mac_ref(st: MacState, en: u8, a: u8, b: u8) -> u32:
         if en != u8(0):
             st.acc = (st.acc + u32(a) * u32(b)) & u32(0xFFFF)
@@ -94,7 +94,7 @@ def test_stateful_kernel_refmodel_gpu_pass_and_bug_catch(tmp_path: Path) -> None
     assert res.passed is True, res.first_fail
 
     # Intentional mismatch in ref model must be caught
-    @kernel
+    @ref_model
     def bad_mac_ref(st: MacState, en: u8, a: u8, b: u8) -> u32:
         if en != u8(0):
             st.acc = (st.acc + u32(a) * u32(b) + u32(1)) & u32(0xFFFF)

@@ -26,7 +26,7 @@ from rtljet.verify import (
     debug_log,
     i8,
     i32,
-    kernel,
+    ref_model,
     u1,
     u8,
     u32,
@@ -52,7 +52,7 @@ def _opt_verify(ir_text: str) -> None:
 
 
 # =============================================================================
-# P1-1: Array[T, N] in State & @kernel + exact-aligned @llvm.memset
+# P1-1: Array[T, N] in State & @ref_model + exact-aligned @llvm.memset
 # =============================================================================
 
 
@@ -62,7 +62,7 @@ class _ArrKernelState(State):
     acc: u32 = 0
 
 
-@kernel
+@ref_model
 def arr_kernel_ref(st: _ArrKernelState, idx: u8, val: u32) -> u32:
     # u8 index into Array[u32, 256] is statically proven in-bounds (max 255 < 256)
     st.mem[idx] = val
@@ -92,7 +92,7 @@ def test_p1_1_array_negative_diagnostics() -> None:
         buf: Array[u32, 512] = 0
 
     with pytest.raises(ValueError, match="RTLJ_ARR_TOO_LARGE"):
-        @kernel
+        @ref_model
         def _bad_big(st: TooBigState, x: u32) -> u32:
             return st.buf[0]
 
@@ -100,7 +100,7 @@ def test_p1_1_array_negative_diagnostics() -> None:
         lut: Array[i8, 4] = (0, 1, 2, 200)  # 200 out of i8 range [-128, 127]
 
     with pytest.raises(ValueError, match="RTLJ_ARR_INIT_MISMATCH"):
-        @kernel
+        @ref_model
         def _bad_init(st: BadInitState, x: u8) -> i8:
             return st.lut[0]
 
@@ -108,22 +108,22 @@ def test_p1_1_array_negative_diagnostics() -> None:
         lut: Array[u32, 4] = 0
 
     with pytest.raises(ValueError, match="RTLJ_ARR_CONST_OOB"):
-        @kernel
+        @ref_model
         def _bad_oob(st: ConstOobState, x: u32) -> u32:
             return st.lut[4]
 
     class DynKernelState(State):
         lut: Array[u32, 16] = 0
 
-    # Locked D2=B: @kernel rejects dynamic index not proven in-bounds by unsigned type range
+    # Locked D2=B: @ref_model rejects dynamic index not proven in-bounds by unsigned type range
     with pytest.raises(ValueError, match="RTLJ_KERNEL_DYNAMIC_ARR_IDX"):
-        @kernel
+        @ref_model
         def _bad_dyn(st: DynKernelState, idx: u32) -> u32:
             return st.lut[idx]
 
 
 def test_p1_1_dual_stateful_models_memset_dedup_opt_verify() -> None:
-    """Two distinct stateful @kernel models in one fused Bench must pass opt -passes=verify without duplicate decls."""
+    """Two distinct stateful @ref_model models in one fused Bench must pass opt -passes=verify without duplicate decls."""
     class S1(State):
         acc: u32 = 1
 
@@ -131,12 +131,12 @@ def test_p1_1_dual_stateful_models_memset_dedup_opt_verify() -> None:
         buf: Array[u8, 8] = (1, 2, 3, 4, 5, 6, 7, 8)
         cnt: u32 = 0
 
-    @kernel
+    @ref_model
     def m1(st: S1, x: u32) -> u32:
         st.acc = st.acc + x
         return st.acc
 
-    @kernel
+    @ref_model
     def m2(st: S2, x: u32) -> u32:
         st.cnt = st.cnt + u32(st.buf[3]) + x
         return st.cnt

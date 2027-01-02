@@ -30,7 +30,7 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         )
         assert hasattr(rtljet, sym), f"Exported symbol {sym!r} is missing from rtljet"
 
-    # Slim top-level Tier-1 surface (39 symbols): keep low-level structs/helpers in submodules
+    # Slim top-level Tier-1 surface (40 symbols): keep low-level structs/helpers in submodules
     assert set(exported) == {
         "ActorModel",
         "Array",
@@ -45,6 +45,7 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "bfm",
         "check",
         "check_eq",
+        "comb",
         "compile",
         "compiler",
         "debug_log",
@@ -55,12 +56,12 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "i32",
         "i64",
         "inspect_design",
-        "kernel",
         "record_metric",
+        "ref_model",
         "repro",
         "run",
         "runtime",
-        "seq_helper",
+        "seq_task",
         "sequencer",
         "stdlib",
         "tick",
@@ -173,6 +174,7 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "Bench",
         "BenchFailRecord",
         "BenchResult",
+        "CombRef",
         "CompiledBench",
         "CoverHandle",
         "CoverageWitness",
@@ -196,14 +198,15 @@ def test_public_all_surface_is_explicit_and_importable() -> None:
         "bfm",
         "check",
         "check_eq",
+        "comb",
         "debug_log",
         "i8",
         "i16",
         "i32",
         "i64",
-        "kernel",
+        "ref_model",
         "record_metric",
-        "seq_helper",
+        "seq_task",
         "sequencer",
         "tick",
         "u1",
@@ -563,8 +566,8 @@ def test_tier1_python_api_signatures_contract() -> None:
         check,
         check_eq,
         debug_log,
-        kernel,
-        seq_helper,
+        ref_model,
+        seq_task,
         sequencer,
         tick,
     )
@@ -626,7 +629,7 @@ def test_tier1_python_api_signatures_contract() -> None:
     assert inspect.signature(await_until).parameters["timeout"].kind is inspect.Parameter.KEYWORD_ONLY
     assert "drive_ports" in inspect.signature(sequencer).parameters
     assert "observe_ports" in inspect.signature(sequencer).parameters
-    for fn in (bfm, seq_helper, kernel, tick, check, check_eq, debug_log):
+    for fn in (bfm, seq_task, ref_model, tick, check, check_eq, debug_log):
         assert callable(fn)
     for factory in (RefModel.from_c, ActorModel.from_c, ActorModel.from_llvm, ActorModel.from_sidecar):
         assert callable(factory)

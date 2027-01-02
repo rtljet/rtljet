@@ -78,6 +78,7 @@ from rtljet.verify.ir import (
     _split_top_level_commas,
     _strip_ir_comments,
 )
+from rtljet.verify.kernel import CombRef, emit_comb_call, resolve_comb_ref
 
 __all__ = [
     "ACTOR_CTX_ALIGN",
@@ -1210,6 +1211,7 @@ class _BfmCompiler(_ActorIrEmitterMixin):
         self._init_locals: set[str] = set()
         self._terminated = False
         self._loop_stack: list[tuple[str, str]] = []
+        self._used_combs: dict[str, CombRef] = {}
 
         self.uses_prng = False
         self.check_sites: list[str] = []
@@ -1314,6 +1316,9 @@ class _BfmCompiler(_ActorIrEmitterMixin):
                 and node.func.value.id == self._rng_param
             ):
                 return self._emit_rng_call(node)
+            comb_ref = resolve_comb_ref(node.func, self.env)
+            if comb_ref is not None:
+                return emit_comb_call(self, comb_ref, node, self._used_combs)
             raise ValueError(f"Unsupported call '{ast.unparse(node)}' in {self._diag_context}")
 
         raise ValueError(f"Unsupported expression '{ast.unparse(node)}' in {self._diag_context}")
@@ -1620,7 +1625,10 @@ class _BfmCompiler(_ActorIrEmitterMixin):
                         )
                     for sub in ast.walk(stmt.value):
                         if isinstance(sub, ast.Call):
-                            if not (isinstance(sub.func, ast.Name) and sub.func.id in _BUILTIN_SCALARS):
+                            if not (
+                                (isinstance(sub.func, ast.Name) and sub.func.id in _BUILTIN_SCALARS)
+                                or resolve_comb_ref(sub.func, self.env) is not None
+                            ):
                                 raise ValueError(
                                     f"RTLJ_BFM_IMPURE_DRIVE: {self._diag_context}.drive() forbids call '{ast.unparse(sub)}'"
                                 )

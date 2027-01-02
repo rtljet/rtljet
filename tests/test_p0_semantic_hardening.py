@@ -16,7 +16,7 @@ from rtljet.repro.verilator import verify_parity
 from rtljet.runtime.cuda import detect_gpu
 from rtljet.toolchain import find_tool, find_verilator
 from rtljet.verify.bench import Bench
-from rtljet.verify.kernel import i32, kernel, u32
+from rtljet.verify.kernel import i32, ref_model, u32
 
 HAS_YOSYS = find_yosys() is not None
 HAS_LLVM = find_tool("opt") is not None and find_tool("llc") is not None
@@ -194,7 +194,7 @@ class TestP0SemanticHardening(unittest.TestCase):
         self.assertIn(", 2", ir)
 
     def test_p0_i_kernel_div_mod_ub_guarded(self) -> None:
-        @kernel
+        @ref_model
         def safe_div_rm(a: i32, b: i32, c: u32, d: u32) -> i32:
             q1: i32 = a // b
             r1: i32 = a % b
@@ -238,7 +238,7 @@ class TestP0SemanticHardening(unittest.TestCase):
     def test_astra_p0_5_kernel_range_i64_no_infinite_loop(self) -> None:
         import subprocess
 
-        @kernel
+        @ref_model
         def edge_range(x: u32) -> u32:
             acc: u32 = x
             for j in range(2147483646, 2147483647, 2):
@@ -697,7 +697,7 @@ module passthrough_div (
     end
 endmodule
 """
-        @kernel
+        @ref_model
         def ref_div(a: u32, b: u32) -> u32:
             d: u32 = b & u32(3)
             if d == u32(3):
@@ -728,7 +728,7 @@ module silent_dut (
     end
 endmodule
 """
-        @kernel
+        @ref_model
         def id_ref(a: u32) -> u32:
             return a & u32(0xFF)
 

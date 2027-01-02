@@ -1,4 +1,4 @@
-"""Tests for @sequencer, @seq_helper, tick(), await_until(), and stop_on_all_done."""
+"""Tests for @sequencer, @seq_task, tick(), await_until(), and stop_on_all_done."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 import rtljet
 from rtljet.frontend.yosys import find_yosys
 from rtljet.toolchain import find_tool, find_verilator
-from rtljet.verify import Array, Bench, State, await_until, check_eq, seq_helper, sequencer, tick, u1, u8, u32
+from rtljet.verify import Array, Bench, State, await_until, check_eq, seq_task, sequencer, tick, u1, u8, u32
 
 HANDSHAKE_SV = """
 module handshake_echo (
@@ -45,7 +45,7 @@ HAS_GPU_STACK = bool(find_yosys() and find_tool("opt") and find_tool("llc") and 
 HAS_CPU_STACK = bool(find_yosys() and find_verilator() and find_tool("g++"))
 
 
-@seq_helper
+@seq_task
 async def _send_and_check(bus, payload: u8) -> None:
     bus.req_valid = u1(1)
     bus.req_data = payload

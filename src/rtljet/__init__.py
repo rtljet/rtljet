@@ -21,14 +21,15 @@ from rtljet.verify import (
     bfm,
     check,
     check_eq,
+    comb,
     debug_log,
     i8,
     i16,
     i32,
     i64,
-    kernel,
     record_metric,
-    seq_helper,
+    ref_model,
+    seq_task,
     sequencer,
     tick,
     u1,
@@ -38,7 +39,7 @@ from rtljet.verify import (
     u64,
 )
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 
 def compile(
@@ -117,6 +118,7 @@ __all__ = [
     "bfm",
     "check",
     "check_eq",
+    "comb",
     "compile",
     "compiler",
     "debug_log",
@@ -127,12 +129,12 @@ __all__ = [
     "i64",
     "i8",
     "inspect_design",
-    "kernel",
     "record_metric",
+    "ref_model",
     "repro",
     "run",
     "runtime",
-    "seq_helper",
+    "seq_task",
     "sequencer",
     "stdlib",
     "tick",

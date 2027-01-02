@@ -5,18 +5,18 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from rtljet.verify import Bench, State, kernel, u1, u8
+from rtljet.verify import Bench, State, ref_model, u1, u8
 
 HERE = Path(__file__).resolve().parent
 
 
-# 1. Persistent golden-model state (auto-reset to 0 before each run)
+# 1. Persistent reference-model state (auto-reset to 0 before each run)
 class CounterState(State):
     count: u8 = 0
 
 
-# 2. @kernel compiles this Python function to bare-metal LLVM IR (no Python at runtime)
-@kernel
+# 2. @ref_model compiles this function to native GPU/CPU code (no Python at runtime)
+@ref_model
 def counter_ref(st: CounterState, load: u1, en: u1, load_val: u8) -> u8:
     nxt = load_val if load else ((st.count + u8(1)) if en else st.count)
     st.count = nxt
@@ -44,7 +44,7 @@ def main() -> int:
         random_init=True,  # randomize unreset FFs to catch missing-reset bugs
     )
 
-    # 4. Fuse golden-model check (1-cycle latency from inputs to registered count)
+    # 4. Fuse reference-model check (1-cycle latency from inputs to registered count)
     tb.compare(
         counter_ref,
         inputs={"load": "load", "en": "en", "load_val": "load_val"},

@@ -963,7 +963,7 @@ class Bench:
         else:
             if step_on is not None or inputs is not None or outputs is not None:
                 raise TypeError(
-                    "step_on/inputs/outputs may only be passed to Bench.compare() when model is a @kernel KernelRef; "
+                    "step_on/inputs/outputs may only be passed to Bench.compare() when model is a @ref_model function; "
                     "pass them on RefModel(...) directly."
                 )
             rm = model

@@ -32,7 +32,7 @@ from rtljet.verify import (
     check_eq,
     i32,
     record_metric,
-    seq_helper,
+    seq_task,
     sequencer,
     tick,
     u1,
@@ -357,7 +357,7 @@ class _ParamMetricBfm:
         st.step_cnt = st.step_cnt + u32(1)
 
 
-@seq_helper
+@seq_task
 async def _helper_emit_with_params(bus, params, slot_val: u32) -> None:
     bus.in_valid = u1(1)
     bus.in_data = u8((params[0] + slot_val) & u32(0xFF))
@@ -491,7 +491,7 @@ def test_runtime_params_record_metric_and_repro_gpu_cpu_zero_diff(tmp_path: Path
     )
     assert min_res.minimized_cycles <= min_res.original_cycles
 
-    # 3. @sequencer + @seq_helper shared metric slots + runtime_params GPU/CPU 0-Diff
+    # 3. @sequencer + @seq_task shared metric slots + runtime_params GPU/CPU 0-Diff
     tb_seq = Bench(sources=[sv], top="plug_echo", reset_cycles=2, stop_on_all_done=True)
     tb_seq.attach(_ParamMetricSeq, name="pseq", ports=ports)
     seq_rp = {"pseq": [0x30, 0, 0, 0]}
