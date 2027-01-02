@@ -13,8 +13,9 @@
 | Frontend | Entry | Compiled Artifact | Typical Role |
 | :--- | :--- | :--- | :--- |
 | **Reference Model** | `@ref_model` / `RefModel.from_c` / `.from_llvm` | `reset(ptr)` + `step(ptr, inputs..., [out_ptrs...])` | Stateless or stateful cycle-accurate reference model (`tb.compare()`) |
+| **Combinational Helper** | `@comb` | `internal alwaysinline` LLVM helper function | Stateless 0-cycle reusable function callable in `@ref_model`, `@bfm`, `@sequencer`, `@seq_task`, and nested `@comb` |
 | **Reactive BFM** | `@bfm` | 3-entry Actor ABI (`init` / `drive` / `step`) | Strict Moore slave / responder / scoreboard |
-| **Coroutine Sequencer** | `@sequencer` + `@seq_helper` | 3-entry Actor ABI (stackless `switch(pc)` FSM) | Multi-cycle master transactions (`await tick()` / `await await_until()`) |
+| **Coroutine Sequencer** | `@sequencer` + `@seq_task` | 3-entry Actor ABI (stackless `switch(pc)` FSM) | Multi-cycle master transactions (`await tick()` / `await await_until()`) |
 | **Expression DSL** | `assert_always` / `cover` / `when` / `step_on` | Arbitrary-width LLVM IR (GPU) or 64-bit C++ (CPU) | Combinational / 1-cycle history assertions, gating & binned coverage |
 
 ---
@@ -77,7 +78,7 @@ class MyState(State):
 | `@bfm.drive` | `def drive(self, st, out) -> None` | None | **Strict Moore**: only `out.<drive_port> = <expr(st)>`, covering all `drive_ports` (`RTLJ_BFM_IMPURE_DRIVE`) |
 | `@bfm.step` | `def step(self, st, bus[, rng][, params]) -> None` | None | Cannot write `bus`; when `runtime_params = K > 0`, trailing param must be named `params` |
 | `@sequencer` | `async def seq([st,] bus[, rng][, params]) -> None` | None (`return` = `DONE`) | `bus.<drive_port> = v` is **NBA** (effective next cycle Phase A); `st` & locals take effect immediately; when `runtime_params = K > 0`, trailing param must be named `params` |
-| `@seq_helper` | `async def h(bus, addr: u8, ...) -> None \| ScalarType` | Optional single scalar | Statically inlined; `return` only at tail; supports module-qualified calls and handle aliasing (`bus`/`rng`/`st`/`params`) |
+| `@seq_task` | `async def h(bus, addr: u8, ...) -> None \| ScalarType` | Optional single scalar | Statically inlined; `return` only at tail; supports module-qualified calls and handle aliasing (`bus`/`rng`/`st`/`params`) |
 
 * **Port & runtime-parameter declarations (`@bfm` / `@sequencer`)**:
   * `observe_ports` accepts `ScalarType` or positive int width (`<= 64` bits for Python frontends); `drive_ports` also accepts `(type_or_width, reset_val)` (default `0`).
@@ -87,11 +88,11 @@ class MyState(State):
     * `params[idx]` returns read-only `u32` (writes fail `RTLJ_PARAM_READONLY`; `@bfm.drive` forbids `params`; constant OOB fails `RTLJ_PARAM_INDEX_OOB`; dynamic OOB uses Known-Bits or runtime `ACTOR_FAULT_OOB (-1)`).
   * **Non-failing `u64` counters (`record_metric(name, delta=1)`)**:
     * `name` must be a non-empty string literal (`RTLJ_METRIC_INVALID`); `delta` must be unsigned or non-negative constant (`RTLJ_TYPE_MIXED_SIGN`).
-    * Repeated calls with the same `name` inside an Actor (including inlined `@seq_helper` calls) share one `u64` accumulator gated identically to `check_hits` and exposed in `BenchResult.actor_metrics[actor][name]`.
+    * Repeated calls with the same `name` inside an Actor (including inlined `@seq_task` calls) share one `u64` accumulator gated identically to `check_hits` and exposed in `BenchResult.actor_metrics[actor][name]`.
 
 ### 3.2 Statement & Expression Matrix
 
-| Construct | `@ref_model` | `@bfm.drive` | `@bfm.step` | `@sequencer` / `@seq_helper` |
+| Construct | `@ref_model` | `@bfm.drive` | `@bfm.step` | `@sequencer` / `@seq_task` |
 | :--- | :---: | :---: | :---: | :---: |
 | `Assign` / `AnnAssign` | Yes | `out.p = e` only | Yes | Yes (init required) |
 | Chained / unpacking assign | No | No | No | No |
@@ -108,15 +109,15 @@ class MyState(State):
 | `params[i]` (`runtime_params=K`) | No | No | Yes (`u32`) | Yes (`u32`) |
 | `debug_log("tag"[, v0[, v1]])` | No | No | Pure args (no-op on GPU) | Pure args (no-op on GPU) |
 | `await tick([N])` / `await_until(c, timeout=T)` | No | No | No | `N, T ∈ [1, 65535]` const |
-| Arbitrary Python calls / `asyncio.gather` | Casts only | Casts only | Casts only | Casts + `@seq_helper` |
+| Arbitrary Python calls / `asyncio.gather` | Casts only | Casts only | Casts only | Casts + `@seq_task` |
 
 ### 3.3 Static Analyses & Resource Budgets
 
 * **Definite assignment**: Every local variable must be assigned on all paths before use.
-* **Captures**: Read-only scalar constants, types, modules, `State` classes, and `@seq_helper` only (`RTLJ_SEQ_UNSUPPORTED_CAPTURE` on mutable containers).
+* **Captures**: Read-only scalar constants, types, modules, `State` classes, and `@seq_task` only (`RTLJ_SEQ_UNSUPPORTED_CAPTURE` on mutable containers).
 * **`debug_log()` purity (`RTLJ_DEBUG_LOG_IMPURE`)**: Forbids `rng.*`, walrus `:=`, and dynamic array/param indexing inside log arguments.
 * **Declarative `Bench` primitives (`verify/ir.py`)**: `FullRandom()`, `Range(lo, hi)`, `Mask(mask, fixed_ones=0)`, `Weighted(((v, w), ...))`; `StreamDriverIR` (`bubble_prob ∈ [0, 1)`, `sideband ∈ {"last","first","index"}`); `CompareIR` (`same_cycle`, `fixed` `0..16`, `ordered` `depth 1..16`); `default_undriven ∈ {"random","zero"}`.
-* **Default budgets**: Per-Actor state GPU `4,096 B` / CPU `65,536 B` (`RTLJ_MEM_ACTOR_BUDGET`); total state GPU soft `8,192 B` / hard `16,384 B` / CPU `262,144 B` (`RTLJ_MEM_TOTAL_BUDGET`); `@seq_helper` depth `<= 8` (`RTLJ_SEQ_INLINE_DEPTH`), statements `<= 512`, callsites `<= 1024` (`RTLJ_SEQ_INLINE_BUDGET`), no recursion (`RTLJ_SEQ_RECURSION`); sync loop budget `<= 4096` (`RTLJ_SEQ_SYNC_LOOP_BUDGET`).
+* **Default budgets**: Per-Actor state GPU `4,096 B` / CPU `65,536 B` (`RTLJ_MEM_ACTOR_BUDGET`); total state GPU soft `8,192 B` / hard `16,384 B` / CPU `262,144 B` (`RTLJ_MEM_TOTAL_BUDGET`); `@seq_task` depth `<= 8` (`RTLJ_SEQ_INLINE_DEPTH`), statements `<= 512`, callsites `<= 1024` (`RTLJ_SEQ_INLINE_BUDGET`), no recursion (`RTLJ_SEQ_RECURSION`); sync loop budget `<= 4096` (`RTLJ_SEQ_SYNC_LOOP_BUDGET`).
 
 ---
 
@@ -221,12 +222,12 @@ int32_t <name>_step (void *ctx, const void *dut_in, const void *dut_out);
 | | `RTLJ_RESET_PIN_REQUIRED` | `mid_reset_prob > 0` on a resetless DUT |
 | **BFM & Logging** | `RTLJ_BFM_IMPURE_DRIVE` | Impure statement/index/call or missing `drive_ports` in `@bfm.drive()` |
 | | `RTLJ_DEBUG_LOG_IMPURE` | `rng.*`, dynamic indexing, or `:=` inside `debug_log()` |
-| **Sequencer** | `RTLJ_SEQ_UNSUPPORTED_CAPTURE` | Mutable Python object captured by `@sequencer` / `@seq_helper` |
+| **Sequencer** | `RTLJ_SEQ_UNSUPPORTED_CAPTURE` | Mutable Python object captured by `@sequencer` / `@seq_task` |
 | | `RTLJ_SEQ_UNSUPPORTED_CONSTRUCT` | Forbidden construct (`while`/`try`/`with`/comprehensions/early `return`/non-const `range`) |
 | | `RTLJ_SEQ_NONCONST_TICK` / `RTLJ_SEQ_ZERO_TICK` | Non-constant or out-of-range `[1, 65535]` `tick(n)` |
 | | `RTLJ_SEQ_MISSING_TIMEOUT` | Missing or invalid constant `timeout=` in `await_until()` |
-| | `RTLJ_SEQ_RECURSION` | Direct or indirect `@seq_helper` recursion |
-| | `RTLJ_SEQ_INLINE_DEPTH` / `RTLJ_SEQ_INLINE_BUDGET` | `@seq_helper` depth (>8), statements (>512), or callsites (>1024) exceeded |
+| | `RTLJ_SEQ_RECURSION` | Direct or indirect `@seq_task` recursion |
+| | `RTLJ_SEQ_INLINE_DEPTH` / `RTLJ_SEQ_INLINE_BUDGET` | `@seq_task` depth (>8), statements (>512), or callsites (>1024) exceeded |
 | | `RTLJ_SEQ_SYNC_LOOP_BUDGET` | Non-yielding loop iterations exceed `max_sync_loop_iters` (default 4096) |
 | | `RTLJ_SEQ_NONE_FOR_STOP_ON_DONE` | `stop_on_all_done=True` with no attached `@sequencer` |
 | **Bare-Metal ABI** | `RTLJ_ABI_BAD_METADATA` | Invalid `ActorMeta` alignment, overlapping offsets, or fault table |
@@ -248,7 +249,7 @@ int32_t <name>_step (void *ctx, const void *dut_in, const void *dut_out);
 ## 8. Quick Authoring & AI-Generation Self-Check
 
 1. **Explicit fixed-width types**: Annotate `u1..u64`/`i8..i64` on state fields and locals; cast before mixed-sign ops.
-2. **Zero dynamic control/containers**: No `while`, `list`/`dict`, dynamic `range`, `float`, `/`, `**`; reuse coroutines via `@seq_helper`.
+2. **Zero dynamic control/containers**: No `while`, `list`/`dict`, dynamic `range`, `float`, `/`, `**`; reuse coroutines via `@seq_task`.
 3. **Respect NBA port writes**: Do not read back `bus.<p>` on the same cycle before `await tick()` in `@sequencer`.
 4. **Parenthesize bitmasks in DSL strings**: Write `(sig & mask) != 0`; avoid binary arithmetic or chained comparisons.
 5. **Pure `debug_log` & unique check names**: No `rng.*` or dynamic indexing in `debug_log()`; keep `check`/`check_eq` names unique per Actor.

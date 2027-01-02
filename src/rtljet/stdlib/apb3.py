@@ -22,7 +22,7 @@ from rtljet.verify.actor import (
     check,
 )
 from rtljet.verify.kernel import DEFAULT_GPU_MAX_ARRAY_LEN, Array, State, u1, u8, u32, u64
-from rtljet.verify.sequencer import await_until, seq_helper, tick
+from rtljet.verify.sequencer import await_until, seq_task, tick
 
 _APB3_BASE_PORTS = ("psel", "penable", "pwrite", "paddr", "pwdata", "pready", "prdata")
 
@@ -78,11 +78,11 @@ def apb3_master_ports(
 
 
 # =============================================================================
-# 32-bit APB3 / APB4 Master @seq_helper Coroutines
+# 32-bit APB3 / APB4 Master @seq_task Coroutines
 # =============================================================================
 
 
-@seq_helper
+@seq_task
 async def apb_write(bus, addr: u32, data: u32) -> None:
     """APB3 32-bit write (for `has_pstrb=False`); returns on the completing ACCESS step."""
     bus.psel = u1(1)
@@ -97,7 +97,7 @@ async def apb_write(bus, addr: u32, data: u32) -> None:
     bus.penable = u1(0)
 
 
-@seq_helper
+@seq_task
 async def apb_write_strb(bus, addr: u32, data: u32, strb: u8) -> None:
     """APB4 32-bit strobed write (for `has_pstrb=True`); returns on the completing ACCESS step."""
     bus.psel = u1(1)
@@ -114,7 +114,7 @@ async def apb_write_strb(bus, addr: u32, data: u32, strb: u8) -> None:
     bus.pstrb = u8(0)
 
 
-@seq_helper
+@seq_task
 async def apb_read(bus, addr: u32) -> u32:
     """APB3 32-bit read (for `has_pstrb=False`); returns on the completing ACCESS step."""
     bus.psel = u1(1)
@@ -130,7 +130,7 @@ async def apb_read(bus, addr: u32) -> u32:
     return val
 
 
-@seq_helper
+@seq_task
 async def apb_read_strb(bus, addr: u32) -> u32:
     """APB4 32-bit read (for `has_pstrb=True`, driving `pstrb=0`); returns on the completing ACCESS step."""
     bus.psel = u1(1)
@@ -147,7 +147,7 @@ async def apb_read_strb(bus, addr: u32) -> u32:
     return val
 
 
-@seq_helper
+@seq_task
 async def apb_poll(bus, addr: u32, mask: u32, expected: u32, max_polls: u32) -> u32:
     """Bounded APB3 32-bit polling loop (up to `min(max_polls, 64)` reads) with unconditional `apb_poll_hit`."""
     val: u32 = u32(0)
@@ -165,11 +165,11 @@ async def apb_poll(bus, addr: u32, mask: u32, expected: u32, max_polls: u32) -> 
 
 
 # =============================================================================
-# 64-bit Full-Width APB3 / APB4 Master @seq_helper Coroutines
+# 64-bit Full-Width APB3 / APB4 Master @seq_task Coroutines
 # =============================================================================
 
 
-@seq_helper
+@seq_task
 async def apb_write64(bus, addr: u64, data: u64) -> None:
     """APB3 full-width 64-bit write (for `has_pstrb=False`)."""
     bus.psel = u1(1)
@@ -184,7 +184,7 @@ async def apb_write64(bus, addr: u64, data: u64) -> None:
     bus.penable = u1(0)
 
 
-@seq_helper
+@seq_task
 async def apb_write64_strb(bus, addr: u64, data: u64, strb: u8) -> None:
     """APB4 full-width 64-bit strobed write (for `has_pstrb=True`)."""
     bus.psel = u1(1)
@@ -201,7 +201,7 @@ async def apb_write64_strb(bus, addr: u64, data: u64, strb: u8) -> None:
     bus.pstrb = u8(0)
 
 
-@seq_helper
+@seq_task
 async def apb_read64(bus, addr: u64) -> u64:
     """APB3 full-width 64-bit read (for `has_pstrb=False`)."""
     bus.psel = u1(1)
@@ -217,7 +217,7 @@ async def apb_read64(bus, addr: u64) -> u64:
     return val
 
 
-@seq_helper
+@seq_task
 async def apb_read64_strb(bus, addr: u64) -> u64:
     """APB4 full-width 64-bit read (for `has_pstrb=True`, driving `pstrb=0`)."""
     bus.psel = u1(1)

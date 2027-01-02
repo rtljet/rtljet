@@ -923,6 +923,10 @@ class _ActorIrEmitterMixin(_ScalarIrBuilderMixin):
         if include_cpu_log_decl:
             parts.append("declare void @rtljet_cpu_log(i32, i64, i64)")
         parts.extend(const_globals)
+        used_combs = getattr(self, "_used_combs", None)
+        if used_combs:
+            for c_ref in used_combs.values():
+                parts.extend(["", c_ref.llvm_def])
         if self.uses_prng:
             parts.extend(["", emit_actor_philox_llvm()])
         parts.extend(["", init_ir, "", drive_ir, "", step_ir])

@@ -1,4 +1,4 @@
-"""Restricted stackless coroutine @sequencer and compile-time @seq_helper inliner.
+"""Restricted stackless coroutine @sequencer and compile-time @seq_task inliner.
 
 Lowers bounded Python `async def` control sequences into the exact same 3-entry zero-heap bare-metal
 Actor ABI (`init` / 2-arg void `drive` / 3-arg i32 `step` with `switch(pc)`) as `@bfm`.
@@ -57,6 +57,7 @@ from rtljet.verify._ast_codegen import (
     u32,
 )
 from rtljet.verify.actor import ActorMeta, ActorModel
+from rtljet.verify.kernel import CombRef, emit_comb_call, resolve_comb_ref
 
 DEFAULT_MAX_INLINE_DEPTH = 8
 DEFAULT_MAX_INLINED_NODES = 512
@@ -71,17 +72,17 @@ DEFAULT_MAX_TICK = 65535
 
 async def tick(n: int = 1) -> None:
     """Advance `n` rising clock edges (compile-time constant 1..65535 in v1)."""
-    raise RuntimeError("tick() can only be used inside @sequencer or @seq_helper")
+    raise RuntimeError("tick() can only be used inside @sequencer or @seq_task")
 
 
 async def await_until(cond: Any, *, timeout: int) -> None:
     """Suspend at least 1 clock edge and poll `cond` post-comb up to `timeout` cycles."""
-    raise RuntimeError("await_until() can only be used inside @sequencer or @seq_helper")
+    raise RuntimeError("await_until() can only be used inside @sequencer or @seq_task")
 
 
 @dataclass(frozen=True)
 class SeqHelperRef:
-    """Captured `@seq_helper` async coroutine ready for compile-time static inlining."""
+    """Captured `@seq_task` async coroutine ready for compile-time static inlining."""
 
     name: str
     fn: Callable[..., Any]
@@ -102,7 +103,7 @@ def _collect_func_env(fn: Callable[..., Any]) -> tuple[dict[str, Any], dict[str,
                 val = cell.cell_contents
             except ValueError:
                 continue
-            if isinstance(val, (int, ScalarType, ArrayType, SeqHelperRef, type, types.ModuleType)) or callable(val):
+            if isinstance(val, (int, ScalarType, ArrayType, SeqHelperRef, CombRef, type, types.ModuleType)) or callable(val):
                 env[free_name] = val
             else:
                 raise ValueError(
@@ -121,18 +122,18 @@ def _collect_func_env(fn: Callable[..., Any]) -> tuple[dict[str, Any], dict[str,
     return env, const_env
 
 
-def seq_helper(fn: Callable[..., Any]) -> SeqHelperRef:
-    """Mark an `async def` coroutine as a compile-time statically inlined helper for `@sequencer`."""
+def seq_task(fn: Callable[..., Any]) -> SeqHelperRef:
+    """Mark an `async def` coroutine as a compile-time statically inlined multi-cycle task for `@sequencer`."""
     if not inspect.iscoroutinefunction(fn):
-        raise TypeError("@seq_helper can only decorate an 'async def' function")
+        raise TypeError("@seq_task can only decorate an 'async def' function")
     src = textwrap.dedent(inspect.getsource(fn))
     mod = ast.parse(src)
     funcs = [n for n in mod.body if isinstance(n, ast.AsyncFunctionDef)]
     if len(funcs) != 1:
-        raise ValueError(f"@seq_helper could not locate single async def for '{fn.__name__}'")
+        raise ValueError(f"@seq_task could not locate single async def for '{fn.__name__}'")
     f_ast = funcs[0]
     if f_ast.args.posonlyargs or f_ast.args.kwonlyargs or f_ast.args.vararg or f_ast.args.kwarg or f_ast.args.defaults:
-        raise ValueError(f"@seq_helper '{fn.__name__}' only supports plain positional parameters")
+        raise ValueError(f"@seq_task '{fn.__name__}' only supports plain positional parameters")
     env, const_env = _collect_func_env(fn)
     sig_ann = getattr(fn, "__annotations__", {})
     ptypes: dict[str, ScalarType | None] = {}
@@ -140,7 +141,7 @@ def seq_helper(fn: Callable[..., Any]) -> SeqHelperRef:
         if a.arg in sig_ann:
             resolved = _resolve_type_expr(sig_ann[a.arg], env)
             if not isinstance(resolved, ScalarType):
-                raise ValueError(f"@seq_helper '{fn.__name__}' param '{a.arg}' must be ScalarType, got {resolved!r}")
+                raise ValueError(f"@seq_task '{fn.__name__}' param '{a.arg}' must be ScalarType, got {resolved!r}")
             ptypes[a.arg] = resolved
         else:
             ptypes[a.arg] = None
@@ -148,7 +149,7 @@ def seq_helper(fn: Callable[..., Any]) -> SeqHelperRef:
     if "return" in sig_ann and sig_ann["return"] is not None and sig_ann["return"] != "None":
         r = _resolve_type_expr(sig_ann["return"], env)
         if not isinstance(r, ScalarType):
-            raise ValueError(f"@seq_helper '{fn.__name__}' return type must be None or ScalarType, got {r!r}")
+            raise ValueError(f"@seq_task '{fn.__name__}' return type must be None or ScalarType, got {r!r}")
         ret_ty = r
     return SeqHelperRef(
         name=fn.__name__,
@@ -219,6 +220,7 @@ class _HelperInliner:
         self._visited_callsites = 0
         self._total_stmts = 0
         self._active_stack: list[tuple[int, str]] = []
+        self.extra_env: dict[str, Any] = {}
 
     def _charge_stmts(self, count: int) -> None:
         self._total_stmts += count
@@ -328,7 +330,7 @@ class _HelperInliner:
             if isinstance(stmt, ast.Return):
                 if ret_var is not None:
                     if stmt.value is None:
-                        raise ValueError(f"@seq_helper returning {ret_type} must return a value")
+                        raise ValueError(f"@seq_task returning {ret_type} must return a value")
                     self._charge_stmts(1)
                     if ret_type is not None:
                         out.append(
@@ -355,7 +357,7 @@ class _HelperInliner:
                     continue
                 if depth > 0:
                     if stmt.value is not None:
-                        raise ValueError("@seq_helper with None return type cannot return a value")
+                        raise ValueError("@seq_task with None return type cannot return a value")
                     continue
                 out.append(stmt)
                 continue
@@ -394,7 +396,7 @@ class _HelperInliner:
             )
         if any(fn_id == id(helper.fn) for fn_id, _ in self._active_stack):
             chain = " -> ".join([n for _, n in self._active_stack] + [helper.name])
-            raise ValueError(f"RTLJ_SEQ_RECURSION: Recursive @seq_helper call detected: {chain}")
+            raise ValueError(f"RTLJ_SEQ_RECURSION: Recursive @seq_task call detected: {chain}")
         if depth + 1 > self.max_inline_depth:
             raise ValueError(
                 f"RTLJ_SEQ_INLINE_DEPTH: Helper nesting depth {depth + 1} exceeds "
@@ -402,18 +404,18 @@ class _HelperInliner:
             )
         if call.keywords or len(call.args) != len(helper.param_names):
             raise ValueError(
-                f"@seq_helper '{helper.name}' expects {len(helper.param_names)} positional args, "
+                f"@seq_task '{helper.name}' expects {len(helper.param_names)} positional args, "
                 f"got {len(call.args)} positional and {len(call.keywords)} keyword args"
             )
         if assign_target is not None and helper.return_type is None:
-            raise ValueError(f"@seq_helper '{helper.name}' has no return value to assign to '{assign_target.id}'")
+            raise ValueError(f"@seq_task '{helper.name}' has no return value to assign to '{assign_target.id}'")
 
         def _check_returns(stmts: Sequence[ast.stmt], is_tail: bool) -> None:
             for idx, s in enumerate(stmts):
                 last = is_tail and (idx == len(stmts) - 1)
                 if isinstance(s, ast.Return) and not last:
                     raise ValueError(
-                        f"RTLJ_SEQ_UNSUPPORTED_CONSTRUCT: Early return in @seq_helper '{helper.name}' is not supported; "
+                        f"RTLJ_SEQ_UNSUPPORTED_CONSTRUCT: Early return in @seq_task '{helper.name}' is not supported; "
                         "place return at the end of the helper."
                     )
                 if isinstance(s, ast.If):
@@ -473,6 +475,9 @@ class _HelperInliner:
         ret_tmp: str | None = f"{prefix}ret" if helper.return_type is not None else None
         self._active_stack.append((id(helper.fn), helper.name))
         try:
+            for hk, hv in helper.env.items():
+                if isinstance(hv, (CombRef, types.ModuleType)):
+                    self.extra_env.setdefault(hk, hv)
             child_env = dict(helper.env)
             child_env[helper.name] = helper
             flat_body = self.inline_stmts(
@@ -719,6 +724,7 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
         self.state_bytes = 0
         self._split_arrays = False
         self._arr_offsets: dict[str, int] = {}
+        self._used_combs: dict[str, CombRef] = {}
 
     def _eval_const_int(self, node: ast.AST, *, shadowed: set[str] | None = None) -> int:
         eff_shadowed = self._assigned_locals if shadowed is None else shadowed
@@ -817,7 +823,7 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
                         continue
 
                     raise ValueError(
-                        f"RTLJ_SEQ_UNSUPPORTED_CONSTRUCT: Unknown await target '{fname}' (must be tick, await_until, or @seq_helper)"
+                        f"RTLJ_SEQ_UNSUPPORTED_CONSTRUCT: Unknown await target '{fname}' (must be tick, await_until, or @seq_task)"
                     )
 
                 if isinstance(stmt, ast.If):
@@ -1026,9 +1032,11 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
 
     def _check_definite_assignment(self) -> None:
         """Forward must-def analysis over the complete CFG (including wait_poll and loop back-edges)."""
+        comb_or_mod = {k for k, v in self.env.items() if isinstance(v, (CombRef, types.ModuleType))}
         exclude = (
             (set(_BUILTIN_SCALARS.keys()) - self._assigned_locals)
             | (set(self.const_env.keys()) - self._assigned_locals)
+            | (comb_or_mod - self._assigned_locals)
             | {
                 self._bus_param,
                 "check",
@@ -1131,11 +1139,15 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
                     return self._var_types[node.id]
                 if node.id in self.const_env:
                     return _infer_literal_type(self.const_env[node.id])
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _BUILTIN_SCALARS:
-                return _BUILTIN_SCALARS[node.func.id]
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                if node.func.value.id == self._rng_param:
-                    return u1 if node.func.attr == "chance" else u32
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in _BUILTIN_SCALARS:
+                    return _BUILTIN_SCALARS[node.func.id]
+                if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                    if node.func.value.id == self._rng_param:
+                        return u1 if node.func.attr == "chance" else u32
+                comb_ref = resolve_comb_ref(node.func, self.env)
+                if comb_ref is not None:
+                    return comb_ref.return_type
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
                 if node.value.id == self._bus_param and node.attr in self.port_map:
                     pf = self.port_map[node.attr]
@@ -1191,9 +1203,11 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
 
     def _compute_lifted_vars(self) -> set[str]:
         """Backward Liveness analysis over complete CFG including first-class wait_poll nodes."""
+        comb_or_mod = {k for k, v in self.env.items() if isinstance(v, (CombRef, types.ModuleType))}
         exclude = (
             (set(_BUILTIN_SCALARS.keys()) - self._assigned_locals)
             | (set(self.const_env.keys()) - self._assigned_locals)
+            | (comb_or_mod - self._assigned_locals)
             | {
                 self._bus_param,
                 "check",
@@ -1342,6 +1356,9 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
                 and node.func.value.id == self._rng_param
             ):
                 return self._emit_rng_call(node, shadowed=self._assigned_locals)
+            comb_ref = resolve_comb_ref(node.func, self.env)
+            if comb_ref is not None:
+                return emit_comb_call(self, comb_ref, node, self._used_combs)
             raise ValueError(f"Unsupported call '{ast.unparse(node)}' in {self._diag_context}")
 
         raise ValueError(f"Unsupported expression '{ast.unparse(node)}' in {self._diag_context}")
@@ -1601,7 +1618,7 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
         return "\n".join(lines)
 
     def compile(self) -> ActorModel:
-        # 1. Static inlining of @seq_helper calls + compile-time constant `if` pruning
+        # 1. Static inlining of @seq_task calls + compile-time constant `if` pruning
         inliner = _HelperInliner(
             bus_param=self._bus_param,
             rng_param=self._rng_param,
@@ -1613,6 +1630,8 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
             max_visited_callsites=self.max_visited_callsites,
         )
         flat_stmts = inliner.inline_stmts(self.func_ast.body, cur_env=self.env, depth=0)
+        for ek, ev in inliner.extra_env.items():
+            self.env.setdefault(ek, ev)
         flat_stmts = _prune_const_ifs_fixedpoint(flat_stmts, self.const_env) or [
             ast.copy_location(ast.Pass(), self.func_ast)
         ]

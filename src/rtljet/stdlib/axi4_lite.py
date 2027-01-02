@@ -23,7 +23,7 @@ from rtljet.verify.actor import (
     check_eq,
 )
 from rtljet.verify.kernel import DEFAULT_GPU_MAX_ARRAY_LEN, Array, State, u1, u8, u32, u64
-from rtljet.verify.sequencer import await_until, seq_helper, tick
+from rtljet.verify.sequencer import await_until, seq_task, tick
 
 _AXIL_PORTS = (
     "awvalid",
@@ -90,11 +90,11 @@ def axi4_lite_master_ports(
 
 
 # =============================================================================
-# 32-bit AXI4-Lite Master @seq_helper Coroutines (Deadlock-Free Dual-Channel)
+# 32-bit AXI4-Lite Master @seq_task Coroutines (Deadlock-Free Dual-Channel)
 # =============================================================================
 
 
-@seq_helper
+@seq_task
 async def axil_write_skewed(bus, addr: u32, data: u32, strb: u8, skew: u32) -> None:
     """Deadlock-free 32-bit AXI4-Lite write (`skew=0` simultaneous, `1` AW-leads-W by 1 cyc, `2` W-leads-AW by 1 cyc)."""
     aw_done: u1 = u1(0)
@@ -144,13 +144,13 @@ async def axil_write_skewed(bus, addr: u32, data: u32, strb: u8, skew: u32) -> N
     bus.bready = u1(0)
 
 
-@seq_helper
+@seq_task
 async def axil_write(bus, addr: u32, data: u32, strb: u8) -> None:
     """Simultaneous 32-bit AXI4-Lite write with independent AW/W handshake tracking."""
     await axil_write_skewed(bus, addr, data, strb, u32(0))
 
 
-@seq_helper
+@seq_task
 async def axil_read(bus, addr: u32) -> u32:
     """32-bit AXI4-Lite read checking `rresp == OKAY (0)`."""
     bus.araddr = addr
@@ -167,11 +167,11 @@ async def axil_read(bus, addr: u32) -> u32:
 
 
 # =============================================================================
-# 64-bit Full-Width AXI4-Lite Master @seq_helper Coroutines
+# 64-bit Full-Width AXI4-Lite Master @seq_task Coroutines
 # =============================================================================
 
 
-@seq_helper
+@seq_task
 async def axil_write64_skewed(bus, addr: u64, data: u64, strb: u8, skew: u32) -> None:
     """Deadlock-free 64-bit full-width AXI4-Lite write."""
     aw_done: u1 = u1(0)
@@ -221,13 +221,13 @@ async def axil_write64_skewed(bus, addr: u64, data: u64, strb: u8, skew: u32) ->
     bus.bready = u1(0)
 
 
-@seq_helper
+@seq_task
 async def axil_write64(bus, addr: u64, data: u64, strb: u8) -> None:
     """Simultaneous 64-bit full-width AXI4-Lite write."""
     await axil_write64_skewed(bus, addr, data, strb, u32(0))
 
 
-@seq_helper
+@seq_task
 async def axil_read64(bus, addr: u64) -> u64:
     """64-bit full-width AXI4-Lite read checking `rresp == OKAY (0)`."""
     bus.araddr = addr

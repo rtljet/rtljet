@@ -9,6 +9,7 @@ Note on integer semantics:
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import re
 import textwrap
@@ -57,6 +58,9 @@ __all__ = [
     "StateLayout",
     "i8",
     "i16",
+    "CombRef",
+    "KernelRef",
+    "comb",
     "i32",
     "i64",
     "ref_model",
@@ -72,9 +76,96 @@ __all__ = [
     "_layout_state",
     "_resolve_scalar",
     "_resolve_type_expr",
+    "emit_comb_call",
+    "resolve_comb_ref",
 ]
 
 _OUT_PARAM_RE = re.compile(r"^out_\d+$")
+_MAX_COMB_DEPTH = 16
+
+
+@dataclass(frozen=True)
+class CombRef:
+    """Compiled pure combinational Python `@comb` helper function (0-cycle, stateless)."""
+
+    name: str
+    symbol: str
+    param_names: tuple[str, ...]
+    param_types: tuple[ScalarType, ...]
+    return_type: ScalarType
+    llvm_def: str
+    deps: tuple[CombRef, ...]
+    depth: int
+    py_func: Callable[..., Any]
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError(
+            f"@comb '{self.name}' is a compiled RTLJet combinational function; "
+            "call it inside @ref_model, @bfm, @sequencer, @seq_task, or another @comb."
+        )
+
+
+def resolve_comb_ref(func_node: ast.expr, env: Mapping[str, Any]) -> CombRef | None:
+    """Resolve an AST call target (`fn` or `mod.fn`) to a compiled `CombRef`, if present."""
+    if isinstance(func_node, ast.Name):
+        obj = env.get(func_node.id)
+        return obj if isinstance(obj, CombRef) else None
+    if isinstance(func_node, ast.Attribute):
+        chain: list[str] = []
+        cur: ast.expr = func_node
+        while isinstance(cur, ast.Attribute):
+            chain.append(cur.attr)
+            cur = cur.value
+        if not isinstance(cur, ast.Name):
+            return None
+        obj = env.get(cur.id)
+        for attr in reversed(chain):
+            if obj is None:
+                return None
+            obj = getattr(obj, attr, None)
+        return obj if isinstance(obj, CombRef) else None
+    return None
+
+
+def emit_comb_call(
+    emitter: Any,
+    comb_ref: CombRef,
+    call_node: ast.Call,
+    used_combs: dict[str, CombRef],
+) -> _Val:
+    """Type-check arguments, register transitive deps, and emit an LLVM call to a `@comb` helper."""
+    if call_node.keywords:
+        raise ValueError(
+            f"@comb '{comb_ref.name}' does not support keyword arguments in {emitter._diag_context}"
+        )
+    if len(call_node.args) != len(comb_ref.param_types):
+        raise ValueError(
+            f"@comb '{comb_ref.name}' expects {len(comb_ref.param_types)} argument(s), "
+            f"got {len(call_node.args)} in {emitter._diag_context}"
+        )
+    ir_args: list[str] = []
+    for idx, (arg_node, exp_ty) in enumerate(zip(call_node.args, comb_ref.param_types)):
+        raw_val = emitter._compile_expr(arg_node)
+        if raw_val.const_int is None and raw_val.dtype.signed != exp_ty.signed and raw_val.dtype != u1 and exp_ty != u1:
+            raise ValueError(
+                f"RTLJ_TYPE_MIXED_SIGN: argument {idx} ('{comb_ref.param_names[idx]}') to @comb '{comb_ref.name}' "
+                f"has type {raw_val.dtype}, expected {exp_ty} in {emitter._diag_context}; cast explicitly."
+            )
+        if raw_val.const_int is None and raw_val.dtype.width > exp_ty.width:
+            raise ValueError(
+                f"Implicit narrowing of argument {idx} ('{comb_ref.param_names[idx]}') from {raw_val.dtype} "
+                f"to {exp_ty} calling @comb '{comb_ref.name}' in {emitter._diag_context}; cast with {exp_ty}(...)."
+            )
+        coerced = emitter._coerce(raw_val, exp_ty)
+        ir_args.append(f"{exp_ty.llvm_type} {coerced.ssa}")
+
+    for dep in comb_ref.deps:
+        used_combs.setdefault(dep.symbol, dep)
+    used_combs.setdefault(comb_ref.symbol, comb_ref)
+
+    res_reg = emitter._next_ssa("comb")
+    emitter._emit(f"{res_reg} = call {comb_ref.return_type.llvm_type} @{comb_ref.symbol}({', '.join(ir_args)})")
+    return _Val(ssa=res_reg, dtype=comb_ref.return_type)
 
 
 class _KernelCompiler(_ScalarIrBuilderMixin):
@@ -84,13 +175,18 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
         func_ast: ast.FunctionDef,
         env: Mapping[str, Any],
         const_env: Mapping[str, int],
+        *,
+        is_comb: bool = False,
+        comb_symbol: str | None = None,
     ) -> None:
         self.fn = fn
         self.func_ast = func_ast
         self.env = env
         self.const_env = const_env
         self.entry = fn.__name__
-        self._diag_context = f"@ref_model '{self.entry}'"
+        self.is_comb = is_comb
+        self.comb_symbol = comb_symbol
+        self._diag_context = f"@comb '{self.entry}'" if is_comb else f"@ref_model '{self.entry}'"
 
         self._ssa_idx = 0
         self._lbl_idx = 0
@@ -100,6 +196,8 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
         self._init_locals: set[str] = set()
         self._terminated = False
         self._loop_stack: list[tuple[str, str]] = []
+        self._used_combs: dict[str, CombRef] = {}
+        self._max_called_comb_depth = 0
 
         self.state_param: str | None = None
         self.state_layout: StateLayout | None = None
@@ -238,9 +336,19 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _BUILTIN_SCALARS:
                 return self._emit_scalar_cast(node.func.id, node)
+            if self.is_comb and isinstance(node.func, ast.Name) and node.func.id == self.entry:
+                raise ValueError(f"Recursion is forbidden in @comb '{self.entry}'")
+            comb_ref = resolve_comb_ref(node.func, self.env)
+            if comb_ref is not None:
+                if self.is_comb and comb_ref.depth + 1 > _MAX_COMB_DEPTH:
+                    raise ValueError(
+                        f"@comb '{self.entry}' exceeds maximum nesting depth ({_MAX_COMB_DEPTH})"
+                    )
+                self._max_called_comb_depth = max(self._max_called_comb_depth, comb_ref.depth + 1)
+                return emit_comb_call(self, comb_ref, node, self._used_combs)
             raise ValueError(
-                f"Arbitrary function call '{ast.unparse(node)}' is forbidden in @ref_model; "
-                "only fixed-width casts u1/u8/u16/u32/u64/i8/i16/i32/i64/bool are allowed"
+                f"Arbitrary function call '{ast.unparse(node)}' is forbidden in {self._diag_context}; "
+                "only fixed-width casts u1..u64/i8..i64/bool and @comb helpers are allowed"
             )
 
         raise ValueError(f"Unsupported expression '{ast.unparse(node)}' ({type(node).__name__}) in @ref_model")
@@ -506,22 +614,29 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
             self.return_types = (ret_resolved,)
             self.is_multi_out = False
         elif isinstance(ret_resolved, tuple):
+            if self.is_comb:
+                raise ValueError(f"@comb '{self.entry}' must return a single fixed-width scalar type, not a tuple")
             self.return_types = ret_resolved
             self.is_multi_out = len(ret_resolved) > 1
             if not self.is_multi_out:
                 self.return_types = (ret_resolved[0],)
         else:
-            raise ValueError(f"Unsupported return type {ret_resolved!r} in @ref_model '{self.entry}'")
+            raise ValueError(f"Unsupported return type {ret_resolved!r} in {self._diag_context}")
 
         for idx, arg in enumerate(args.args):
             if arg.arg not in sig_ann:
-                raise ValueError(f"@ref_model '{self.entry}' parameter '{arg.arg}' requires a type annotation")
+                raise ValueError(f"{self._diag_context} parameter '{arg.arg}' requires a type annotation")
             if self.is_multi_out and _OUT_PARAM_RE.match(arg.arg):
                 raise ValueError(
                     f"Parameter '{arg.arg}' in multi-output @ref_model '{self.entry}' collides with reserved output name"
                 )
             resolved = _resolve_type_expr(sig_ann[arg.arg], self.env)
             if isinstance(resolved, type) and issubclass(resolved, State):
+                if self.is_comb:
+                    raise ValueError(
+                        f"@comb '{self.entry}' must be stateless (cannot accept State parameter '{arg.arg}'); "
+                        "use @ref_model or @bfm for stateful logic"
+                    )
                 if idx != 0:
                     raise ValueError(f"State parameter '{arg.arg}' must be the first parameter of @ref_model")
                 self.state_param = arg.arg
@@ -529,7 +644,7 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
             elif isinstance(resolved, ScalarType):
                 self.input_params.append((arg.arg, resolved))
             else:
-                raise ValueError(f"Unsupported parameter type {resolved!r} for '{arg.arg}' in @ref_model")
+                raise ValueError(f"Unsupported parameter type {resolved!r} for '{arg.arg}' in {self._diag_context}")
 
         # Store input params into entry allocas so they can be read/reassigned cleanly
         for pname, pty in self.input_params:
@@ -598,7 +713,16 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
         else:
             ret_ir = self.return_types[0].llvm_type
 
-        ir_lines.append(f"define {ret_ir} @{self.entry}({', '.join(sig_params)}) {{")
+        if not self.is_comb and self._used_combs:
+            for c_ref in self._used_combs.values():
+                ir_lines.append(c_ref.llvm_def)
+                ir_lines.append("")
+
+        if self.is_comb:
+            sym = self.comb_symbol or f"__rtljet_comb_{self.entry}"
+            ir_lines.append(f"define internal {ret_ir} @{sym}({', '.join(sig_params)}) alwaysinline {{")
+        else:
+            ir_lines.append(f"define {ret_ir} @{self.entry}({', '.join(sig_params)}) {{")
         ir_lines.append(".entry:")
         ir_lines.extend(self._allocas)
         ir_lines.extend(self._body)
@@ -671,6 +795,62 @@ class KernelRef:
         )
 
 
+def _collect_kernel_env(fn: Callable[..., Any]) -> tuple[dict[str, Any], dict[str, int]]:
+    env: dict[str, Any] = {}
+    env.update(_BUILTIN_SCALARS)
+    env.update(fn.__globals__)
+    if fn.__closure__:
+        for free_name, cell in zip(fn.__code__.co_freevars, fn.__closure__):
+            try:
+                env[free_name] = cell.cell_contents
+            except ValueError:
+                pass
+    frame = inspect.currentframe()
+    # Walk up past `_collect_kernel_env` and its decorator caller (`ref_model` / `comb`)
+    if frame is not None and frame.f_back is not None and frame.f_back.f_back is not None:
+        env.update(frame.f_back.f_back.f_locals)
+    const_env = {k: v for k, v in env.items() if isinstance(v, int) and not isinstance(v, bool)}
+    return env, const_env
+
+
+def comb(fn: Callable[..., Any]) -> CombRef:
+    """Compile a pure stateless Python function into a reusable 0-cycle `@comb` helper.
+
+    Callable inside `@ref_model`, `@bfm` (`drive` and `step`), `@sequencer`, `@seq_task`,
+    and other `@comb` helpers (inlined directly into GPU and Verilator CPU code).
+    """
+    if inspect.iscoroutinefunction(fn):
+        raise TypeError("@comb cannot decorate an 'async def' function; use @seq_task for multi-cycle async tasks")
+    if not inspect.isfunction(fn):
+        raise TypeError("@comb can only decorate a Python function")
+
+    src = textwrap.dedent(inspect.getsource(fn))
+    mod = ast.parse(src)
+    func_nodes = [n for n in mod.body if isinstance(n, ast.FunctionDef)]
+    if len(func_nodes) != 1:
+        raise ValueError(f"@comb could not locate single function definition for '{fn.__name__}'")
+    func_ast = func_nodes[0]
+
+    env, const_env = _collect_kernel_env(fn)
+    digest = hashlib.sha256(f"{fn.__module__}.{fn.__qualname__}:{src}".encode("utf-8")).hexdigest()[:12]
+    safe_name = re.sub(r"[^A-Za-z0-9_]", "_", fn.__name__)
+    symbol = f"__rtljet_comb_{safe_name}_{digest}"
+
+    compiler = _KernelCompiler(fn, func_ast, env, const_env, is_comb=True, comb_symbol=symbol)
+    llvm_def, _reset, _sbytes, input_names, return_types = compiler.compile()
+    return CombRef(
+        name=fn.__name__,
+        symbol=symbol,
+        param_names=input_names,
+        param_types=tuple(ty for _, ty in compiler.input_params),
+        return_type=return_types[0],
+        llvm_def=llvm_def,
+        deps=tuple(compiler._used_combs.values()),
+        depth=compiler._max_called_comb_depth,
+        py_func=fn,
+    )
+
+
 def ref_model(fn: Callable[..., Any]) -> KernelRef:
     """Compile a restricted typed Python function into a bare-metal NVPTX64 LLVM IR KernelRef."""
     if not inspect.isfunction(fn):
@@ -683,24 +863,7 @@ def ref_model(fn: Callable[..., Any]) -> KernelRef:
         raise ValueError(f"@ref_model could not locate single function definition for '{fn.__name__}'")
     func_ast = func_nodes[0]
 
-    # Collect type & read-only integer constant environment from globals, closure, and defining frame
-    env: dict[str, Any] = {}
-    env.update(_BUILTIN_SCALARS)
-    env.update(fn.__globals__)
-    if fn.__closure__:
-        for free_name, cell in zip(fn.__code__.co_freevars, fn.__closure__):
-            try:
-                env[free_name] = cell.cell_contents
-            except ValueError:
-                pass
-    frame = inspect.currentframe()
-    if frame is not None and frame.f_back is not None:
-        env.update(frame.f_back.f_locals)
-
-    const_env: dict[str, int] = {}
-    for k, v in env.items():
-        if isinstance(v, int) and not isinstance(v, bool):
-            const_env[k] = v
+    env, const_env = _collect_kernel_env(fn)
 
     compiler = _KernelCompiler(fn=fn, func_ast=func_ast, env=env, const_env=const_env)
     llvm_ir, reset_entry, state_bytes, input_names, return_types = compiler.compile()

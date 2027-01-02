@@ -1,4 +1,4 @@
-"""Phase 2 tests: @seq_helper static inlining, @sequencer stackless FSM, multi-actor composition & stop_on_all_done."""
+"""Phase 2 tests: @seq_task static inlining, @sequencer stackless FSM, multi-actor composition & stop_on_all_done."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from rtljet.verify import (
     bfm,
     check,
     check_eq,
-    seq_helper,
+    seq_task,
     sequencer,
     tick,
     u1,
@@ -47,7 +47,7 @@ def _opt_verify(ir_text: str) -> None:
 # =============================================================================
 
 
-@seq_helper
+@seq_task
 async def _apb_write(bus, addr: u32, data: u32) -> None:
     bus.psel = u1(1)
     bus.penable = u1(0)
@@ -62,7 +62,7 @@ async def _apb_write(bus, addr: u32, data: u32) -> None:
     await tick(1)
 
 
-@seq_helper
+@seq_task
 async def _apb_read(bus, addr: u32) -> u32:
     bus.psel = u1(1)
     bus.penable = u1(0)
@@ -117,7 +117,7 @@ def test_p2_1_2_sequencer_ir_verify_and_wait_poll_liveness() -> None:
 
 def test_p2_1_2_negative_diagnostics() -> None:
     # 1. Recursion (even inside dead branch) -> RTLJ_SEQ_RECURSION
-    @seq_helper
+    @seq_task
     async def _rec_helper(bus) -> None:
         if 0 == 1:
             await _rec_helper(bus)
@@ -163,11 +163,11 @@ def test_p2_1_2_negative_diagnostics() -> None:
                 await tick(1)
 
     # 7. Inline depth budget -> RTLJ_SEQ_INLINE_DEPTH
-    @seq_helper
+    @seq_task
     async def _h_leaf(bus) -> None:
         await tick(1)
 
-    @seq_helper
+    @seq_task
     async def _h_mid(bus) -> None:
         await _h_leaf(bus)
 
@@ -327,8 +327,8 @@ def test_p2_stage3_regression_fixes() -> None:
     assert "@llvm.memcpy.p0.p0.i32" in st_ir
     _opt_verify(st_ir)
 
-    # 4. Reusable @seq_helper with check() can be inlined twice without duplicate check site collision
-    @seq_helper
+    # 4. Reusable @seq_task with check() can be inlined twice without duplicate check site collision
+    @seq_task
     async def _chk_helper(bus) -> None:
         await tick(1)
         check(bus.q == 0, "ok")

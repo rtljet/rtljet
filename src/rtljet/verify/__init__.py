@@ -38,9 +38,11 @@ from rtljet.verify.ir import (
 from rtljet.verify.kernel import (
     Array,
     ArrayType,
+    CombRef,
     KernelRef,
     ScalarType,
     State,
+    comb,
     i8,
     i16,
     i32,
@@ -52,7 +54,7 @@ from rtljet.verify.kernel import (
     u32,
     u64,
 )
-from rtljet.verify.sequencer import SeqHelperRef, await_until, seq_helper, sequencer, tick
+from rtljet.verify.sequencer import SeqHelperRef, await_until, seq_task, sequencer, tick
 
 __all__ = [
     "ActorFaultDesc",
@@ -64,6 +66,7 @@ __all__ = [
     "Bench",
     "BenchFailRecord",
     "BenchResult",
+    "CombRef",
     "CompiledBench",
     "CoverHandle",
     "CoverageWitness",
@@ -87,6 +90,7 @@ __all__ = [
     "bfm",
     "check",
     "check_eq",
+    "comb",
     "debug_log",
     "i16",
     "i32",
@@ -94,7 +98,7 @@ __all__ = [
     "i8",
     "record_metric",
     "ref_model",
-    "seq_helper",
+    "seq_task",
     "sequencer",
     "tick",
     "u1",

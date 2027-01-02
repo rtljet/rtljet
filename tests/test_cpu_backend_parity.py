@@ -28,7 +28,7 @@ from rtljet.verify import (
     check_eq,
     debug_log,
     i32,
-    seq_helper,
+    seq_task,
     sequencer,
     tick,
     u1,
@@ -225,7 +225,7 @@ def test_gpu_vs_cpu_full_parity(tmp_path: Path) -> None:
             st.last_d = u8(rng.bits(8))
             st.has_prev = u1(1)
 
-    @seq_helper
+    @seq_task
     async def drive_pulse(bus, rng, n_ticks: u32) -> None:
         bus.en = u1(1)
         bus.d = u8(rng.bits(8))

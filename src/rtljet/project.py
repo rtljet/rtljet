@@ -1531,7 +1531,7 @@ from rtljet.verify import (
     await_until,
     bfm,
     check_eq,
-    seq_helper,
+    seq_task,
     sequencer,
     tick,
     u1,
@@ -1608,7 +1608,7 @@ class SramSlaveBfm:
         st.ready = u1(1) if rng.bits(3) >= u32(3) else u1(0)
 
 
-@seq_helper
+@seq_task
 async def apb_write(bus, addr: u8, data: u32) -> None:
     bus.psel = u1(1)
     bus.penable = u1(0)
@@ -1623,7 +1623,7 @@ async def apb_write(bus, addr: u8, data: u32) -> None:
     await tick(1)
 
 
-@seq_helper
+@seq_task
 async def apb_read(bus, addr: u8) -> u32:
     bus.psel = u1(1)
     bus.penable = u1(0)
@@ -1639,7 +1639,7 @@ async def apb_read(bus, addr: u8) -> u32:
     return val
 
 
-@seq_helper
+@seq_task
 async def dma_start_transfer(bus, src: u32, dst: u32, xfer_len: u32) -> None:
     await apb_write(bus, u8(0x00), src)
     await apb_write(bus, u8(0x04), dst)

@@ -1,6 +1,6 @@
 """RTLJet Standard Verification Library (`rtljet.stdlib`).
 
-Provides GPU/CPU 0-Diff standard protocol BFMs, `@seq_helper` master coroutines,
+Provides GPU/CPU 0-Diff standard protocol BFMs, `@seq_task` master coroutines,
 canonical port-mapping builders, and anti-vacuity protocol check attachements for:
 - `sram`: Synchronous SRAM slave responder (1..4 cycle read pipeline, optional byte strobes)
 - `scoreboard`: Passive (`drive_ports={}`) circular-buffer FIFO scoreboard & valid/ready checks
