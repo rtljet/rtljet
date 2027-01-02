@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from rtljet.compiler.prng import bs_input_triple
-from rtljet.frontend.netlist import Netlist
+from rtljet.frontend.netlist import Netlist, parse_param_int
 from rtljet.verify.expr import BinaryOp, Expr, IntLit, PortRef, UnaryOp, collect_ports
 from rtljet.verify.ir import VerificationIR
 
@@ -484,13 +484,15 @@ class BitslicedVerifyAdapter:
         def _record_bs_cov_witness(hit_mask: str, bidx: int) -> None:
             wu = next_ssa("bcwu")
             wa = next_ssa("bcwa")
+            wa2 = next_ssa("bcwa2")
             wc = next_ssa("bcwc")
             wl = next_ssa("bcwl")
             wcn = next_ssa("bcwcn")
             wln = next_ssa("bcwln")
             lines.append(f"  {wu} = icmp eq i32 %bv_wcyc_{bidx}, -1")
             lines.append(f"  {wa} = icmp ne i32 {hit_mask}, 0")
-            lines.append(f"  {wc} = and i1 {wu}, {wa}")
+            lines.append(f"  {wa2} = and i1 {wa}, %is_active")
+            lines.append(f"  {wc} = and i1 {wu}, {wa2}")
             lines.append(f"  {wl} = call i32 @llvm.cttz.i32(i32 {hit_mask}, i1 false)")
             lines.append(f"  {wcn} = select i1 {wc}, i32 {active_cyc}, i32 %bv_wcyc_{bidx}")
             lines.append(f"  {wln} = select i1 {wc}, i32 {wl}, i32 %bv_wlane_{bidx}")
@@ -549,11 +551,20 @@ class BitslicedVerifyAdapter:
 
         for _, pcell in self._rtl_prints:
             ev = get_bit(pcell.connections.get("EN", ["1"])[0])
+            trg_en = parse_param_int(pcell.parameters.get("TRG_ENABLE", 0))
+            is_init_only_print = bool(trg_en and len(pcell.connections.get("TRG", [])) == 0)
             g1 = next_ssa("brpg1")
             hm = next_ssa("brphm")
             pop = next_ssa("brppop")
             nxt = next_ssa("brpnxt")
-            lines.append(f"  {g1} = and i32 {ev}, {act_m2}")
+            if is_init_only_print:
+                is_c0 = next_ssa("brpc0")
+                c0_m = next_ssa("brpc0m")
+                lines.append(f"  {is_c0} = icmp eq i32 %cyc, 0")
+                lines.append(f"  {c0_m} = sext i1 {is_c0} to i32")
+                lines.append(f"  {g1} = and i32 {ev}, {c0_m}")
+            else:
+                lines.append(f"  {g1} = and i32 {ev}, {act_m2}")
             lines.append(f"  {hm} = and i32 {g1}, {asrt_lane_mask}")
             lines.append(f"  {pop} = call i32 @llvm.ctpop.i32(i32 {hm})")
             lines.append(f"  {nxt} = add i32 %bv_cov_{flat_idx}, {pop}")

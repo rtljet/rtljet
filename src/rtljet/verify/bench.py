@@ -597,6 +597,8 @@ class CompiledBench:
     rtl_print_names: tuple[str, ...] = ()
     max_total_actor_bytes: int = DEFAULT_GPU_MAX_TOTAL_ACTOR_BYTES
     gmem_mem_bytes_per_inst: int = 0
+    mem_init_bytes: int = 0
+    mem_init_blob: bytes = b""
     # CPU-specific fields (None when backend == "gpu")
     cpu_exe_path: Path | None = None
     cpu_artifact: Any = None
@@ -1544,7 +1546,15 @@ class Bench:
         )
 
         ptx_bytes = staging_ptx.read_bytes()
-        artifact_hash = hashlib.sha256(ptx_bytes).hexdigest()[:16]
+        mem_init_sha256 = (
+            hashlib.sha256(emit.mem_init_blob).hexdigest() if emit.mem_init_bytes > 0 else ""
+        )
+        if emit.mem_init_bytes > 0:
+            artifact_hash = hashlib.sha256(
+                ptx_bytes + b"|mem_init:" + mem_init_sha256.encode("ascii")
+            ).hexdigest()[:16]
+        else:
+            artifact_hash = hashlib.sha256(ptx_bytes).hexdigest()[:16]
         ll_path = out_root / f"{self.top}.bench.{chosen_mode}.{artifact_hash}.ll"
         opt_ll_path = out_root / f"{self.top}.bench.{chosen_mode}.{artifact_hash}_O3.ll"
         ptx_path = out_root / f"{self.top}.bench.{chosen_mode}.{resolved_arch}.{artifact_hash}.ptx"
@@ -1560,6 +1570,14 @@ class Bench:
         if vir.random_init:
             unreset_manifest, _ = netlist.unreset_dff_plan()
         plugin_fps = tuple((p.name, p.fingerprint()) for p in active_plugins)
+        mem_init_path: Path | None = None
+        if emit.mem_init_bytes > 0:
+            mem_init_path = out_root / f"{self.top}.bench.{mem_init_sha256[:16]}.mem_init.bin"
+            if not mem_init_path.exists():
+                mi_stage = out_root / f".{self.top}.bench.{mem_init_sha256[:16]}.{nonce}.mem_init.bin"
+                mi_stage.write_bytes(emit.mem_init_blob)
+                mi_stage.replace(mem_init_path)
+
         manifest_payload = {
             "module": self.top,
             "mode": chosen_mode,
@@ -1575,6 +1593,9 @@ class Bench:
             "shmem_bytes": emit.shmem_bytes,
             "gmem_mem_bytes_per_inst": emit.gmem_mem_bytes_per_inst,
             "mem_placements": list(emit.mem_placements),
+            "mem_init_bytes": emit.mem_init_bytes,
+            "mem_init_file": str(mem_init_path) if mem_init_path is not None else None,
+            "mem_init_sha256": mem_init_sha256,
             "clock_port": emit.clock_port,
             "clock_aliases": dict(emit.clock_aliases),
             "reset_port": emit.reset_port,
@@ -1681,6 +1702,8 @@ class Bench:
             rtl_print_names=tuple(name for name, _ in rtl_prints_c),
             max_total_actor_bytes=self._max_total_actor_bytes,
             gmem_mem_bytes_per_inst=emit.gmem_mem_bytes_per_inst,
+            mem_init_bytes=emit.mem_init_bytes,
+            mem_init_blob=emit.mem_init_blob,
         )
 
     @staticmethod
@@ -2170,6 +2193,12 @@ def _execute_compiled_gpu_on_ctx(
                 d_gmem = ctx.alloc_bytes(wave_gmem_bytes)
                 owned_bufs.append(d_gmem)
 
+        d_mem_init = ctypes.c_uint64(0)
+        if cb.mem_init_bytes > 0:
+            d_mem_init = ctx.alloc_bytes(cb.mem_init_bytes)
+            owned_bufs.append(d_mem_init)
+            ctx.htod_bytes(d_mem_init, cb.mem_init_blob)
+
         def _launch_bench_wave(inst_offset: int, wave_n: int) -> tuple[float, int]:
             w_grid = _grid_x_for_cb(cb, wave_n)
             w_fail_u32 = (w_grid * fail_u32) if cb.fail_buf_layout == "per_block" else fail_u32
@@ -2204,6 +2233,9 @@ def _execute_compiled_gpu_on_ctx(
             if cb.gmem_mem_bytes_per_inst > 0:
                 wa11 = ctypes.c_uint64(d_gmem.value)
                 w_arg_list.append(ctypes.addressof(wa11))
+            if cb.mem_init_bytes > 0:
+                wa12 = ctypes.c_uint64(d_mem_init.value)
+                w_arg_list.append(ctypes.addressof(wa12))
             w_ms = ctx.launch_and_time(fn, w_grid, resolved_bs, tuple(w_arg_list))
             return w_ms, w_grid
 

@@ -18,6 +18,7 @@ from rtljet.compiler.capabilities import validate_backend_features
 from rtljet.compiler.prng import PHILOX_CPP_HELPER, SIG_MIX_CPP_HELPER
 from rtljet.frontend.filelist import (
     compute_logical_dep_name,
+    discover_readmem_deps,
     extract_verilator_prebuild_deps,
     validate_cpp_identifier,
     validate_top_identifier,
@@ -25,8 +26,10 @@ from rtljet.frontend.filelist import (
 from rtljet.repro.verilator import (
     _build_cached_verilator_binary,
     all_clock_ports_from_manifest,
+    all_reset_ports_from_manifest,
     emit_random_init_verilator_lines,
     emit_verilator_obs_sig_lines,
+    emit_verilator_reset_prime_lines,
     normalize_clock_aliases,
     normalize_reset_aliases,
     resolve_injectable_unreset_dffs,
@@ -835,6 +838,27 @@ def verify_manifest_source_hashes(
             raise ValueError(
                 f"{label} pre-build dependency resolution failed during provenance verification: {exc}"
             ) from exc
+        rec_params_raw = recipe.get("params") if isinstance(recipe, Mapping) else None
+        rec_params_map = (
+            {str(k): str(v) for k, v in rec_params_raw.items()}
+            if isinstance(rec_params_raw, Mapping)
+            else {}
+        )
+        live_dep_paths = [dep_p for dep_p, _ in live_deps]
+        live_readmem = discover_readmem_deps(
+            live_dep_paths,
+            params=rec_params_map,
+            defines=pre_defs,
+            search_dirs=eff_incs,
+            cwd=Path.cwd(),
+            strict=True,
+            top=str(manifest.get("module") or "") or None,
+        )
+        seen_live = {dep_p.resolve() for dep_p, _ in live_deps}
+        for rm_p in live_readmem:
+            if rm_p.resolve() not in seen_live and rm_p.is_file():
+                seen_live.add(rm_p.resolve())
+                live_deps.append((rm_p.resolve(), hashlib.sha256(rm_p.read_bytes()).hexdigest()))
         actual_logical = sorted(
             (compute_logical_dep_name(dep_p, effective_sources, eff_incs, lib_dirs=eff_libs), dep_sha)
             for dep_p, dep_sha in live_deps
@@ -899,7 +923,31 @@ def export_gpu_tape(
     if not kernel_path.is_file():
         raise FileNotFoundError(f"Compiled GPU artifact not found: {kernel_path}")
 
-    actual_hash = hashlib.sha256(kernel_path.read_bytes()).hexdigest()[:16]
+    ptx_bytes = kernel_path.read_bytes()
+    mem_init_bytes = int(manifest.get("mem_init_bytes", 0))
+    raw_mem_init_file = manifest.get("mem_init_file")
+    mem_init_sha256 = str(manifest.get("mem_init_sha256", "") or "")
+    if mem_init_bytes > 0:
+        init_p_chk = Path(raw_mem_init_file) if raw_mem_init_file else None
+        if init_p_chk is None or not init_p_chk.is_file():
+            raise FileNotFoundError(
+                f"Manifest references missing $mem_v2 init template file: {raw_mem_init_file}"
+            )
+        init_blob_chk = init_p_chk.read_bytes()
+        if len(init_blob_chk) != mem_init_bytes:
+            raise ValueError(
+                f"$mem_v2 init template size mismatch: expected {mem_init_bytes} B, got {len(init_blob_chk)} B"
+            )
+        actual_init_sha = hashlib.sha256(init_blob_chk).hexdigest()
+        if mem_init_sha256 and actual_init_sha != mem_init_sha256:
+            raise ValueError(
+                f"$mem_v2 init template SHA-256 mismatch: expected {mem_init_sha256}, got {actual_init_sha}"
+            )
+        actual_hash = hashlib.sha256(
+            ptx_bytes + b"|mem_init:" + actual_init_sha.encode("ascii")
+        ).hexdigest()[:16]
+    else:
+        actual_hash = hashlib.sha256(ptx_bytes).hexdigest()[:16]
     manifest_hash = manifest.get("artifact_hash")
     if not manifest_hash or actual_hash != manifest_hash:
         raise RuntimeError(
@@ -1003,6 +1051,7 @@ def export_gpu_tape(
             d_thresh = ctypes.c_uint64(0)
             d_metrics = ctypes.c_uint64(0)
             d_gmem = ctypes.c_uint64(0)
+            d_mem_init = ctypes.c_uint64(0)
             try:
                 d_sig = ctx.alloc_u32(d_sig_count)
                 d_fail = ctx.alloc_u32(fail_u32_count)
@@ -1077,6 +1126,27 @@ def export_gpu_tape(
                     ctx.zero_bytes(d_gmem, total_gmem_bytes)
                     a11 = ctypes.c_uint64(d_gmem.value)
                     arg_list.append(ctypes.addressof(a11))
+                if mem_init_bytes > 0:
+                    init_p = Path(raw_mem_init_file) if raw_mem_init_file else None
+                    if init_p is None or not init_p.is_file():
+                        raise FileNotFoundError(
+                            f"Manifest references missing $mem_v2 init template file: {raw_mem_init_file}"
+                        )
+                    init_blob = init_p.read_bytes()
+                    if len(init_blob) != mem_init_bytes:
+                        raise ValueError(
+                            f"$mem_v2 init template size mismatch: expected {mem_init_bytes} B, got {len(init_blob)} B"
+                        )
+                    if mem_init_sha256:
+                        actual_sha = hashlib.sha256(init_blob).hexdigest()
+                        if actual_sha != mem_init_sha256:
+                            raise ValueError(
+                                f"$mem_v2 init template SHA-256 mismatch: expected {mem_init_sha256}, got {actual_sha}"
+                            )
+                    d_mem_init = ctx.alloc_bytes(mem_init_bytes)
+                    ctx.htod_bytes(d_mem_init, init_blob)
+                    a12 = ctypes.c_uint64(d_mem_init.value)
+                    arg_list.append(ctypes.addressof(a12))
                 arg_ptrs = tuple(arg_list)
                 # Single workgroup launch!
                 ctx.launch_and_time(fn, 1, block_size, arg_ptrs)
@@ -1100,7 +1170,7 @@ def export_gpu_tape(
                     )
                     effective_active_cycles = None
             finally:
-                for buf in (d_gmem, d_metrics, d_thresh, d_tape, d_cov, d_fail, d_sig):
+                for buf in (d_mem_init, d_gmem, d_metrics, d_thresh, d_tape, d_cov, d_fail, d_sig):
                     if buf.value:
                         try:
                             ctx.free(buf)
@@ -1255,6 +1325,14 @@ def _generate_dumb_tape_verilator_cpp(
     for p in outputs:
         validate_cpp_identifier(str(p["name"]), kind="output port")
 
+    rst_port = manifest.get("reset_port")
+    rst_low = bool(manifest.get("reset_active_low", False))
+    all_rsts = [
+        validate_cpp_identifier(r, kind="reset port")
+        for r in all_reset_ports_from_manifest(rst_port, reset_aliases)
+    ]
+    rst_prime_lines = emit_verilator_reset_prime_lines(all_clks, all_rsts, rst_low, indent="  ")
+
     drive_lines, _ = emit_verilator_tape_drive_lines(
         header.port_schema, row_var="row", reset_aliases=reset_aliases
     )
@@ -1367,7 +1445,7 @@ int main(int argc, char** argv) {{
 {chr(10).join(rinit_lines)}
 {trace_decl}
 {trace_open}
-  uint32_t sig = {sig_init_expr};
+{rst_prime_lines}  uint32_t sig = {sig_init_expr};
   for (uint32_t cyc = 0; cyc < total_cycles; ++cyc) {{
     const uint32_t* row = body.empty() ? nullptr : &body[static_cast<size_t>(cyc) * wpc];
     bool is_active = (cyc >= reset_cycles) && ((cyc - reset_cycles) < eff_active_cycles);
@@ -1498,7 +1576,7 @@ int main(int argc, char** argv) {{
 {chr(10).join(rinit_lines)}
 {trace_decl}
 {trace_open}
-  uint32_t sig = {sig_init_expr};
+{rst_prime_lines}  uint32_t sig = {sig_init_expr};
   for (uint32_t cyc = 0; cyc < total_cycles; ++cyc) {{
     const uint32_t* row = body.empty() ? nullptr : &body[static_cast<size_t>(cyc) * wpc];
     bool is_active = (cyc >= reset_cycles) && ((cyc - reset_cycles) < eff_active_cycles);

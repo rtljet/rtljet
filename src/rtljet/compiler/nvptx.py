@@ -684,6 +684,16 @@ def compile_design(
     random_init: bool = False,
 ) -> CompileArtifacts:
     """Compile Verilog/SV sources (or filelists / pre-synthesized Yosys JSON) to NVPTX64 PTX/CUBIN."""
+    if isinstance(reset_cycles, bool) or not isinstance(reset_cycles, int) or not (0 <= reset_cycles <= 0x7FFFFFFF):
+        raise ValueError(
+            f"RTLJ_COMPILE_INVALID_ARG: reset_cycles must be an integer in [0, 2147483647], got {reset_cycles!r}"
+        )
+    if block_size is not None and (
+        isinstance(block_size, bool) or not isinstance(block_size, int) or not (1 <= block_size <= 1024)
+    ):
+        raise ValueError(
+            f"RTLJ_COMPILE_INVALID_ARG: block_size must be an integer in [1, 1024], got {block_size!r}"
+        )
     fl_spec = resolve_design_inputs(
         sources,
         filelists=filelists,
@@ -967,6 +977,15 @@ def compile_design(
                 "filelist_digest": fl_spec.resolved_digest if fl_spec.filelist_paths else "",
             }
 
+        mem_init_path: Path | None = None
+        stage_mem_init: Path | None = None
+        mem_init_sha256 = ""
+        if emit.mem_init_bytes > 0:
+            mem_init_sha256 = hashlib.sha256(emit.mem_init_blob).hexdigest()
+            mem_init_path = out_root / f"{resolved_top}.{chosen_mode}.mem_init.bin"
+            stage_mem_init = stage_dir / f"{resolved_top}.{chosen_mode}.mem_init.bin"
+            stage_mem_init.write_bytes(emit.mem_init_blob)
+
         stats_dict = {
             "module": resolved_top,
             "mode": emit.mode,
@@ -982,6 +1001,9 @@ def compile_design(
             "shmem_bytes": emit.shmem_bytes,
             "gmem_mem_bytes_per_inst": emit.gmem_mem_bytes_per_inst,
             "mem_placements": list(emit.mem_placements),
+            "mem_init_bytes": emit.mem_init_bytes,
+            "mem_init_file": str(mem_init_path) if mem_init_path is not None else None,
+            "mem_init_sha256": mem_init_sha256,
             "block_size": resolved_bs,
             "kway": kway_meta.get("kway", 1),
             "cut_words": kway_meta.get("cut_words", 0),
@@ -1043,6 +1065,8 @@ def compile_design(
         os.replace(stage_ptx, ptx_path)
         if stage_cubin is not None and cubin_path is not None:
             os.replace(stage_cubin, cubin_path)
+        if stage_mem_init is not None and mem_init_path is not None:
+            os.replace(stage_mem_init, mem_init_path)
         os.replace(stage_manifest, manifest_path)
 
         return CompileArtifacts(

@@ -21,6 +21,7 @@ from typing import Any, Mapping, Sequence
 
 from rtljet.frontend.filelist import (
     build_resolved_deps_records,
+    discover_readmem_deps,
     filter_rtl_deps,
     normalize_param_overrides,
     parse_makefile_deps,
@@ -1668,8 +1669,23 @@ def synthesize_design(
                 p for p in filtered_deps
                 if (p in res_source_set) or not any(p.is_relative_to(r) for r in yosys_lib_roots)
             ]
+        readmem_defs = (
+            (*validated_defines, "SYNTHESIS")
+            if synthesis_define and not any(d.split("=", 1)[0].strip() == "SYNTHESIS" for d in validated_defines)
+            else validated_defines
+        )
+        readmem_deps = discover_readmem_deps(
+            filtered_deps,
+            params=norm_params,
+            defines=readmem_defs,
+            search_dirs=res_incdirs,
+            cwd=Path.cwd(),
+            strict=True,
+            top=top,
+        )
+        all_resolved_deps = sorted(set(filtered_deps) | set(readmem_deps))
         resolved_dep_records = tuple(
-            build_resolved_deps_records(filtered_deps, res_sources, res_incdirs, lib_dirs=res_libdirs)
+            build_resolved_deps_records(all_resolved_deps, res_sources, res_incdirs, lib_dirs=res_libdirs)
         )
 
         # Recover top-level port signedness on slang path BEFORE computing digest & atomic publish

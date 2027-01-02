@@ -1067,6 +1067,7 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
         must_in: dict[int, set[str]] = {b.bid: (set() if b.bid == entry_bid else set(all_vars)) for b in self._blocks}
         must_out: dict[int, set[str]] = {b.bid: set(all_vars) for b in self._blocks}
 
+        loop_trips_by_hdr: dict[int, int] = {hdr_bid: trips for hdr_bid, _, trips, _ in self._loop_infos}
         changed = True
         while changed:
             changed = False
@@ -1083,9 +1084,17 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
                     in_sets: list[set[str]] = []
                     for p in preds[b.bid]:
                         p_out = must_out[p]
-                        if self._blocks[p].term[0] == "for_latch" and b.bid == self._blocks[p].term[3]:
+                        p_term = self._blocks[p].term
+                        if p_term[0] == "for_latch" and b.bid == p_term[3]:
                             loop_only_clears = self._blocks[p].loop_scoped_clears - pre_loop_defs
                             p_out = p_out - loop_only_clears
+                        elif p_term[0] == "for_hdr":
+                            # Loop variable is assigned on entry to the body (never before the bounds check).
+                            # On the exit edge, it is definitely assigned only if the loop runs >= 1 trip.
+                            loop_var = p_term[2]
+                            body_bid = p_term[5]
+                            if b.bid == body_bid or loop_trips_by_hdr.get(p, 0) > 0:
+                                p_out = p_out | {loop_var}
                         in_sets.append(p_out)
                     new_in = set.intersection(*in_sets) if in_sets else set()
 
@@ -1096,8 +1105,6 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
                 kind = b.term[0]
                 if kind == "for_init":
                     cur.add(b.term[1])
-                elif kind == "for_hdr":
-                    cur.add(b.term[2])
                 elif kind == "for_latch":
                     cur.add(b.term[1])
 
@@ -1243,10 +1250,9 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
             elif kind == "for_init":
                 b_def.add(b.term[1])
             elif kind == "for_hdr":
-                cnt_var, loop_var = b.term[1], b.term[2]
+                cnt_var = b.term[1]
                 if cnt_var not in b_def:
                     b_use.add(cnt_var)
-                b_def.add(loop_var)
             elif kind == "for_latch":
                 cnt_var = b.term[1]
                 if cnt_var not in b_def:
@@ -1264,8 +1270,13 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
             changed = False
             for b in reversed(self._blocks):
                 new_out: set[str] = set()
-                for s_id in b.succs:
-                    new_out |= live_in[s_id]
+                if b.term[0] == "for_hdr":
+                    loop_var, body_bid, exit_bid = b.term[2], b.term[5], b.term[6]
+                    new_out |= live_in[body_bid] - {loop_var}
+                    new_out |= live_in[exit_bid]
+                else:
+                    for s_id in b.succs:
+                        new_out |= live_in[s_id]
                 new_in = use_map[b.bid] | (new_out - def_map[b.bid])
                 if new_out != live_out[b.bid] or new_in != live_in[b.bid]:
                     live_out[b.bid] = new_out
@@ -1546,10 +1557,13 @@ class _SequencerCompiler(_ActorIrEmitterMixin):
                 pred = "slt" if step > 0 else "sgt"
                 cmp_v = self._next_ssa("fcmp")
                 self._emit(f"  {cmp_v} = icmp {pred} i64 {iv64}, {stop}")
+                bind_lbl = self._next_label("for_bind")
+                self._emit(f"  br i1 {cmp_v}, label %{bind_lbl}, label %.blk_{exit_bid}")
+                self._emit(f"{bind_lbl}:")
                 iv32 = self._next_ssa("fiv32")
                 self._emit(f"  {iv32} = trunc i64 {iv64} to i32")
                 self._store_var(loop_var, _Val(ssa=iv32, dtype=i32), check_narrowing=False)
-                self._emit(f"  br i1 {cmp_v}, label %.blk_{body_bid}, label %.blk_{exit_bid}")
+                self._emit(f"  br label %.blk_{body_bid}")
             elif kind == "for_latch":
                 cnt_var, step, hdr_bid = b.term[1], b.term[2], b.term[3]
                 cptr, _ = self._var_ptr_and_type(cnt_var)

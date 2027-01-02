@@ -619,6 +619,24 @@ def all_reset_ports_from_manifest(
     return rsts
 
 
+def emit_verilator_reset_prime_lines(
+    all_clks: Sequence[str],
+    all_rsts: Sequence[str],
+    rst_low: bool,
+    *,
+    indent: str = "  ",
+) -> str:
+    """Prime active-low reset ports high before cycle 0 so cyc=0 driving 0 creates a real negedge."""
+    if not (rst_low and all_rsts):
+        return ""
+    stmts = [
+        *(f"{indent}dut->{c} = 0;" for c in all_clks),
+        *(f"{indent}dut->{r} = 1;" for r in all_rsts),
+        f"{indent}dut->eval();",
+    ]
+    return "\n".join(stmts) + "\n"
+
+
 def _generate_verilator_cpp(manifest: dict, *, trace_fmt: str | None) -> str:
     top = validate_top_identifier(str(manifest["module"]))
     mode = manifest["mode"]
@@ -768,6 +786,8 @@ def _generate_verilator_cpp(manifest: dict, *, trace_fmt: str | None) -> str:
         public_unreset, top=top, seed_expr="base_seed", inst_expr="inst_id"
     )
 
+    rst_prime_lines = emit_verilator_reset_prime_lines(all_clks, all_rsts, rst_low, indent="  ")
+
     return f"""#include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -805,7 +825,7 @@ static uint32_t run_one(
   inst_ctxp->time(0);
   V{top}* dut = new V{top}(inst_ctxp);
 {chr(10).join(rinit_inject_lines)}
-{trace_decl}
+{rst_prime_lines}{trace_decl}
 {trace_open}
 {init_rng}
   uint32_t total_cyc = num_cycles + {reset_cycles}u;

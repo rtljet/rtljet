@@ -30,6 +30,7 @@ from rtljet.compiler.stimulus import (
 )
 from rtljet.frontend.filelist import (
     compute_logical_dep_name,
+    discover_readmem_deps,
     extract_verilator_prebuild_deps,
     resolve_design_inputs,
     validate_cpp_identifier,
@@ -1223,16 +1224,16 @@ def _generate_cpu_bench_cpp(
         when_c = _emit_expr_cpp(cmp_ir.when, port_widths=port_widths, port_signed=port_signed) if cmp_ir.when is not None else "1ULL"
 
         cmp_step_lines.append("      {")
-        cmp_step_lines.append(f"        bool _step_c = is_active && (({step_c}) != 0ULL);")
-        cmp_step_lines.append(f"        bool _emit_c = is_active && (({emit_c}) != 0ULL);")
-        cmp_step_lines.append(f"        bool _when_c = is_active && (({when_c}) != 0ULL);")
+        cmp_step_lines.append("        bool _cmp_active = !eff_reset;")
+        cmp_step_lines.append(f"        bool _step_c = _cmp_active && (({step_c}) != 0ULL);")
+        cmp_step_lines.append(f"        bool _emit_c = _cmp_active && (({emit_c}) != 0ULL);")
+        cmp_step_lines.append(f"        bool _when_c = _cmp_active && (({when_c}) != 0ULL);")
         cmp_step_lines.append(f"        uint64_t _rm_in[{n_in}] = {{}}; uint64_t _rm_out[{n_out}] = {{}};")
         if rm.state_bytes > 0:
-            cmp_step_lines.append("        if (!is_active) {")
+            cmp_step_lines.append("        if (eff_reset) {")
+            cmp_step_lines.append(f"          std::memset(rm_st_{ci}, 0, {rm.state_bytes});")
             if rst_sym is not None:
                 cmp_step_lines.append(f"          {rst_sym}(rm_st_{ci});")
-            else:
-                cmp_step_lines.append(f"          std::memset(rm_st_{ci}, 0, {rm.state_bytes});")
             cmp_step_lines.append("        } else if (_step_c) {")
         else:
             cmp_step_lines.append("        if (_step_c) {")
@@ -1294,12 +1295,12 @@ def _generate_cpu_bench_cpp(
             cmp_step_lines.append("        }")
             # Advance shift register
             for s in range(lat - 1, 0, -1):
-                cmp_step_lines.append(f"        cmp_srv_{ci}[{s}] = is_active && cmp_srv_{ci}[{s - 1}];")
+                cmp_step_lines.append(f"        cmp_srv_{ci}[{s}] = _cmp_active && cmp_srv_{ci}[{s - 1}];")
                 for oi in range(n_out):
-                    cmp_step_lines.append(f"        cmp_srd_{ci}[{s}][{oi}] = is_active ? cmp_srd_{ci}[{s - 1}][{oi}] : 0ULL;")
+                    cmp_step_lines.append(f"        cmp_srd_{ci}[{s}][{oi}] = _cmp_active ? cmp_srd_{ci}[{s - 1}][{oi}] : 0ULL;")
             cmp_step_lines.append(f"        cmp_srv_{ci}[0] = _emit_c;")
             for oi in range(n_out):
-                cmp_step_lines.append(f"        cmp_srd_{ci}[0][{oi}] = is_active ? _rm_out[{oi}] : 0ULL;")
+                cmp_step_lines.append(f"        cmp_srd_{ci}[0][{oi}] = _cmp_active ? _rm_out[{oi}] : 0ULL;")
         else:
             # Ordered bounded ring buffer (exact mirror of word_adapter.py::_emit_compare_align)
             depth = cmp_ir.depth
@@ -1361,7 +1362,7 @@ def _generate_cpu_bench_cpp(
             cmp_step_lines.append(f"          latch_inst_fail(inst_fail, active_cyc, {cid}u, 1u, _al, _el);")
             cmp_step_lines.append("        }")
             if cmp_ir.max_latency is not None:
-                cmp_step_lines.append(f"        if (is_active && !_do_pop && (q_cnt_{ci} != 0u)) {{")
+                cmp_step_lines.append(f"        if (_cmp_active && !_do_pop && (q_cnt_{ci} != 0u)) {{")
                 cmp_step_lines.append("          uint32_t _age = active_cyc - _head_cyc;")
                 cmp_step_lines.append(f"          if (_age > {cmp_ir.max_latency}u) {{")
                 cmp_step_lines.append("            uint32_t _al[MAX_FAIL_LIMBS] = {}; uint32_t _el[MAX_FAIL_LIMBS] = {};")
@@ -1371,7 +1372,7 @@ def _generate_cpu_bench_cpp(
                 cmp_step_lines.append("        }")
             cmp_step_lines.append("        bool _real_push = _do_push && !_overflow && !_bypass;")
             cmp_step_lines.append("        bool _real_pop = _valid_pop && !_bypass;")
-            cmp_step_lines.append("        if (!is_active) {")
+            cmp_step_lines.append("        if (!_cmp_active) {")
             cmp_step_lines.append(f"          q_head_{ci} = 0u; q_tail_{ci} = 0u; q_cnt_{ci} = 0u;")
             cmp_step_lines.append(f"          std::memset(q_cyc_{ci}, 0, sizeof(q_cyc_{ci}));")
             cmp_step_lines.append(f"          std::memset(q_data_{ci}, 0, sizeof(q_data_{ci}));")
@@ -1728,7 +1729,7 @@ int main(int argc, char** argv) {{
       inst_ctxp->time(0);
       V{top}* dut = new V{top}(inst_ctxp);
 {chr(10).join(r06_lines)}
-{trace_decl}
+{(chr(10).join([*(f"      dut->{c} = 0;" for c in all_clks), *(f"      dut->{r} = 1;" for r in all_rsts), "      dut->eval();"]) + chr(10)) if (plan.reset_active_low and all_rsts) else ""}{trace_decl}
 {trace_open}
 {chr(10).join(prev_decl_lines)}
 {chr(10).join(drv_alloc_lines)}
@@ -1918,6 +1919,8 @@ class CpuCompiledArtifact:
     comb_cells: int
     cache_hit: bool
     allowed_cov_files: tuple[str, ...] = ()
+    compile_cwd: str = ""
+    readmem_files: tuple[tuple[str, str], ...] = ()
 
 
 def compile_bench_cpu(
@@ -2062,6 +2065,27 @@ def compile_bench_cpu(
         raise ValueError(
             f"RTLJ_DEP_GRAPH_DIVERGENCE: Verilator pre-build dependency resolution failed for CPU bench '{bench.top}': {exc}"
         ) from exc
+    compile_cwd = Path.cwd().resolve()
+    v_live_readmem = discover_readmem_deps(
+        [dep_p for dep_p, _ in v_live_deps],
+        params=synth_res.recipe.params,
+        defines=v_eff_defs,
+        search_dirs=bench.include_dirs,
+        cwd=compile_cwd,
+        strict=True,
+        top=bench.top,
+    )
+    readmem_provenance: list[tuple[str, str]] = []
+    v_seen = {dep_p.resolve() for dep_p, _ in v_live_deps}
+    for rm_p in v_live_readmem:
+        rm_logical = Path(os.path.normpath(str(rm_p)))
+        if rm_logical.is_file():
+            rm_sha = hashlib.sha256(rm_logical.read_bytes()).hexdigest()
+            readmem_provenance.append((str(rm_logical), rm_sha))
+            rm_res = rm_logical.resolve()
+            if rm_res not in v_seen:
+                v_seen.add(rm_res)
+                v_live_deps.append((rm_logical, rm_sha))
     synth_logical = sorted(
         (str(d["logical_name"]), str(d["sha256"])) for d in synth_res.recipe.resolved_deps
     )
@@ -2117,6 +2141,18 @@ def compile_bench_cpu(
             recipe_mode="cpu",
             deadline=deadline,
         )
+        # When RTLJET_NO_CACHE=1 (or uncached build), _build_cached_verilator_binary returns
+        # an executable inside td_p which would be deleted on exiting TemporaryDirectory.
+        # Persist it atomically into out_root so CompiledBench.exe_path remains valid.
+        resolved_exe = Path(exe_path).resolve()
+        if resolved_exe.is_relative_to(td_p.resolve()):
+            exe_digest = hashlib.sha256(resolved_exe.read_bytes()).hexdigest()[:16]
+            persisted_exe = out_root / f"V{bench.top}.cpu.{exe_digest}"
+            if not persisted_exe.is_file():
+                stage_exe = out_root / f".V{bench.top}.cpu.{exe_digest}.{os.getpid()}.tmp"
+                shutil.copy2(resolved_exe, stage_exe)
+                os.replace(stage_exe, persisted_exe)
+            exe_path = persisted_exe
 
     checker_payload_specs: dict[int, tuple[bool, bool, int]] = {
         int(m.checker_id): (m.actual_signed, m.expected_signed, m.payload_width)
@@ -2215,7 +2251,16 @@ def compile_bench_cpu(
     mhash = hashlib.sha256(
         json.dumps(manifest_core, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]
-    manifest_payload = {**manifest_core, "cpu_exe_path": str(exe_path)}
+    manifest_payload = {
+        **manifest_core,
+        "cpu_exe_path": str(exe_path),
+        **({"compile_cwd": str(compile_cwd)} if readmem_provenance else {}),
+        **(
+            {"readmem_provenance": [{"path": p, "sha256": s} for p, s in readmem_provenance]}
+            if readmem_provenance
+            else {}
+        ),
+    }
     manifest_path = out_root / f"{bench.top}.bench.{mhash}.manifest.json"
     need_write_manifest = not manifest_path.exists()
     if not need_write_manifest:
@@ -2259,6 +2304,8 @@ def compile_bench_cpu(
             if vir.enable_line_coverage
             else ()
         ),
+        compile_cwd=str(compile_cwd),
+        readmem_files=tuple(readmem_provenance),
     )
 
 
@@ -2298,6 +2345,20 @@ def execute_compiled_cpu(
                 f"'{wf_path.name}'; compile with Bench.compile(backend='cpu', trace_fmt={req_fmt!r})."
             )
 
+    for rm_path_s, expected_sha in cpu_art.readmem_files:
+        rm_p = Path(rm_path_s)
+        if not rm_p.is_file():
+            raise ValueError(
+                f"RTLJ_READMEM_PROVENANCE_MISMATCH: $readmem data file '{rm_path_s}' "
+                "recorded at CPU compile time is missing."
+            )
+        actual_sha = hashlib.sha256(rm_p.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"RTLJ_READMEM_PROVENANCE_MISMATCH: $readmem data file '{rm_path_s}' "
+                f"changed since CPU compilation (expected {expected_sha[:16]}..., got {actual_sha[:16]}...)."
+            )
+
     flat_rp, by_actor_rp = pack_runtime_params(
         cpu_art.runtime_param_layout,
         runtime_params,
@@ -2335,8 +2396,13 @@ def execute_compiled_cpu(
             cov_dat_path = td_p / "coverage.dat"
             run_cmd.append(str(cov_dat_path))
 
+        run_cwd = (
+            cpu_art.compile_cwd
+            if cpu_art.readmem_files and cpu_art.compile_cwd and Path(cpu_art.compile_cwd).is_dir()
+            else None
+        )
         t0 = time.perf_counter()
-        proc = subprocess.run(run_cmd, capture_output=True, text=True)
+        proc = subprocess.run(run_cmd, capture_output=True, text=True, cwd=run_cwd)
         wall_elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if proc.returncode != 0:
             raise RuntimeError(f"CPU Verilator runner failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}")

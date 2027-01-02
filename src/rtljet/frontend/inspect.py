@@ -410,8 +410,6 @@ def _collect_inspect_hints(
 
     mem_issues: list[str] = []
     for m in netlist.mem_cells:
-        if "1" in str(m.parameters.get("INIT", "")):
-            mem_issues.append(f"{m.name}:non-zero-INIT")
         if parse_param_int(m.parameters.get("WIDTH", 0)) > 32:
             mem_issues.append(f"{m.name}:WIDTH={parse_param_int(m.parameters.get('WIDTH', 0))}>32")
         wr_ports = parse_param_int(m.parameters.get("WR_PORTS", 0))
@@ -433,8 +431,6 @@ def _collect_inspect_hints(
         if rd_ports > 0:
             rd_en_p = m.parameters.get("RD_CLK_ENABLE", "1")
             rd_pol_p = m.parameters.get("RD_CLK_POLARITY", "1")
-            if any(not _port_bit_is_one(rd_en_p, idx, rd_ports) for idx in range(rd_ports)):
-                mem_issues.append(f"{m.name}:async-read")
             if any(
                 _port_bit_is_one(rd_en_p, idx, rd_ports) and not _port_bit_is_one(rd_pol_p, idx, rd_ports)
                 for idx in range(rd_ports)
@@ -445,8 +441,8 @@ def _collect_inspect_hints(
     if mem_issues:
         hints.append(
             f"$mem_v2 boundary exceeded ({', '.join(mem_issues[:4])}): "
-            "writable $mem_v2 currently requires word mode, zero-init, WIDTH<=32, WR_PORTS<=1, ABITS<=32, "
-            "posedge synchronous read/write, and no async read-port reset (RD_ARST); "
+            "writable $mem_v2 currently requires word mode, WIDTH<=32, WR_PORTS<=1, ABITS<=32, "
+            "posedge synchronous writes (sync or async reads), and no async read-port reset (RD_ARST); "
             "split wide/multi-port RAMs into 32-bit single-write posedge banks or isolate datapath submodules with --top <submodule>."
         )
 

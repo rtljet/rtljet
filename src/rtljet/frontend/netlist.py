@@ -87,6 +87,72 @@ def parse_param_int(val: Any) -> int:
     return int(clean, 2) if clean else 0
 
 
+def mem_port_bit(param_val: Any, port_idx: int, default: int = 1) -> int:
+    """Return the 0/1 bit for port ``port_idx`` (LSB = port 0) of a Yosys $mem_v2 bit-vector parameter."""
+    if param_val is None:
+        return default
+    if isinstance(param_val, int):
+        return (param_val >> port_idx) & 1
+    s = str(param_val).strip()
+    if not s:
+        return default
+    if len(s) == 1:
+        return 1 if s == "1" else 0
+    # Yosys bit-string parameters are MSB-first (port 0 is rightmost char)
+    if port_idx < len(s):
+        return 1 if s[len(s) - 1 - port_idx] == "1" else 0
+    return default
+
+
+def parse_mem_init_bytes(init_param: Any, size: int, width: int, elem_bytes: int) -> bytes | None:
+    """Parse a Yosys ``$mem_v2`` ``INIT`` parameter into compact little-endian element bytes.
+
+    Returns ``None`` if the memory is all-zero (or x/z only); otherwise returns ``bytes``
+    of length ``size * elem_bytes`` where element ``i`` holds word ``i`` masked to ``width`` bits.
+    """
+    if size <= 0 or width <= 0 or elem_bytes not in (1, 2, 4):
+        return None
+    if isinstance(init_param, int):
+        if init_param == 0:
+            return None
+        mask = (1 << width) - 1
+        out = bytearray(size * elem_bytes)
+        for i in range(size):
+            wval = (init_param >> (i * width)) & mask
+            if wval:
+                out[i * elem_bytes : (i + 1) * elem_bytes] = wval.to_bytes(elem_bytes, "little")
+        return bytes(out)
+    s = str(init_param or "").strip()
+    if "1" not in s:
+        return None
+    n = len(s)
+    out = bytearray(size * elem_bytes)
+    trans = str.maketrans({"x": "0", "X": "0", "z": "0", "Z": "0", "?": "0"})
+    for i in range(size):
+        hi = n - i * width
+        if hi <= 0:
+            break
+        lo = max(0, hi - width)
+        chunk = s[lo:hi]
+        if "1" in chunk:
+            wval = int(chunk.translate(trans), 2)
+            out[i * elem_bytes : (i + 1) * elem_bytes] = wval.to_bytes(elem_bytes, "little")
+    return bytes(out)
+
+
+@dataclass(frozen=True)
+class AsyncMemReadNode:
+    """Virtual combinational node representing an asynchronous $mem_v2 read port (RD_CLK_ENABLE[p] == 0)."""
+
+    mem_idx: int
+    port_idx: int
+    cell: CellInfo
+
+    @property
+    def name(self) -> str:
+        return f"__async_mem_rd_{self.mem_idx}_{self.port_idx}"
+
+
 @dataclass(frozen=True)
 class PortInfo:
     name: str
@@ -255,56 +321,105 @@ class Netlist:
             recommended_mode=rec,
         )
 
-    def topo_sort_comb(self) -> list[CellInfo]:
-        """Return combinational cells in topological dependency order."""
-        bit_to_cell: dict[int, str] = {}
-        comb_by_name: dict[str, CellInfo] = {}
+    def topo_sort_comb_with_async_mem(self) -> list[CellInfo | AsyncMemReadNode]:
+        """Return combinational cells and virtual async-read $mem_v2 nodes in topological order.
+
+        Asynchronous $mem_v2 read ports (``RD_CLK_ENABLE[p] == 0``) are modeled as pure
+        combinational nodes with inputs ``RD_ADDR[p]`` and outputs ``RD_DATA[p]`` reading
+        the pre-posedge memory state. This eliminates false cell-level cycles through
+        ``RD_DATA -> comb -> WR_DATA/WR_ADDR/WR_EN`` while still rejecting genuine
+        combinational cycles such as ``RD_DATA -> comb -> RD_ADDR``.
+        """
+        bit_to_node: dict[int, str] = {}
+        node_by_name: dict[str, CellInfo | AsyncMemReadNode] = {}
+        node_in_bits: dict[str, list[int | str]] = {}
+        ordered_roots: list[str] = []
+
         for c in self.comb_cells:
-            comb_by_name[c.name] = c
-            for b in c.connections.get("Y", []):
-                if isinstance(b, int):
-                    bit_to_cell[b] = c.name
+            node_by_name[c.name] = c
+            ordered_roots.append(c.name)
+            in_b: list[int | str] = []
+            for pname, bits in c.connections.items():
+                if pname == "Y":
+                    for b in bits:
+                        if isinstance(b, int):
+                            bit_to_node[b] = c.name
+                else:
+                    in_b.extend(bits)
+            node_in_bits[c.name] = in_b
+
+        for m_idx, m in enumerate(self.mem_cells):
+            rd_ports = parse_param_int(m.parameters.get("RD_PORTS", 0))
+            if rd_ports <= 0:
+                continue
+            width = parse_param_int(m.parameters.get("WIDTH", 0))
+            abits = parse_param_int(m.parameters.get("ABITS", 0))
+            rd_en_p = m.parameters.get("RD_CLK_ENABLE", "1")
+            rd_data_all = m.connections.get("RD_DATA", [])
+            rd_addr_all = m.connections.get("RD_ADDR", [])
+            for p in range(rd_ports):
+                if mem_port_bit(rd_en_p, p, 1) == 0:
+                    anode = AsyncMemReadNode(mem_idx=m_idx, port_idx=p, cell=m)
+                    node_by_name[anode.name] = anode
+                    ordered_roots.append(anode.name)
+                    out_bits = rd_data_all[p * width : (p + 1) * width]
+                    for b in out_bits:
+                        if isinstance(b, int):
+                            bit_to_node[b] = anode.name
+                    node_in_bits[anode.name] = list(rd_addr_all[p * abits : (p + 1) * abits])
 
         visited: set[str] = set()
         visiting: set[str] = set()
-        order: list[CellInfo] = []
+        order: list[CellInfo | AsyncMemReadNode] = []
 
         # Iterative DFS to avoid Python recursion limits on deep combinational chains.
-        for root in self.comb_cells:
-            if root.name in visited:
+        for root_name in ordered_roots:
+            if root_name in visited:
                 continue
-            stack: list[tuple[str, bool]] = [(root.name, False)]
+            stack: list[tuple[str, bool]] = [(root_name, False)]
             while stack:
                 cname, expanded = stack.pop()
                 if expanded:
                     if cname not in visited:
                         visited.add(cname)
                         visiting.discard(cname)
-                        order.append(comb_by_name[cname])
+                        order.append(node_by_name[cname])
                     continue
                 if cname in visited:
                     continue
                 if cname in visiting:
+                    node_obj = node_by_name[cname]
+                    desc = (
+                        f"async memory read '{node_obj.cell.name}' port {node_obj.port_idx}"
+                        if isinstance(node_obj, AsyncMemReadNode)
+                        else f"cell '{cname}'"
+                    )
                     raise ValueError(
-                        f"Combinational loop detected involving cell '{cname}' in '{self.module_name}'"
+                        f"Combinational loop detected involving {desc} in '{self.module_name}'"
                     )
                 visiting.add(cname)
                 stack.append((cname, True))
-                cell = comb_by_name[cname]
-                for pname, bits in cell.connections.items():
-                    if pname == "Y":
-                        continue
-                    for b in bits:
-                        if isinstance(b, int):
-                            prod = bit_to_cell.get(b)
-                            if prod == cname:
+                for b in node_in_bits[cname]:
+                    if isinstance(b, int):
+                        prod = bit_to_node.get(b)
+                        if prod == cname:
+                            node_obj = node_by_name[cname]
+                            if isinstance(node_obj, AsyncMemReadNode):
                                 raise ValueError(
-                                    f"Combinational self-loop detected on cell '{cname}' in '{self.module_name}' "
-                                    "(if this is a bit-level carry chain inside a word cell, run Yosys 'splitcells'/'splitnets')"
+                                    f"Combinational self-loop detected on async memory read "
+                                    f"'{node_obj.cell.name}' port {node_obj.port_idx} in '{self.module_name}'"
                                 )
-                            if prod and prod not in visited:
-                                stack.append((prod, False))
+                            raise ValueError(
+                                f"Combinational self-loop detected on cell '{cname}' in '{self.module_name}' "
+                                "(if this is a bit-level carry chain inside a word cell, run Yosys 'splitcells'/'splitnets')"
+                            )
+                        if prod and prod not in visited:
+                            stack.append((prod, False))
         return order
+
+    def topo_sort_comb(self) -> list[CellInfo]:
+        """Return combinational cells in topological dependency order."""
+        return [n for n in self.topo_sort_comb_with_async_mem() if isinstance(n, CellInfo)]
 
     def detect_clock_and_reset(
         self,
@@ -332,12 +447,19 @@ class Netlist:
                     break
         if clk_name is None:
             for m in self.mem_cells:
-                for ck_port in ("WR_CLK", "RD_CLK"):
-                    for b in m.connections.get(ck_port, []):
-                        if isinstance(b, int) and b in in_bit_to_port:
-                            clk_name = in_bit_to_port[b]
-                            break
-                    if clk_name:
+                wr_ports = parse_param_int(m.parameters.get("WR_PORTS", 0))
+                wr_en_p = m.parameters.get("WR_CLK_ENABLE", "1")
+                for idx, b in enumerate(m.connections.get("WR_CLK", [])[:wr_ports]):
+                    if mem_port_bit(wr_en_p, idx, 1) and isinstance(b, int) and b in in_bit_to_port:
+                        clk_name = in_bit_to_port[b]
+                        break
+                if clk_name:
+                    break
+                rd_ports = parse_param_int(m.parameters.get("RD_PORTS", 0))
+                rd_en_p = m.parameters.get("RD_CLK_ENABLE", "1")
+                for idx, b in enumerate(m.connections.get("RD_CLK", [])[:rd_ports]):
+                    if mem_port_bit(rd_en_p, idx, 1) and isinstance(b, int) and b in in_bit_to_port:
+                        clk_name = in_bit_to_port[b]
                         break
                 if clk_name:
                     break
@@ -611,14 +733,8 @@ class Netlist:
                     elif t.startswith("$_") and ("_PP" in t or "_NP" in t):
                         reset_pols_by_net.setdefault(rnet, set()).add(False)
 
-        # 3. Validate $mem_v2 constraints (zero-init, single posedge sync read/write)
+        # 3. Validate $mem_v2 constraints (single posedge sync write, sync or async read, zero or non-zero INIT)
         for m in self.mem_cells:
-            init_str = str(m.parameters.get("INIT", ""))
-            if "1" in init_str:
-                raise ValueError(
-                    f"Memory '{m.name}' has non-zero INIT contents: "
-                    "RTLJet currently supports zero-initialized memories only"
-                )
             abits = parse_param_int(m.parameters.get("ABITS", 0))
             if abits > 32:
                 raise ValueError(
@@ -637,38 +753,53 @@ class Netlist:
                     f"Memory '{m.name}' has WR_PORTS={wr_ports} > 1: "
                     "RTLJet currently supports at most 1 write port per memory"
                 )
+            size = parse_param_int(m.parameters.get("SIZE", 0))
+            if size <= 0:
+                raise ValueError(f"Memory '{m.name}' has invalid SIZE={size} <= 0")
             rd_ports = parse_param_int(m.parameters.get("RD_PORTS", 0))
             if wr_ports > 0:
-                wr_en_s = str(m.parameters.get("WR_CLK_ENABLE", "1"))
-                wr_pol_s = str(m.parameters.get("WR_CLK_POLARITY", "1"))
-                if "0" in wr_en_s:
-                    raise ValueError(f"Memory '{m.name}' has asynchronous write port (WR_CLK_ENABLE={wr_en_s})")
-                if "0" in wr_pol_s:
-                    raise ValueError(f"Memory '{m.name}' has negedge write clock (WR_CLK_POLARITY={wr_pol_s})")
-                for b in m.connections.get("WR_CLK", []):
+                wr_en_p = m.parameters.get("WR_CLK_ENABLE", "1")
+                wr_pol_p = m.parameters.get("WR_CLK_POLARITY", "1")
+                for wp in range(wr_ports):
+                    if not mem_port_bit(wr_en_p, wp, 1):
+                        raise ValueError(
+                            f"Memory '{m.name}' has asynchronous write port {wp} (WR_CLK_ENABLE={wr_en_p})"
+                        )
+                    if not mem_port_bit(wr_pol_p, wp, 1):
+                        raise ValueError(
+                            f"Memory '{m.name}' has negedge write clock on port {wp} (WR_CLK_POLARITY={wr_pol_p})"
+                        )
+                for b in m.connections.get("WR_CLK", [])[:wr_ports]:
                     clock_nets.add(b)
             if rd_ports > 0:
-                rd_en_s = str(m.parameters.get("RD_CLK_ENABLE", "1"))
-                rd_pol_s = str(m.parameters.get("RD_CLK_POLARITY", "1"))
-                if "0" in rd_en_s:
-                    raise ValueError(
-                        f"Memory '{m.name}' has asynchronous read port (RD_CLK_ENABLE={rd_en_s}): "
-                        "only synchronous $mem_v2 reads are supported"
-                    )
-                if "0" in rd_pol_s:
-                    raise ValueError(f"Memory '{m.name}' has negedge read clock (RD_CLK_POLARITY={rd_pol_s})")
+                rd_en_p = m.parameters.get("RD_CLK_ENABLE", "1")
+                rd_pol_p = m.parameters.get("RD_CLK_POLARITY", "1")
+                rd_clk_bits = m.connections.get("RD_CLK", [])
                 rd_arst_bits = m.connections.get("RD_ARST", [])
-                if any(isinstance(b, int) or b == "1" for b in rd_arst_bits):
-                    raise ValueError(
-                        f"Memory '{m.name}' has asynchronous read-port reset (RD_ARST): "
-                        "only synchronous RD_SRST is supported on $mem_v2"
-                    )
-                for b in m.connections.get("RD_CLK", []):
-                    clock_nets.add(b)
-                for rb in m.connections.get("RD_SRST", []):
-                    if isinstance(rb, int):
-                        # $mem_v2 RD_SRST is always active-high
-                        reset_pols_by_net.setdefault(rb, set()).add(False)
+                rd_srst_bits = m.connections.get("RD_SRST", [])
+                for rp in range(rd_ports):
+                    is_sync_rd = bool(mem_port_bit(rd_en_p, rp, 1))
+                    if rp < len(rd_arst_bits) and (isinstance(rd_arst_bits[rp], int) or rd_arst_bits[rp] == "1"):
+                        raise ValueError(
+                            f"Memory '{m.name}' has asynchronous read-port reset (RD_ARST) on port {rp}: "
+                            "only synchronous RD_SRST is supported on $mem_v2"
+                        )
+                    if is_sync_rd:
+                        if not mem_port_bit(rd_pol_p, rp, 1):
+                            raise ValueError(
+                                f"Memory '{m.name}' has negedge read clock on port {rp} (RD_CLK_POLARITY={rd_pol_p})"
+                            )
+                        if rp < len(rd_clk_bits):
+                            clock_nets.add(rd_clk_bits[rp])
+                        if rp < len(rd_srst_bits) and isinstance(rd_srst_bits[rp], int):
+                            # $mem_v2 RD_SRST is always active-high
+                            reset_pols_by_net.setdefault(rd_srst_bits[rp], set()).add(False)
+                    else:
+                        if rp < len(rd_srst_bits) and (isinstance(rd_srst_bits[rp], int) or rd_srst_bits[rp] == "1"):
+                            raise ValueError(
+                                f"Memory '{m.name}' asynchronous read port {rp} has active RD_SRST, "
+                                "which is unsupported on combinational read ports"
+                            )
 
         if len(clock_nets) > 1:
             raise ValueError(
@@ -741,6 +872,8 @@ class Netlist:
                     trg_en = parse_param_int(fc.parameters.get("TRG_ENABLE", 0))
                     if trg_en:
                         trg_bits = fc.connections.get("TRG", [])
+                        if fc.cell_type == "$print" and len(trg_bits) == 0:
+                            continue
                         if len(trg_bits) != 1:
                             raise ValueError(
                                 f"Formal cell '{fc.name}' ({fc.cell_type}) has unsupported multi-bit TRG (width={len(trg_bits)})"
@@ -777,10 +910,11 @@ class Netlist:
                     f"'{scalar_input_bits[actual_rst_net]}' in '{self.module_name}'"
                 )
 
-        for rnet, pols in reset_pols_by_net.items():
-            if len(pols) > 1:
+        for rnet in primary_reset_nets:
+            if len(reset_pols_by_net[rnet]) > 1:
                 raise ValueError(
-                    f"Conflicting reset polarities on net {rnet} in '{self.module_name}': "
+                    f"Conflicting reset polarities on primary reset net '{scalar_input_bits[rnet]}' "
+                    f"(net {rnet}) in '{self.module_name}': "
                     "some DFFs are active-high and others are active-low on the same reset net"
                 )
 
@@ -974,8 +1108,9 @@ def _collect_sequential_reset_polarities(netlist: Netlist) -> dict[int, set[bool
                 elif t.startswith("$_") and ("_PP" in t or "_NP" in t):
                     pols_by_net.setdefault(rnet, set()).add(False)
     for m in netlist.mem_cells:
-        for rb in m.connections.get("RD_SRST", []):
-            if isinstance(rb, int):
+        rd_en_p = m.parameters.get("RD_CLK_ENABLE", "1")
+        for rp, rb in enumerate(m.connections.get("RD_SRST", [])):
+            if mem_port_bit(rd_en_p, rp, 1) and isinstance(rb, int):
                 pols_by_net.setdefault(rb, set()).add(False)
     return pols_by_net
 

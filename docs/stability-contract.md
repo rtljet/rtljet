@@ -150,11 +150,11 @@ All Tier 1 functions follow **keyword-only (`*`) additive evolution**.
 
 ## 6. Package-Wide Diagnostic Code Namespace (`RTLJ_*`)
 
-All user-facing diagnostic codes follow `RTLJ_<DOMAIN>_<REASON>`. Every `RTLJ_*` code emitted anywhere in `src/rtljet/**/*.py` must belong to one of these 30 registered prefixes (enforced in CI):
+All user-facing diagnostic codes follow `RTLJ_<DOMAIN>_<REASON>`. Every `RTLJ_*` code emitted anywhere in `src/rtljet/**/*.py` must belong to one of these registered prefixes (enforced in CI):
 
 | Domain | Registered Prefixes |
 | :--- | :--- |
-| **Frontend & Synthesis** | `RTLJ_FILELIST_`, `RTLJ_FRONTEND_`, `RTLJ_INSPECT_`, `RTLJ_SLANG_`, `RTLJ_SYNTHESIS_`, `RTLJ_INVALID_` |
+| **Frontend & Synthesis** | `RTLJ_FILELIST_`, `RTLJ_FRONTEND_`, `RTLJ_INSPECT_`, `RTLJ_READMEM_`, `RTLJ_SLANG_`, `RTLJ_SYNTHESIS_`, `RTLJ_INVALID_` |
 | **Compiler, CUDA & Toolchain** | `RTLJ_COMPILE_`, `RTLJ_CUDA_`, `RTLJ_TOOLCHAIN_` |
 | **Project, Plugins & Benchmark** | `RTLJ_PROJECT_`, `RTLJ_PLUGIN_`, `RTLJ_BENCHMARK_`, `RTLJ_CI_` |
 | **Verify Types, Expr & State** | `RTLJ_TYPE_`, `RTLJ_EXPR_`, `RTLJ_ARR_`, `RTLJ_RNG_`, `RTLJ_KERNEL_`, `RTLJ_MEM_`, `RTLJ_PORT_`, `RTLJ_RESET_`, `RTLJ_PARAM_`, `RTLJ_METRIC_`, `RTLJ_LINE_` |

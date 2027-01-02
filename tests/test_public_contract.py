@@ -687,3 +687,83 @@ def test_tier1_python_api_signatures_contract() -> None:
         "runtime_params",
     }.issubset(set(CoverageWitness.__dataclass_fields__.keys()))
     assert callable(CoverageWitness.to_repro_key) and callable(CoverageWitness.repro)
+
+
+def test_diff_and_minimize_cli_json_schema(monkeypatch, capsys, tmp_path: Path) -> None:
+    """Verify `rtljet diff --json` and `rtljet minimize --json` emit all stability-contract keys."""
+    import json
+
+    import rtljet.cli as cli_mod
+    from rtljet.cli import main as cli_main
+    from rtljet.repro.diff import PortMismatch, TapeDiffResult
+    from rtljet.repro.minimize import TapeMinimizeResult
+
+    fake_diff = TapeDiffResult(
+        equivalent=False,
+        first_mismatch_cycle=3,
+        mismatched_ports=(PortMismatch(name="y", width=8, gold_value=1, gate_value=2),),
+        cycles_compared=10,
+        gold_sig=0x11111111,
+        gate_sig=0x22222222,
+        tape_path=tmp_path / "fail.tape",
+        check_reset_cycles=False,
+        ports_compared=("y",),
+    )
+    monkeypatch.setattr(cli_mod, "diff_tape_rtl", lambda *a, **kw: fake_diff)
+    rc = cli_main(
+        ["diff", str(tmp_path / "fail.tape"), "g.json", "t.json", "--json"]
+    )
+    assert rc == 1
+    diff_json = json.loads(capsys.readouterr().out)
+    assert {
+        "equivalent",
+        "first_mismatch_cycle",
+        "mismatched_ports",
+        "checked_cycles",
+        "ports_compared",
+        "cycles_compared",
+    }.issubset(diff_json.keys())
+    assert diff_json["checked_cycles"] == 10
+    assert diff_json["ports_compared"] == ["y"]
+
+    gate_m = tmp_path / "gate.manifest.json"
+    gate_m.write_text('{"module": "dut", "reset_port": "rst"}\n', encoding="utf-8")
+    fake_min = TapeMinimizeResult(
+        original_cycles=100,
+        minimized_cycles=4,
+        zeroed_ports=("b",),
+        zeroed_bits=2,
+        evaluations=11,
+        out_tape=tmp_path / "min.tape",
+        original_active_ports=3,
+        minimized_active_ports=2,
+    )
+    monkeypatch.setattr(cli_mod, "make_diff_predicate", lambda *a, **kw: (lambda _p: True))
+    monkeypatch.setattr(cli_mod, "minimize_tape", lambda *a, **kw: fake_min)
+    rc = cli_main(
+        [
+            "minimize",
+            str(tmp_path / "fail.tape"),
+            "--gold",
+            str(gate_m),
+            "--gate",
+            str(gate_m),
+            "-o",
+            str(tmp_path / "min.tape"),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    min_json = json.loads(capsys.readouterr().out)
+    assert {
+        "out_tape",
+        "original_cycles",
+        "minimized_cycles",
+        "original_active_ports",
+        "minimized_active_ports",
+        "predicate_calls",
+        "evaluations",
+    }.issubset(min_json.keys())
+    assert min_json["original_active_ports"] == 3
+    assert min_json["minimized_active_ports"] == 2
+    assert min_json["predicate_calls"] == 11

@@ -368,6 +368,11 @@ class _KernelCompiler(_ScalarIrBuilderMixin):
                     )
             else:
                 dtype = explicit_type if explicit_type is not None else val.dtype
+                if val.const_int is None and val.dtype.width > dtype.width:
+                    raise ValueError(
+                        f"Implicit narrowing of local '{target.id}' from {val.dtype} to {dtype}; "
+                        f"wrap RHS with {dtype}(...)."
+                    )
                 ptr = self._declare_local(target.id, dtype)
             self._emit_mem_store(dtype, ptr, val, prefix="lst")
             self._init_locals.add(target.id)

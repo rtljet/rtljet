@@ -1146,6 +1146,8 @@ def _cmd_diff(args: argparse.Namespace) -> int:
                         for pm in res.mismatched_ports
                     ],
                     "cycles_compared": res.cycles_compared,
+                    "checked_cycles": res.cycles_compared,
+                    "ports_compared": list(res.ports_compared),
                     "gold_sig": res.gold_sig,
                     "gate_sig": res.gate_sig,
                     "tape_path": str(res.tape_path),
@@ -1233,9 +1235,12 @@ def _cmd_minimize(args: argparse.Namespace) -> int:
                 {
                     "original_cycles": res.original_cycles,
                     "minimized_cycles": res.minimized_cycles,
+                    "original_active_ports": res.original_active_ports,
+                    "minimized_active_ports": res.minimized_active_ports,
                     "zeroed_ports": list(res.zeroed_ports),
                     "zeroed_bits": res.zeroed_bits,
                     "evaluations": res.evaluations,
+                    "predicate_calls": res.evaluations,
                     "out_tape": str(res.out_tape),
                 },
                 indent=2,

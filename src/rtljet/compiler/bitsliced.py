@@ -33,6 +33,8 @@ class EmitResult:
     reset_aliases: dict[str, str] = field(default_factory=dict)
     gmem_mem_bytes_per_inst: int = 0
     mem_placements: tuple[dict[str, Any], ...] = ()
+    mem_init_blob: bytes = b""
+    mem_init_bytes: int = 0
 
 
 def _parse_bs_dff_kind(cell_type: str) -> tuple[bool, bool, bool, bool, int]:

@@ -182,8 +182,8 @@ def _resolve_kernel_spec(
     mode: str | None = None,
     kernel_name: str | None = None,
     prefer_ptx: bool = False,
-) -> tuple[Path, str, str, str, int | None, int, int, int]:
-    """Return (kernel_path, mode, module_name, kernel_name, compiled_block_size, shmem_bytes, kway, gmem_mem_bytes_per_inst)."""
+) -> tuple[Path, str, str, str, int | None, int, int, int, Path | None, int, str]:
+    """Return (kernel_path, mode, module_name, kernel_name, compiled_block_size, shmem_bytes, kway, gmem_mem_bytes_per_inst, mem_init_file, mem_init_bytes, mem_init_sha256)."""
     p = Path(target).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Kernel or manifest not found: {p}")
@@ -208,6 +208,10 @@ def _resolve_kernel_spec(
         shmem_bytes = int(manifest.get("shmem_bytes", 0))
         kway = int(manifest.get("kway", 1))
         gmem_mem_bytes_per_inst = int(manifest.get("gmem_mem_bytes_per_inst", 0))
+        mem_init_bytes = int(manifest.get("mem_init_bytes", 0))
+        raw_init_file = manifest.get("mem_init_file")
+        mem_init_file = Path(raw_init_file) if raw_init_file else None
+        mem_init_sha256 = str(manifest.get("mem_init_sha256", "") or "")
         manifest_mode = manifest["mode"]
         if mode is not None and mode != manifest_mode:
             raise ValueError(
@@ -223,6 +227,9 @@ def _resolve_kernel_spec(
             shmem_bytes,
             kway,
             gmem_mem_bytes_per_inst,
+            mem_init_file,
+            mem_init_bytes,
+            mem_init_sha256,
         )
 
     inferred_mode = mode
@@ -239,19 +246,51 @@ def _resolve_kernel_spec(
             "(kway and exact block_size are baked into the compiled kernel)"
         )
     kname_resolved = kernel_name or "rtljet_sim_batch"
-    if p.suffix.lower() == ".ptx":
-        ptx_head = p.read_text(encoding="utf-8", errors="ignore")
+
+    def _ptx_has_extended_abi(ptx_file: Path) -> bool:
+        ptx_head = ptx_file.read_text(encoding="utf-8", errors="ignore")
         m_entry = re.search(
             rf"\.entry\s+{re.escape(kname_resolved)}\s*\(([^)]*)\)",
             ptx_head,
             re.DOTALL,
         )
-        if m_entry and len(re.findall(r"\.param\b", m_entry.group(1))) > 4:
+        return bool(m_entry and len(re.findall(r"\.param\b", m_entry.group(1))) > 4)
+
+    def _ptx_has_fixed_smem(ptx_file: Path) -> bool:
+        ptx_head = ptx_file.read_text(encoding="utf-8", errors="ignore")
+        return bool(re.search(r"\.shared\b[^;]*\b(?:sh_mem_|sh_dff\b)", ptx_head))
+
+    if p.suffix.lower() == ".ptx":
+        if _ptx_has_extended_abi(p):
             raise ValueError(
-                f"Kernel '{p.name}' requires extra parameters (e.g. spilled $mem_v2 global-memory scratch); "
+                f"Kernel '{p.name}' requires extra parameters (e.g. spilled $mem_v2 global-memory scratch or init template); "
                 "launch via its .manifest.json instead of a bare .ptx path."
             )
-    return (p, inferred_mode, p.stem, kname_resolved, None, 0, 1, 0)
+        if _ptx_has_fixed_smem(p):
+            raise ValueError(
+                f"Kernel '{p.name}' uses fixed-block-size shared memory (@sh_mem_/@sh_dff); "
+                "launch via its .manifest.json instead of a bare .ptx path so compiled block_size is enforced."
+            )
+    elif p.suffix.lower() == ".cubin":
+        sibling_ptx = p.with_suffix(".ptx")
+        if sibling_ptx.is_file():
+            if _ptx_has_extended_abi(sibling_ptx):
+                raise ValueError(
+                    f"CUBIN kernel '{p.name}' requires extra parameters (e.g. spilled $mem_v2 global-memory scratch or init template); "
+                    "launch via its .manifest.json instead of a bare .cubin path."
+                )
+            if _ptx_has_fixed_smem(sibling_ptx):
+                raise ValueError(
+                    f"CUBIN kernel '{p.name}' uses fixed-block-size shared memory (@sh_mem_/@sh_dff); "
+                    "launch via its .manifest.json instead of a bare .cubin path so compiled block_size is enforced."
+                )
+        elif inferred_mode == "word":
+            raise ValueError(
+                f"Bare word-mode CUBIN '{p.name}' cannot be verified for extended ABI parameters "
+                "(e.g. spilled $mem_v2 scratch or init template) without a sibling .ptx or .manifest.json; "
+                "launch via its .manifest.json."
+            )
+    return (p, inferred_mode, p.stem, kname_resolved, None, 0, 1, 0, None, 0, "")
 
 
 def run_batch(
@@ -284,6 +323,9 @@ def run_batch(
         shmem_bytes,
         kway,
         gmem_mem_bytes_per_inst,
+        mem_init_file,
+        mem_init_bytes,
+        mem_init_sha256,
     ) = _resolve_kernel_spec(
         target, mode=mode, kernel_name=kernel_name, prefer_ptx=prefer_ptx
     )
@@ -358,8 +400,30 @@ def run_batch(
             fn = ctx.get_function(mod, kname)
             d_out = ctx.alloc_u32(instances)
             d_gmem = ctypes.c_uint64(0)
+            d_mem_init = ctypes.c_uint64(0)
             wave_gmem_bytes = 0
             try:
+                if mem_init_bytes > 0:
+                    if mem_init_file is None or not mem_init_file.is_file():
+                        raise FileNotFoundError(
+                            f"Manifest references missing $mem_v2 init template file: {mem_init_file}"
+                        )
+                    init_blob = mem_init_file.read_bytes()
+                    if len(init_blob) != mem_init_bytes:
+                        raise ValueError(
+                            f"$mem_v2 init template size mismatch: expected {mem_init_bytes} B, got {len(init_blob)} B"
+                        )
+                    if mem_init_sha256:
+                        import hashlib
+
+                        actual_sha = hashlib.sha256(init_blob).hexdigest()
+                        if actual_sha != mem_init_sha256:
+                            raise ValueError(
+                                f"$mem_v2 init template SHA-256 mismatch: expected {mem_init_sha256}, got {actual_sha}"
+                            )
+                    d_mem_init = ctx.alloc_bytes(mem_init_bytes)
+                    ctx.htod_bytes(d_mem_init, init_blob)
+
                 if gmem_mem_bytes_per_inst > 0:
                     wave_inst = compute_gmem_wave_instances(
                         instances,
@@ -388,15 +452,18 @@ def run_batch(
                         wa3 = ctypes.c_uint64(d_out.value + inst_offset * 4)
                         wa4 = ctypes.c_uint32(inst_offset)
                         wa5 = ctypes.c_uint64(d_gmem.value)
-                        w_args = (
+                        w_args_list = [
                             ctypes.addressof(wa0),
                             ctypes.addressof(wa1),
                             ctypes.addressof(wa2),
                             ctypes.addressof(wa3),
                             ctypes.addressof(wa4),
                             ctypes.addressof(wa5),
-                        )
-                        return ctx.launch_and_time(fn, w_grid, resolved_bs, w_args)
+                        ]
+                        if mem_init_bytes > 0:
+                            wa6 = ctypes.c_uint64(d_mem_init.value)
+                            w_args_list.append(ctypes.addressof(wa6))
+                        return ctx.launch_and_time(fn, w_grid, resolved_bs, tuple(w_args_list))
 
                     if warmup:
                         _launch_gmem_wave(0, min(instances, wave_inst))
@@ -409,17 +476,23 @@ def run_batch(
                     a1 = ctypes.c_uint32(cycles)
                     a2 = ctypes.c_uint32(seed & 0xFFFFFFFF)
                     a3 = ctypes.c_uint64(d_out.value)
-                    arg_ptrs = (
+                    arg_list = [
                         ctypes.addressof(a0),
                         ctypes.addressof(a1),
                         ctypes.addressof(a2),
                         ctypes.addressof(a3),
-                    )
+                    ]
+                    if mem_init_bytes > 0:
+                        a4 = ctypes.c_uint64(d_mem_init.value)
+                        arg_list.append(ctypes.addressof(a4))
+                    arg_ptrs = tuple(arg_list)
                     if warmup:
                         ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
                     elapsed_ms = ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
                 sigs = ctx.dtoh_u32(d_out, instances)
             finally:
+                if d_mem_init.value:
+                    ctx.free(d_mem_init)
                 if d_gmem.value:
                     ctx.free(d_gmem)
                 ctx.free(d_out)

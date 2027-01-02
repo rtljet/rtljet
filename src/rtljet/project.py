@@ -3006,12 +3006,38 @@ def _as_str_tuple(raw: Any, *, field_name: str) -> tuple[str, ...]:
     raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: '{field_name}' must be a list of strings")
 
 
-def _as_opt_int(raw: Any, *, field_name: str) -> int | None:
+def _as_opt_int(
+    raw: Any,
+    *,
+    field_name: str,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int | None:
     if raw is None:
         return None
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: '{field_name}' must be an integer")
+    if min_value is not None and raw < min_value:
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: '{field_name}' must be >= {min_value}, got {raw}"
+        )
+    if max_value is not None and raw > max_value:
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: '{field_name}' must be <= {max_value}, got {raw}"
+        )
     return raw
+
+
+def _as_int_default(
+    raw: Any,
+    default: int,
+    *,
+    field_name: str,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    val = _as_opt_int(raw, field_name=field_name, min_value=min_value, max_value=max_value)
+    return default if val is None else val
 
 
 def resolve_project_config_path(target: str | Path | None = None) -> Path | None:
@@ -3155,24 +3181,41 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
             profiles[pname] = ProjectProfile(
                 name=pname,
                 backend=backend,
-                instances=_as_opt_int(pdata.get("instances", 256), field_name=f"profiles.{pname}.instances") or 256,
-                cpu_instances=_as_opt_int(pdata.get("cpu_instances"), field_name=f"profiles.{pname}.cpu_instances"),
-                cycles=_as_opt_int(pdata.get("cycles", 200), field_name=f"profiles.{pname}.cycles") or 200,
-                frames=_as_opt_int(pdata.get("frames"), field_name=f"profiles.{pname}.frames"),
-                seed=_as_opt_int(pdata.get("seed", 1), field_name=f"profiles.{pname}.seed") or 1,
+                instances=_as_int_default(
+                    pdata.get("instances"), 256, field_name=f"profiles.{pname}.instances", min_value=1
+                ),
+                cpu_instances=_as_opt_int(
+                    pdata.get("cpu_instances"), field_name=f"profiles.{pname}.cpu_instances", min_value=1
+                ),
+                cycles=_as_int_default(
+                    pdata.get("cycles"), 200, field_name=f"profiles.{pname}.cycles", min_value=1
+                ),
+                frames=_as_opt_int(pdata.get("frames"), field_name=f"profiles.{pname}.frames", min_value=1),
+                seed=_as_int_default(pdata.get("seed"), 1, field_name=f"profiles.{pname}.seed"),
                 mode=prof_mode,
                 arch=str(pdata.get("arch", "auto")),
-                kway=_as_opt_int(pdata.get("kway", 2), field_name=f"profiles.{pname}.kway") or 2,
-                block_size=_as_opt_int(pdata.get("block_size"), field_name=f"profiles.{pname}.block_size"),
+                kway=_as_int_default(
+                    pdata.get("kway"), 2, field_name=f"profiles.{pname}.kway", min_value=1
+                ),
+                block_size=_as_opt_int(
+                    pdata.get("block_size"),
+                    field_name=f"profiles.{pname}.block_size",
+                    min_value=1,
+                    max_value=1024,
+                ),
                 max_registers=max_regs,
-                device_id=_as_opt_int(pdata.get("device_id", 0), field_name=f"profiles.{pname}.device_id") or 0,
+                device_id=_as_int_default(
+                    pdata.get("device_id"), 0, field_name=f"profiles.{pname}.device_id", min_value=0
+                ),
                 warmup=bool(pdata.get("warmup", False)),
                 fast_compile=bool(pdata.get("fast_compile", False)),
                 waveform=str(pdata["waveform"]) if pdata.get("waveform") is not None else None,
-                waveform_instance=_as_opt_int(
-                    pdata.get("waveform_instance", 0), field_name=f"profiles.{pname}.waveform_instance"
-                )
-                or 0,
+                waveform_instance=_as_int_default(
+                    pdata.get("waveform_instance"),
+                    0,
+                    field_name=f"profiles.{pname}.waveform_instance",
+                    min_value=0,
+                ),
                 out_dir=str(pdata["out_dir"]) if pdata.get("out_dir") is not None else None,
                 params=dict(raw_params) if isinstance(raw_params, dict) else {},
                 raw=dict(pdata),
@@ -3201,15 +3244,19 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
             cfg_path=cfg_path,
         )
         bench_cfg = ProjectBenchmarkConfig(
-            gpu_instances=_as_opt_int(raw_bench.get("gpu_instances", 16384), field_name="benchmark.gpu_instances")
-            or 16384,
-            cpu_instances=_as_opt_int(raw_bench.get("cpu_instances", 128), field_name="benchmark.cpu_instances") or 128,
-            cycles=_as_opt_int(raw_bench.get("cycles"), field_name="benchmark.cycles"),
-            parity_instances=_as_opt_int(
-                raw_bench.get("parity_instances", 16), field_name="benchmark.parity_instances"
-            )
-            or 16,
-            parity_cycles=_as_opt_int(raw_bench.get("parity_cycles"), field_name="benchmark.parity_cycles"),
+            gpu_instances=_as_int_default(
+                raw_bench.get("gpu_instances"), 16384, field_name="benchmark.gpu_instances", min_value=1
+            ),
+            cpu_instances=_as_int_default(
+                raw_bench.get("cpu_instances"), 128, field_name="benchmark.cpu_instances", min_value=1
+            ),
+            cycles=_as_opt_int(raw_bench.get("cycles"), field_name="benchmark.cycles", min_value=1),
+            parity_instances=_as_int_default(
+                raw_bench.get("parity_instances"), 16, field_name="benchmark.parity_instances", min_value=0
+            ),
+            parity_cycles=_as_opt_int(
+                raw_bench.get("parity_cycles"), field_name="benchmark.parity_cycles", min_value=1
+            ),
             seed=_as_opt_int(raw_bench.get("seed"), field_name="benchmark.seed"),
         )
 
@@ -3277,7 +3324,9 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
         params=proj_params,
         frontend=proj_frontend,
         mode=proj_mode,
-        reset_cycles=_as_opt_int(proj_tbl.get("reset_cycles", 2), field_name="project.reset_cycles") or 2,
+        reset_cycles=_as_int_default(
+            proj_tbl.get("reset_cycles"), 2, field_name="project.reset_cycles", min_value=0
+        ),
         profiles=profiles,
         benchmark=bench_cfg,
         plugins=proj_plugins,
@@ -3296,37 +3345,60 @@ def _load_bench_from_entry(entry_path: Path, *, project_dir: Path, profile: Proj
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
 
+    pre_modules = set(sys.modules.keys())
     added_paths: list[str] = []
+    project_roots = (project_dir.resolve(), entry_path.parent.resolve())
     for p in (str(project_dir), str(entry_path.parent)):
         if p not in sys.path:
             sys.path.insert(0, p)
             added_paths.append(p)
     try:
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        sys.modules.pop(mod_name, None)
-        raise ProjectError(f"RTLJ_PROJECT_ENTRY_INVALID: failed to import {entry_path}: {exc}") from exc
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            raise ProjectError(f"RTLJ_PROJECT_ENTRY_INVALID: failed to import {entry_path}: {exc}") from exc
+
+        builder = getattr(module, "build_bench", None)
+        if callable(builder):
+            sig = inspect.signature(builder)
+            positional = [
+                p
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if positional:
+                tb = builder(profile)
+            else:
+                tb = builder()
+        else:
+            tb = getattr(module, "bench", None)
     finally:
         for p in added_paths:
             try:
                 sys.path.remove(p)
             except ValueError:
                 pass
-
-    builder = getattr(module, "build_bench", None)
-    if callable(builder):
-        sig = inspect.signature(builder)
-        positional = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if positional:
-            tb = builder(profile)
-        else:
-            tb = builder()
-    else:
-        tb = getattr(module, "bench", None)
+        sys.modules.pop(mod_name, None)
+        for mname in list(sys.modules.keys()):
+            if mname in pre_modules:
+                continue
+            mod_obj = sys.modules.get(mname)
+            cand_paths: list[str] = []
+            mfile = getattr(mod_obj, "__file__", None)
+            if mfile:
+                cand_paths.append(str(mfile))
+            else:
+                mpath_list = getattr(mod_obj, "__path__", None)
+                if mpath_list:
+                    cand_paths.extend(str(p) for p in mpath_list)
+            for raw_p in cand_paths:
+                try:
+                    mpath = Path(raw_p).resolve()
+                except OSError:
+                    continue
+                if any(mpath.is_relative_to(root) for root in project_roots):
+                    sys.modules.pop(mname, None)
+                    break
 
     if not isinstance(tb, Bench):
         raise ProjectError(

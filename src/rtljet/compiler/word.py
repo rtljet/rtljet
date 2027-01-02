@@ -19,7 +19,15 @@ from rtljet.compiler.stimulus import (
     InputConstraint,
     emit_constrained_word_llvm,
 )
-from rtljet.frontend.netlist import WORD_DFF_TYPES, Netlist, parse_param_int
+from rtljet.frontend.netlist import (
+    WORD_DFF_TYPES,
+    AsyncMemReadNode,
+    CellInfo,
+    Netlist,
+    mem_port_bit,
+    parse_mem_init_bytes,
+    parse_param_int,
+)
 
 if TYPE_CHECKING:
     from rtljet.verify.ir import VerificationIR
@@ -85,7 +93,13 @@ def emit_word_ir(
         reset_override=reset_port,
         reset_active_low_override=reset_active_low,
     )
-    topo_comb = netlist.topo_sort_comb()
+    if mid_reset_prob > 0.0 and rst_name is None:
+        raise ValueError(
+            f"RTLJ_RESET_PIN_REQUIRED: mid_reset_prob={mid_reset_prob} requires a DUT reset pin, "
+            "but no reset port was detected on the design."
+        )
+    topo_nodes = netlist.topo_sort_comb_with_async_mem()
+    topo_comb = [n for n in topo_nodes if isinstance(n, CellInfo)]
     dff_cells = netlist.dff_cells
     mem_cells = netlist.mem_cells
 
@@ -331,6 +345,8 @@ def emit_word_ir(
     )
     total_shmem_bytes = base_shmem_bytes + total_mem_shmem
     mem_placements_list: list[dict[str, Any]] = []
+    mem_init_parts: list[bytes] = []
+    mem_init_cursor = 0
     for m_idx, (m, plan) in enumerate(zip(mem_cells, mem_plans)):
         size = parse_param_int(m.parameters["SIZE"])
         offset = parse_param_int(m.parameters.get("OFFSET", 0))
@@ -342,10 +358,26 @@ def emit_word_ir(
         rd_init_all = parse_param_int(m.parameters.get("RD_INIT_VALUE", 0))
         rd_srst_all = parse_param_int(m.parameters.get("RD_SRST_VALUE", 0))
         rd_ce_over_srst = parse_param_int(m.parameters.get("RD_CE_OVER_SRST", 0))
+        rd_clk_en_p = m.parameters.get("RD_CLK_ENABLE", "1")
+        rd_sync_ports = [bool(mem_port_bit(rd_clk_en_p, p, 1)) for p in range(rd_ports)]
         elem_bits = plan.elem_bytes * 8
+        init_bytes_m = parse_mem_init_bytes(m.parameters.get("INIT", ""), size, width, plan.elem_bytes)
+        has_init = init_bytes_m is not None
+        init_byte_offset = 0
+        init_byte_len = 0
+        if init_bytes_m is not None:
+            pad = (-mem_init_cursor) & 3
+            if pad:
+                mem_init_parts.append(b"\x00" * pad)
+                mem_init_cursor += pad
+            init_byte_offset = mem_init_cursor
+            init_byte_len = len(init_bytes_m)
+            mem_init_parts.append(init_bytes_m)
+            mem_init_cursor += init_byte_len
         for p in range(rd_ports):
-            rd_bits = m.connections["RD_DATA"][p * width : (p + 1) * width]
-            bind_bits(rd_bits, f"%mem_rd_{m_idx}_{p}", width)
+            if rd_sync_ports[p]:
+                rd_bits = m.connections["RD_DATA"][p * width : (p + 1) * width]
+                bind_bits(rd_bits, f"%mem_rd_{m_idx}_{p}", width)
         mem_meta.append({
             "m_idx": m_idx,
             "cell": m,
@@ -354,6 +386,7 @@ def emit_word_ir(
             "width": width,
             "abits": abits,
             "rd_ports": rd_ports,
+            "rd_sync_ports": rd_sync_ports,
             "wr_ports": wr_ports,
             "rd_trans_mask": rd_trans_mask,
             "rd_init_all": rd_init_all,
@@ -367,6 +400,9 @@ def emit_word_ir(
             "smem_bytes": plan.smem_bytes,
             "gmem_byte_offset": plan.gmem_byte_offset,
             "gmem_bytes_per_inst": plan.gmem_bytes_per_inst,
+            "has_init": has_init,
+            "init_byte_offset": init_byte_offset,
+            "init_bytes": init_byte_len,
         })
         mem_placements_list.append({
             "name": m.name,
@@ -377,7 +413,12 @@ def emit_word_ir(
             "smem_bytes": plan.smem_bytes,
             "gmem_bytes_per_inst": plan.gmem_bytes_per_inst,
             "gmem_byte_offset": plan.gmem_byte_offset,
+            "has_init": has_init,
+            "init_byte_offset": init_byte_offset,
+            "init_bytes": init_byte_len,
         })
+    mem_init_blob = b"".join(mem_init_parts)
+    mem_init_bytes = len(mem_init_blob)
 
     # === Offload coldest packed DFF words to single-buffered SoA Shared Memory ===
     smem_pack_slot: dict[int, int] = {}
@@ -441,9 +482,77 @@ def emit_word_ir(
         for isc in initstate_cells:
             bind_bits(isc.connections.get("Y", []), init_st_v, 1)
 
-    # 4. Emit combinational cells
-    for cell in topo_comb:
-        builder.emit_comb_cell(cell, backend_label="word")
+    # 4. Emit combinational cells and virtual async-read $mem_v2 nodes in topological order
+    def _emit_mem_elem_ptr_into(lines_out: list[str], m: dict, addr_i32: str, ptr_name: str) -> str:
+        """Emit GEP for element `(addr_i32, %tid)` of memory `m`, returning its address space ('3' or '1')."""
+        mi, sz, ety = m["m_idx"], m["size"], m["elem_ty"]
+        if m["storage"] == "smem":
+            lines_out.append(
+                f"  {ptr_name} = getelementptr inbounds [{sz} x [{block_size} x {ety}]], "
+                f"ptr addrspace(3) @sh_mem_{mi}, i32 0, i32 {addr_i32}, i32 %tid"
+            )
+            return "3"
+        a64 = next_ssa("ga64")
+        row = next_ssa("grow")
+        eidx = next_ssa("gidx")
+        lines_out.append(f"  {a64} = zext i32 {addr_i32} to i64")
+        lines_out.append(f"  {row} = mul i64 {a64}, %gmem_bdim64")
+        lines_out.append(f"  {eidx} = add i64 {row}, %gmem_tid64")
+        lines_out.append(
+            f"  {ptr_name} = getelementptr inbounds {ety}, ptr addrspace(1) %gmem_base_{mi}, i64 {eidx}"
+        )
+        return "1"
+
+    cur_comb_label = "loop"
+    for node in topo_nodes:
+        if isinstance(node, AsyncMemReadNode):
+            m = mem_meta[node.mem_idx]
+            p = node.port_idx
+            mi, sz, off, mw, abits = m["m_idx"], m["size"], m["offset"], m["width"], m["abits"]
+            ety, ebits, eal = m["elem_ty"], m["elem_bits"], m["elem_align"]
+            c = m["cell"]
+            ab = c.connections["RD_ADDR"][p * abits : (p + 1) * abits]
+            raddr = resize_val(assemble_bits(ab), 32, False)
+            if off != 0:
+                raddr_adj = next_ssa("maradj")
+                body_lines.append(f"  {raddr_adj} = sub i32 {raddr}, {off}")
+                raddr = raddr_adj
+            r_in = next_ssa("marin")
+            body_lines.append(f"  {r_in} = icmp ult i32 {raddr}, {sz}")
+            ld_ok = next_ssa("marok")
+            if m["storage"] == "gmem":
+                ld_lbl = f"mem_ardld_{mi}_{p}"
+                join_lbl = f"mem_ardjoin_{mi}_{p}"
+                prev_blk = cur_comb_label
+                body_lines.append(f"  br i1 {r_in}, label %{ld_lbl}, label %{join_lbl}")
+                body_lines.append(f"{ld_lbl}:")
+                as_num = _emit_mem_elem_ptr_into(body_lines, m, raddr, f"%mard_p_{mi}_{p}")
+                ld_raw = next_ssa("marld")
+                body_lines.append(
+                    f"  {ld_raw} = load {ety}, ptr addrspace({as_num}) %mard_p_{mi}_{p}, align {eal}"
+                )
+                body_lines.append(f"  br label %{join_lbl}")
+                body_lines.append(f"{join_lbl}:")
+                body_lines.append(f"  {ld_ok} = phi {ety} [ 0, %{prev_blk} ], [ {ld_raw}, %{ld_lbl} ]")
+                cur_comb_label = join_lbl
+            else:
+                r_safe = next_ssa("marsf")
+                body_lines.append(f"  {r_safe} = select i1 {r_in}, i32 {raddr}, i32 0")
+                as_num = _emit_mem_elem_ptr_into(body_lines, m, r_safe, f"%mard_p_{mi}_{p}")
+                ld_raw = next_ssa("marld")
+                body_lines.append(
+                    f"  {ld_raw} = load {ety}, ptr addrspace({as_num}) %mard_p_{mi}_{p}, align {eal}"
+                )
+                body_lines.append(f"  {ld_ok} = select i1 {r_in}, {ety} {ld_raw}, {ety} 0")
+            if mw < ebits:
+                cur_val = next_ssa("martr")
+                body_lines.append(f"  {cur_val} = trunc {ety} {ld_ok} to i{mw}")
+            else:
+                cur_val = ld_ok
+            rd_bits = c.connections["RD_DATA"][p * mw : (p + 1) * mw]
+            bind_bits(rd_bits, cur_val, mw)
+        else:
+            builder.emit_comb_cell(node, backend_label="word")
 
     def get_dff_cur_q(idx: int) -> str:
         return get_dff_raw_q(idx)
@@ -607,14 +716,14 @@ def emit_word_ir(
     verify_phi_lines: list[str] = []
     verify_done_lines: list[str] = []
     golden_ir_block = ""
-    loop_back_label = "loop"
+    loop_back_label = cur_comb_label
     if vir_adapter is not None:
         post_lines, loop_back_label = vir_adapter.emit_post_comb(
             netlist,
             assemble_bits,
             resize_val,
             next_ssa,
-            start_label="loop",
+            start_label=cur_comb_label,
             eff_reset_val="%eff_reset",
             active_unfrozen_val=cyc_active_var,
         )
@@ -733,49 +842,101 @@ def emit_word_ir(
                 if ri is not None:
                     dff_init_exprs[idx] = ri
 
-    pre_init_blocks: list[str] = []
-    entry_init_label = "init"
-    large_smem_mems = [m for m in mem_meta if m["storage"] == "smem" and m["size"] > 64]
-    if large_smem_mems:
-        entry_init_label = f"smem_init_hdr_{large_smem_mems[0]['m_idx']}"
-        prev_pred = "entry"
-        for idx_l, m in enumerate(large_smem_mems):
-            mi, sz, ety, eal = m["m_idx"], m["size"], m["elem_ty"], m["elem_align"]
-            next_lbl = (
-                f"smem_init_hdr_{large_smem_mems[idx_l + 1]['m_idx']}"
-                if idx_l + 1 < len(large_smem_mems)
-                else "init"
-            )
-            pre_init_blocks.append(
-                f"smem_init_hdr_{mi}:\n"
-                f"  %sinit_i_{mi} = phi i32 [ 0, %{prev_pred} ], [ %sinit_n_{mi}, %smem_init_hdr_{mi} ]\n"
-                f"  %sinit_p_{mi} = getelementptr inbounds [{sz} x [{block_size} x {ety}]], "
-                f"ptr addrspace(3) @sh_mem_{mi}, i32 0, i32 %sinit_i_{mi}, i32 %tid\n"
-                f"  store {ety} 0, ptr addrspace(3) %sinit_p_{mi}, align {eal}\n"
-                f"  %sinit_n_{mi} = add i32 %sinit_i_{mi}, 1\n"
-                f"  %sinit_c_{mi} = icmp ult i32 %sinit_n_{mi}, {sz}\n"
-                f"  br i1 %sinit_c_{mi}, label %smem_init_hdr_{mi}, label %{next_lbl}\n"
-            )
-            prev_pred = f"smem_init_hdr_{mi}"
+    entry_pre_bounds_lines = vir_adapter.emit_entry_pre_bounds() if vir_adapter is not None else []
+    entry_exit_label = "entry"
+    for _ln in entry_pre_bounds_lines:
+        _s = _ln.strip()
+        if _s.endswith(":") and not _s.startswith(";"):
+            entry_exit_label = _s[:-1]
 
-    shmem_init_lines: list[str] = list(rinit_lines)
+    gmem_base_setup_lines: list[str] = []
     if gmem_mem_bytes_per_inst > 0:
-        shmem_init_lines.append("  %gmem_bid64 = zext i32 %bid to i64")
-        shmem_init_lines.append("  %gmem_bdim64 = zext i32 %bdim to i64")
-        shmem_init_lines.append("  %gmem_tid64 = zext i32 %tid to i64")
-        shmem_init_lines.append("  %gmem_blk_inst = mul i64 %gmem_bid64, %gmem_bdim64")
-        shmem_init_lines.append(f"  %gmem_blk_bytes = mul i64 %gmem_blk_inst, {gmem_mem_bytes_per_inst}")
+        gmem_base_setup_lines.append("  %gmem_bid64 = zext i32 %bid to i64")
+        gmem_base_setup_lines.append("  %gmem_bdim64 = zext i32 %bdim to i64")
+        gmem_base_setup_lines.append("  %gmem_tid64 = zext i32 %tid to i64")
+        gmem_base_setup_lines.append("  %gmem_blk_inst = mul i64 %gmem_bid64, %gmem_bdim64")
+        gmem_base_setup_lines.append(f"  %gmem_blk_bytes = mul i64 %gmem_blk_inst, {gmem_mem_bytes_per_inst}")
         for m in mem_meta:
             if m["storage"] == "gmem":
                 mi = m["m_idx"]
                 moff = m["gmem_byte_offset"]
-                shmem_init_lines.append(f"  %gmem_moff_{mi} = mul i64 %gmem_bdim64, {moff}")
-                shmem_init_lines.append(f"  %gmem_mbase_off_{mi} = add i64 %gmem_blk_bytes, %gmem_moff_{mi}")
-                shmem_init_lines.append(
+                gmem_base_setup_lines.append(f"  %gmem_moff_{mi} = mul i64 %gmem_bdim64, {moff}")
+                gmem_base_setup_lines.append(f"  %gmem_mbase_off_{mi} = add i64 %gmem_blk_bytes, %gmem_moff_{mi}")
+                gmem_base_setup_lines.append(
                     f"  %gmem_base_{mi} = getelementptr inbounds i8, ptr addrspace(1) %gmem_scratch, i64 %gmem_mbase_off_{mi}"
                 )
+
+    pre_init_blocks: list[str] = []
+    entry_init_label = "init"
+    loop_init_mems = [m for m in mem_meta if m["has_init"] or (m["storage"] == "smem" and m["size"] > 64)]
+    gmem_setup_in_pre_init = bool(
+        gmem_base_setup_lines and any(m["storage"] == "gmem" for m in loop_init_mems)
+    )
+    if loop_init_mems:
+        prev_pred = entry_exit_label
+        if gmem_setup_in_pre_init:
+            entry_init_label = "gmem_init_setup"
+            first_loop_lbl = f"smem_init_hdr_{loop_init_mems[0]['m_idx']}"
+            pre_init_blocks.append(
+                "gmem_init_setup:\n"
+                + "\n".join(gmem_base_setup_lines)
+                + f"\n  br label %{first_loop_lbl}\n"
+            )
+            prev_pred = "gmem_init_setup"
+        else:
+            entry_init_label = f"smem_init_hdr_{loop_init_mems[0]['m_idx']}"
+        for idx_l, m in enumerate(loop_init_mems):
+            mi, sz, ety, eal = m["m_idx"], m["size"], m["elem_ty"], m["elem_align"]
+            next_lbl = (
+                f"smem_init_hdr_{loop_init_mems[idx_l + 1]['m_idx']}"
+                if idx_l + 1 < len(loop_init_mems)
+                else "init"
+            )
+            blk_lines = [
+                f"smem_init_hdr_{mi}:",
+                f"  %sinit_i_{mi} = phi i32 [ 0, %{prev_pred} ], [ %sinit_n_{mi}, %smem_init_hdr_{mi} ]",
+            ]
+            if m["has_init"]:
+                ioff = m["init_byte_offset"]
+                blk_lines.append(
+                    f"  %sinit_tbase_{mi} = getelementptr inbounds i8, ptr addrspace(1) %mem_init_buf, i64 {ioff}"
+                )
+                blk_lines.append(f"  %sinit_i64_{mi} = zext i32 %sinit_i_{mi} to i64")
+                blk_lines.append(
+                    f"  %sinit_tp_{mi} = getelementptr inbounds {ety}, ptr addrspace(1) %sinit_tbase_{mi}, i64 %sinit_i64_{mi}"
+                )
+                blk_lines.append(
+                    f"  %sinit_val_{mi} = load {ety}, ptr addrspace(1) %sinit_tp_{mi}, align {eal}"
+                )
+                val_expr = f"%sinit_val_{mi}"
+            else:
+                val_expr = "0"
+            if m["storage"] == "smem":
+                blk_lines.append(
+                    f"  %sinit_p_{mi} = getelementptr inbounds [{sz} x [{block_size} x {ety}]], "
+                    f"ptr addrspace(3) @sh_mem_{mi}, i32 0, i32 %sinit_i_{mi}, i32 %tid"
+                )
+                blk_lines.append(f"  store {ety} {val_expr}, ptr addrspace(3) %sinit_p_{mi}, align {eal}")
+            else:
+                if not m["has_init"]:
+                    blk_lines.append(f"  %sinit_i64_{mi} = zext i32 %sinit_i_{mi} to i64")
+                blk_lines.append(f"  %sinit_grow_{mi} = mul i64 %sinit_i64_{mi}, %gmem_bdim64")
+                blk_lines.append(f"  %sinit_gidx_{mi} = add i64 %sinit_grow_{mi}, %gmem_tid64")
+                blk_lines.append(
+                    f"  %sinit_gp_{mi} = getelementptr inbounds {ety}, ptr addrspace(1) %gmem_base_{mi}, i64 %sinit_gidx_{mi}"
+                )
+                blk_lines.append(f"  store {ety} {val_expr}, ptr addrspace(1) %sinit_gp_{mi}, align {eal}")
+            blk_lines.append(f"  %sinit_n_{mi} = add i32 %sinit_i_{mi}, 1")
+            blk_lines.append(f"  %sinit_c_{mi} = icmp ult i32 %sinit_n_{mi}, {sz}")
+            blk_lines.append(f"  br i1 %sinit_c_{mi}, label %smem_init_hdr_{mi}, label %{next_lbl}\n")
+            pre_init_blocks.append("\n".join(blk_lines))
+            prev_pred = f"smem_init_hdr_{mi}"
+
+    shmem_init_lines: list[str] = list(rinit_lines)
+    if gmem_base_setup_lines and not gmem_setup_in_pre_init:
+        shmem_init_lines.extend(gmem_base_setup_lines)
     for m in mem_meta:
-        if m["storage"] != "smem" or m["size"] > 64:
+        if m["storage"] != "smem" or m["size"] > 64 or m["has_init"]:
             continue
         mi, sz, ety, eal = m["m_idx"], m["size"], m["elem_ty"], m["elem_align"]
         for a in range(sz):
@@ -815,24 +976,7 @@ def emit_word_ir(
     mem_tail_lines: list[str] = []
 
     def _emit_mem_elem_ptr(m: dict, addr_i32: str, ptr_name: str) -> str:
-        """Emit GEP for element `(addr_i32, %tid)` of memory `m`, returning its address space ('3' or '1')."""
-        mi, sz, ety = m["m_idx"], m["size"], m["elem_ty"]
-        if m["storage"] == "smem":
-            mem_tail_lines.append(
-                f"  {ptr_name} = getelementptr inbounds [{sz} x [{block_size} x {ety}]], "
-                f"ptr addrspace(3) @sh_mem_{mi}, i32 0, i32 {addr_i32}, i32 %tid"
-            )
-            return "3"
-        a64 = next_ssa("ga64")
-        row = next_ssa("grow")
-        eidx = next_ssa("gidx")
-        mem_tail_lines.append(f"  {a64} = zext i32 {addr_i32} to i64")
-        mem_tail_lines.append(f"  {row} = mul i64 {a64}, %gmem_bdim64")
-        mem_tail_lines.append(f"  {eidx} = add i64 {row}, %gmem_tid64")
-        mem_tail_lines.append(
-            f"  {ptr_name} = getelementptr inbounds {ety}, ptr addrspace(1) %gmem_base_{mi}, i64 {eidx}"
-        )
-        return "1"
+        return _emit_mem_elem_ptr_into(mem_tail_lines, m, addr_i32, ptr_name)
 
     cur_blk_label = loop_back_label
 
@@ -925,8 +1069,9 @@ def emit_word_ir(
         wr_label = f"mem_wr_{mi}"
         rd_label = f"mem_rd_{mi}"
         trans_mask = m["rd_trans_mask"]
-        pre_wr_ports = [p for p in range(m["rd_ports"]) if not ((trans_mask >> p) & 1)]
-        post_wr_ports = [p for p in range(m["rd_ports"]) if ((trans_mask >> p) & 1)]
+        sync_ports = [p for p in range(m["rd_ports"]) if m["rd_sync_ports"][p]]
+        pre_wr_ports = [p for p in sync_ports if not ((trans_mask >> p) & 1)]
+        post_wr_ports = [p for p in sync_ports if ((trans_mask >> p) & 1)]
 
         # 1) Non-transparent (read-first) read ports execute BEFORE the write
         for p in pre_wr_ports:
@@ -1001,6 +1146,8 @@ def emit_word_ir(
     for m in mem_meta:
         mi, mw = m["m_idx"], m["width"]
         for p in range(m["rd_ports"]):
+            if not m["rd_sync_ports"][p]:
+                continue
             rd_iv = (m["rd_init_all"] >> (p * mw)) & ((1 << mw) - 1)
             phi_lines.append(
                 f"  %mem_rd_{mi}_{p} = phi i{mw} [ {rd_iv}, %init ], [ %mem_rd_next_{mi}_{p}, %{loop_back_label} ]"
@@ -1023,18 +1170,22 @@ def emit_word_ir(
         out_sig_idx_var = "%local_gid"
         if gmem_mem_bytes_per_inst > 0:
             extra_kernel_params += ",\n    ptr addrspace(1) %gmem_scratch"
+        if mem_init_bytes > 0:
+            extra_kernel_params += ",\n    ptr addrspace(1) %mem_init_buf"
     elif gmem_mem_bytes_per_inst > 0:
         extra_kernel_params = ",\n    i32 %inst_offset,\n    ptr addrspace(1) %gmem_scratch"
+        if mem_init_bytes > 0:
+            extra_kernel_params += ",\n    ptr addrspace(1) %mem_init_buf"
         gid_calc_lines = "  %local_gid = add i32 %off, %tid\n  %gid = add i32 %local_gid, %inst_offset"
         out_sig_idx_var = "%local_gid"
     else:
-        extra_kernel_params = ""
+        extra_kernel_params = ",\n    ptr addrspace(1) %mem_init_buf" if mem_init_bytes > 0 else ""
         gid_calc_lines = "  %gid = add i32 %off, %tid"
         out_sig_idx_var = "%gid"
     pre_init_ir = ("\n" + "\n".join(pre_init_blocks)) if pre_init_blocks else ""
     done_tail = "\n".join(verify_done_lines) if has_verify else "  br label %exit"
     entry_allocas = "\n".join(vir_adapter.emit_entry_allocas()) if vir_adapter is not None else ""
-    entry_pre_bounds = "\n".join(vir_adapter.emit_entry_pre_bounds()) if vir_adapter is not None else ""
+    entry_pre_bounds = "\n".join(entry_pre_bounds_lines)
     oob_label = "oob_done" if (vir_adapter is not None and vir_adapter.needs_block_barrier) else "exit"
 
     if mid_reset_prob > 0.0:
@@ -1191,4 +1342,6 @@ exit:
         reset_aliases=dict(netlist.reset_aliases),
         gmem_mem_bytes_per_inst=gmem_mem_bytes_per_inst,
         mem_placements=tuple(mem_placements_list),
+        mem_init_blob=mem_init_blob,
+        mem_init_bytes=mem_init_bytes,
     )

@@ -138,20 +138,28 @@ def test_mixed_rom_and_writable_ram_preserves_ram_mem_v2(tmp_path: Path) -> None
 
 
 @pytest.mark.skipif(not _HAS_YOSYS, reason="Requires yosys")
-def test_writable_nonzero_init_ram_rejected(tmp_path: Path) -> None:
+def test_writable_nonzero_init_ram_supported(tmp_path: Path) -> None:
     sv = tmp_path / "writable_nonzero_init_ram.sv"
     sv.write_text(WRITABLE_NONZERO_INIT_RAM_SV, encoding="utf-8")
 
     sres = synthesize_design([sv], "writable_nonzero_init_ram", tmp_path / "synth", mode="word")
     nl = load_yosys_json(sres.netlist_path, top="writable_nonzero_init_ram")
     assert len(nl.mem_cells) == 1
-    with pytest.raises(ValueError, match="non-zero INIT"):
-        nl.validate_synchronous_semantics()
+    nl.validate_synchronous_semantics()
 
     rep = inspect_design([sv], top="writable_nonzero_init_ram")
-    assert rep.simulatable is False
-    assert any("non-zero INIT" in iss for iss in rep.issues), rep.issues
+    assert rep.simulatable is True, rep.issues
+    assert rep.mem_cells == 1
 
-    for mode in ("word", "auto"):
-        with pytest.raises(ValueError, match="non-zero INIT"):
-            compile_design([sv], top="writable_nonzero_init_ram", out_dir=tmp_path / f"out_{mode}", mode=mode)
+    if _HAS_YOSYS_LLVM:
+        for mode in ("word", "auto"):
+            art = compile_design(
+                [sv],
+                top="writable_nonzero_init_ram",
+                out_dir=tmp_path / f"out_{mode}",
+                mode=mode,
+                arch="sm_89",
+            )
+            assert art.mode == "word"
+            assert art.stats["mem_init_bytes"] > 0
+            assert art.ptx.is_file()

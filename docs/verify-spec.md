@@ -163,9 +163,9 @@ IDENT       := [A-Za-z_][A-Za-z0-9_]* ;
 For each cycle `cyc ∈ [0, reset_cycles + cycles - 1]` (`is_active = cyc >= reset_cycles`):
 1. **Reset evaluation**: `eff_reset = (!is_active) || mid_reset_hit`.
 2. **Phase A (Moore input drive)**: Invoke each Actor's `actor_drive(ctx, act_in)` (forcing `reset_val` if Actor is in reset per `reset_policy`); advance `StreamDriver`/`ReadyDriver`/`ConstDriver`/`InputConstraint`/`default_undriven`; record `.tape` pins if active.
-3. **DUT combinational evaluation**: Compute combinational outputs from current DFF `Q` and effective inputs.
+3. **DUT combinational evaluation**: Compute combinational outputs (and asynchronous `$mem_v2` reads where `RD_CLK_ENABLE[p] == 0`, reading pre-posedge memory state in topological order) from current DFF `Q` and effective inputs.
 4. **Phase B (sampling, checks & step)**: Filter RTL `$assume` violations → repack inputs/outputs & invoke `actor_step` (re-initializing on reset while preserving `rng_ctr` on mid-reset) → check `stop_on_all_done` (freezes lane starting next cycle) → `compare()` → assertions & RTL `$assert` → coverpoints/crosses/witnesses → update `prev(port)`.
-5. **DUT clock edge**: Latch next-cycle DFF `Q` and `$mem_v2` writes.
+5. **DUT clock edge**: Latch next-cycle DFF `Q`, synchronous `$mem_v2` reads (read-first before write, write-first after write), and `$mem_v2` writes (SMEM or coalesced GMEM; writable non-zero `INIT` templates are broadcast per instance prior to cycle 0, and `$readmemh`/`$readmemb` data files are tracked in M2 `resolved_deps`).
 
 ### 5.2 Bare-Metal Actor C-ABI (`from_c` / `from_llvm` / `from_sidecar`)
 
@@ -236,6 +236,7 @@ int32_t <name>_step (void *ctx, const void *dut_in, const void *dut_out);
 | | `RTLJ_ABI_UNRESOLVED_SYMBOL` | Illegal unresolved external symbol in CPU host `.o` |
 | **CPU Backend** | `RTLJ_CPU_UNSUPPORTED_FEATURE` | GPU-only feature used with `backend="cpu"` |
 | | `RTLJ_DEP_GRAPH_DIVERGENCE` | Synthesis and Verilator dependency graphs diverged |
+| | `RTLJ_READMEM_PROVENANCE_MISMATCH` | `$readmem*` data file missing or modified after CPU compilation |
 | **Params, Metrics & Plugins** | `RTLJ_PARAM_INVALID_DECL` | Invalid `runtime_params` declaration or missing trailing `params` argument |
 | | `RTLJ_PARAM_READONLY` | Attempted write/mutation on read-only `params` |
 | | `RTLJ_PARAM_INDEX_OOB` | Constant `params[k]` index outside `[0, K-1]` |
