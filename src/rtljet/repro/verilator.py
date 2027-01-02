@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -1168,6 +1169,10 @@ def _build_cached_verilator_binary(
     user_keys = {d.split("=", 1)[0].strip() for d in defines}
     eff_defines = [*(d for d in recipe_defines if d.split("=", 1)[0].strip() not in user_keys), *defines]
 
+    verilator_ver_str = _verilator_version(verilator_exe, deadline=deadline)
+    ver_major_m = re.search(r"Verilator\s+(\d+)\.", verilator_ver_str)
+    ver_major = int(ver_major_m.group(1)) if ver_major_m else 0
+
     base_flags: list[str] = [
         "--cc",
         "--exe",
@@ -1179,6 +1184,7 @@ def _build_cached_verilator_binary(
         "--x-assign",
         "0",
         *merged_extra_flags,
+        *(("-Wno-USEBEFOREDECL",) if ver_major >= 5 else ()),
         "-Wno-fatal",
         "--top-module",
         top,
@@ -1221,7 +1227,7 @@ def _build_cached_verilator_binary(
     ]
     all_digests = (*link_digests, *extra_artifact_digests)
     key = compute_verilator_cache_key(
-        verilator_version=_verilator_version(verilator_exe, deadline=deadline),
+        verilator_version=verilator_ver_str,
         top=top,
         flags=base_flags,
         cpp_src=cpp_src,

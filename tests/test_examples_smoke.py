@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from rtljet import detect_gpu, inspect_design
+from rtljet import detect_gpu
 from rtljet.frontend.yosys import find_yosys
 from rtljet.toolchain import find_tool, find_verilator
 
@@ -47,13 +47,10 @@ def test_examples_cpu_smoke(tmp_path: Path) -> None:
     assert "passed=False" in p1_bug.stdout and "parity_ok=True" in p1_bug.stdout
     assert vcd_out.is_file() and vcd_out.with_suffix(".tape").is_file()
 
-    # 02: CRC64 Stream (CPU-only hosts still validate slang filelist & inspectability)
-    rep = inspect_design(
-        filelists_rel=[EXAMPLES_DIR / "02_crc64_stream" / "rtl" / "crc64_ip.f"],
-        top="crc64_stream",
-        frontend="slang",
-    )
-    assert rep.module == "crc64_stream" and rep.capabilities["word"]["tape_repro"]
+    # 02: CRC64 Stream (CPU end-to-end with drive_stream + align='ordered')
+    p2 = _run_example("02_crc64_stream/bench.py", ["--backend", "cpu", "--instances", "16", "--frames", "4"], cwd=tmp_path)
+    assert p2.returncode == 0, p2.stderr + p2.stdout
+    assert "passed=True" in p2.stdout
 
     # 03: APB4 stdlib sequencer + slave BFM (CPU)
     p3 = _run_example("03_apb3_sram_bfm/bench.py", ["--backend", "cpu", "--instances", "4", "--cycles", "64"], cwd=tmp_path)

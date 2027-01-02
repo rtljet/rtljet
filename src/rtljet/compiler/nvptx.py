@@ -955,6 +955,8 @@ def compile_design(
             "uniform_pack_words": emit.uniform_pack_words,
             "mem_cells": emit.mem_cells,
             "shmem_bytes": emit.shmem_bytes,
+            "gmem_mem_bytes_per_inst": emit.gmem_mem_bytes_per_inst,
+            "mem_placements": list(emit.mem_placements),
             "block_size": resolved_bs,
             "kway": kway_meta.get("kway", 1),
             "cut_words": kway_meta.get("cut_words", 0),

@@ -679,16 +679,7 @@ def test_cpu_negative_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(ValueError, match="RTLJ_CPU_UNSUPPORTED_FEATURE"):
         tb_cr.run(instances=4, cycles=8, out_dir=tmp_path / "x", backend="cpu")
 
-    # 4. align="ordered" rejected
-    ref_c = tmp_path / "ref_o.c"
-    ref_c.write_text("#include <stdint.h>\nuint32_t r(uint32_t d){return d;}\n", encoding="utf-8")
-    tb_ord = Bench(sources=[dut_sv], top="simple_reg")
-    tb_ord.compare(RefModel.from_c(ref_c, entry="r", inputs={"d": "d"}, outputs={"out": "q"}), name="co", align="ordered")
-    with pytest.raises(ValueError, match="RTLJ_CPU_UNSUPPORTED_FEATURE"):
-        tb_ord.run(instances=4, cycles=8, out_dir=tmp_path / "o", backend="cpu")
-
-
-    # 6. Stage 1 rejects libc/libm calls; Host .o nm -u audit catches unresolved symbols
+    # 4. Stage 1 rejects libc/libm calls; Host .o nm -u audit catches unresolved symbols
     bad_c = tmp_path / "bad_libc.c"
     bad_c.write_text(
         """\

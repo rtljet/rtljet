@@ -414,6 +414,30 @@ class CudaContext:
             return num_blocks.value
         return 1
 
+    def alloc_bytes(self, num_bytes: int) -> ctypes.c_uint64:
+        dptr = ctypes.c_uint64()
+        _check(self.lib, "cuMemAlloc_v2", self.lib.cuMemAlloc_v2(ctypes.byref(dptr), ctypes.c_size_t(max(1, int(num_bytes)))))
+        return dptr
+
+    def zero_bytes(self, dptr: ctypes.c_uint64, num_bytes: int) -> None:
+        if num_bytes > 0:
+            _check(
+                self.lib,
+                "cuMemsetD8_v2",
+                self.lib.cuMemsetD8_v2(dptr, ctypes.c_uint8(0), ctypes.c_size_t(int(num_bytes))),
+            )
+
+    def get_mem_info(self) -> tuple[int, int]:
+        """Return (free_bytes, total_bytes) of GPU VRAM for the current CUDA context."""
+        free_b = ctypes.c_size_t()
+        total_b = ctypes.c_size_t()
+        _check(
+            self.lib,
+            "cuMemGetInfo_v2",
+            self.lib.cuMemGetInfo_v2(ctypes.byref(free_b), ctypes.byref(total_b)),
+        )
+        return int(free_b.value), int(total_b.value)
+
     def alloc_u32(self, count: int) -> ctypes.c_uint64:
         dptr = ctypes.c_uint64()
         _check(self.lib, "cuMemAlloc_v2", self.lib.cuMemAlloc_v2(ctypes.byref(dptr), ctypes.c_size_t(count * 4)))
@@ -522,3 +546,60 @@ class CudaContext:
         finally:
             self.lib.cuEventDestroy_v2(ev_start)
             self.lib.cuEventDestroy_v2(ev_end)
+
+
+def check_vram_budget(
+    ctx: CudaContext,
+    required_bytes: int,
+    *,
+    bytes_per_inst: int,
+    instances: int,
+    block_size: int,
+    existing_bytes: int = 0,
+    max_free_fraction: float = 0.90,
+) -> None:
+    """Validate that allocating `required_bytes` of GMEM scratch fits within available GPU VRAM."""
+    additional_bytes = max(0, int(required_bytes) - int(existing_bytes))
+    if additional_bytes <= 0:
+        return
+    free_vram, total_vram = ctx.get_mem_info()
+    budget = int(free_vram * max_free_fraction)
+    if additional_bytes > budget:
+        bpi = max(1, int(bytes_per_inst))
+        bs = max(1, int(block_size))
+        avail_total = budget + int(existing_bytes)
+        max_inst = ((avail_total // bpi) // bs) * bs
+        raise RuntimeError(
+            f"RTLJ_MEM_VRAM_BUDGET: Spilled $mem_v2 global-memory scratch requires "
+            f"{required_bytes} B ({required_bytes / (1024 * 1024):.1f} MiB) for "
+            f"instances={instances} ({bytes_per_inst} B/inst, block_size={block_size}), "
+            f"exceeding {int(max_free_fraction * 100)}% of available GPU VRAM "
+            f"({free_vram} B free / {total_vram} B total); reduce instances to <= {max_inst}."
+        )
+
+
+def compute_gmem_wave_instances(
+    instances: int,
+    block_size: int,
+    gmem_mem_bytes_per_inst: int,
+    l2_cache_bytes: int,
+    *,
+    l2_fraction: float = 0.65,
+) -> int:
+    """Choose a balanced per-wave instance count so spilled `$mem_v2` GMEM stays resident in GPU L2.
+
+    Returns ``instances`` unchanged when no GMEM spill is active, L2 size is unknown, or the
+    entire run already fits within ``l2_fraction * l2_cache_bytes``. Otherwise partitions the
+    blocks into evenly balanced waves (each a multiple of ``block_size``) so large instance
+    counts do not thrash L2 cache.
+    """
+    if instances <= 0 or block_size <= 0 or gmem_mem_bytes_per_inst <= 0 or l2_cache_bytes <= 0:
+        return instances
+    budget_bytes = int(l2_cache_bytes * l2_fraction)
+    max_wave_blocks = max(1, (budget_bytes // gmem_mem_bytes_per_inst) // block_size)
+    total_blocks = (instances + block_size - 1) // block_size
+    if total_blocks <= max_wave_blocks:
+        return instances
+    num_waves = (total_blocks + max_wave_blocks - 1) // max_wave_blocks
+    wave_blocks = (total_blocks + num_waves - 1) // num_waves
+    return min(instances, wave_blocks * block_size)

@@ -8,7 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from rtljet.compiler.capabilities import SUPPORTED_WORD_COMB_TYPES, capability_matrix_dict
+from rtljet.compiler.capabilities import (
+    CUDA_STATIC_SMEM_LIMIT_BYTES,
+    SUPPORTED_WORD_COMB_TYPES,
+    capability_matrix_dict,
+    plan_mem_v2_storage,
+)
 from rtljet.frontend.filelist import resolve_design_inputs, validate_top_identifier
 from rtljet.frontend.netlist import (
     LATCH_TYPES,
@@ -57,6 +62,7 @@ class InspectReport:
     estimated_shmem_bytes: int
     estimated_regs_per_thread: int
     recommended_mode: str
+    estimated_gmem_mem_bytes_per_inst: int = 0
     kway_prediction: dict[str, int] = field(default_factory=dict)
     capabilities: dict[str, dict[str, bool]] = field(default_factory=dict)
     clock_aliases: dict[str, str] = field(default_factory=dict)
@@ -96,6 +102,7 @@ class InspectReport:
             "unsupported_cells": list(self.unsupported_cells),
             "estimated_pack_words": self.estimated_pack_words,
             "estimated_shmem_bytes": self.estimated_shmem_bytes,
+            "estimated_gmem_mem_bytes_per_inst": self.estimated_gmem_mem_bytes_per_inst,
             "estimated_regs_per_thread": self.estimated_regs_per_thread,
             "recommended_mode": self.recommended_mode,
             "kway_prediction": dict(self.kway_prediction),
@@ -120,7 +127,12 @@ class InspectReport:
             f"  cells:      comb={self.comb_cells} dffs={self.dff_cells} (ff_bits={self.ff_bits}) mems={self.mem_cells}",
             f"  unreset_ff: {self.unreset_dff_cells} cells ({self.unreset_dff_bits} bits)",
             f"  resources:  pack_words~={self.estimated_pack_words} shmem~={self.estimated_shmem_bytes} B "
-            f"regs/thread~={self.estimated_regs_per_thread}",
+            + (
+                f"gmem/inst~={self.estimated_gmem_mem_bytes_per_inst} B "
+                if self.estimated_gmem_mem_bytes_per_inst > 0
+                else ""
+            )
+            + f"regs/thread~={self.estimated_regs_per_thread}",
         ]
         if self.kway_prediction:
             kp = self.kway_prediction
@@ -258,17 +270,19 @@ def _collect_inspect_hints(
             "if they are asynchronous CDC domains, isolate a single-clock submodule with --top <submodule>."
         )
 
-    # 2. Reset topology hints: strictly require scalar primary inputs with known matching polarity before suggesting --reset-alias
+    # 2. Reset topology hints: strictly require scalar primary inputs with known matching polarity before suggesting --reset-alias.
+    #    Only internally-driven ASYNCHRONOUS resets (ARST / async R / $mem_v2 RD_ARST) are illegal in RTLJet;
+    #    internally-driven synchronous resets (SRST / $_SDFF* R / RD_SRST) are legal synchronous logic (e.g. `if (flush) q <= 0;`).
     primary_rst_pols: dict[str, set[bool]] = {}
     non_primary_rst_bits: list[int | str] = []
 
-    def _record_reset_bit(bit: int | str, is_low: bool | None) -> None:
+    def _record_reset_bit(bit: int | str, is_low: bool | None, *, is_async: bool) -> None:
         if isinstance(bit, int) and bit in scalar_in_bit_to_port:
             pname = scalar_in_bit_to_port[bit]
             s = primary_rst_pols.setdefault(pname, set())
             if is_low is not None:
                 s.add(is_low)
-        else:
+        elif is_async:
             non_primary_rst_bits.append(bit)
 
     for d in netlist.dff_cells:
@@ -285,7 +299,10 @@ def _collect_inspect_hints(
                 pol_low = True
             elif t.startswith("$_") and ("_PP" in t or "_NP" in t):
                 pol_low = False
-            _record_reset_bit(rbit, pol_low)
+            is_async_pin = (r_port == "ARST") or (
+                r_port == "R" and t.startswith("$_DFF") and not t.startswith("$_SDFF")
+            )
+            _record_reset_bit(rbit, pol_low, is_async=is_async_pin)
 
     # Unwrap Yosys memory_dff's single-stage inverter ($logic_not/$not/$_NOT_) inserted when an
     # active-low scalar primary-input reset drives $mem_v2's fixed active-high RD_SRST pin.
@@ -307,13 +324,13 @@ def _collect_inspect_hints(
         if parse_param_int(m.parameters.get("RD_PORTS", 0)) > 0:
             for b in m.connections.get("RD_ARST", []):
                 if isinstance(b, int) or b == "1":
-                    _record_reset_bit(b, False)
+                    _record_reset_bit(b, False, is_async=True)
             for b in m.connections.get("RD_SRST", []):
                 if isinstance(b, int):
                     if b not in scalar_in_bit_to_port and b in inv_primary_bit:
-                        _record_reset_bit(inv_primary_bit[b], True)
+                        _record_reset_bit(inv_primary_bit[b], True, is_async=False)
                     else:
-                        _record_reset_bit(b, False)
+                        _record_reset_bit(b, False, is_async=False)
 
     conflicting_single_rst = sorted(p for p, pset in primary_rst_pols.items() if len(pset) > 1)
     if non_primary_rst_bits:
@@ -514,6 +531,13 @@ def inspect_netlist(
             "run via rtljet.Bench to evaluate $assert/$assume/$cover/$print/$initstate on GPU"
         )
 
+    # Warn on vacuous 0-cell netlists (e.g. default parameters elaborating to an empty shell)
+    if stats.comb_cells == 0 and stats.dff_cells == 0 and stats.mem_cells == 0:
+        warnings.append(
+            f"Vacuous netlist: module '{netlist.module_name}' elaborated to 0 cells "
+            "(0 comb, 0 DFF, 0 mem); check top-level parameters or unused/unconnected outputs"
+        )
+
     # Unreset DFF accounting
     unreset_cells = 0
     unreset_bits = 0
@@ -533,16 +557,36 @@ def inspect_netlist(
     est_pack_words = (narrow_bits + 31) // 32 if narrow_bits > 0 else 0
     total_state_words = est_pack_words + wide_words
 
-    mem_shmem = sum(parse_param_int(m.parameters.get("SIZE", 0)) * block_size * 4 for m in netlist.mem_cells)
+    raw_mem_specs = [
+        (parse_param_int(m.parameters.get("SIZE", 0)), parse_param_int(m.parameters.get("WIDTH", 32)))
+        for m in netlist.mem_cells
+    ]
+    mem_plans, mem_shmem, est_gmem_per_inst = plan_mem_v2_storage(
+        raw_mem_specs,
+        block_size=block_size,
+        base_shmem_bytes=0,
+        smem_budget_bytes=CUDA_STATIC_SMEM_LIMIT_BYTES,
+    )
     offload_slots = max(0, total_state_words - 40) if total_state_words > 48 else 0
-    est_shmem = mem_shmem + min(offload_slots, est_pack_words) * block_size * 4
-    if est_shmem > 48 * 1024:
+    max_offload_bytes = max(0, 32768 - mem_shmem)
+    slot_bytes = block_size * 4
+    max_offload_slots = max_offload_bytes // slot_bytes if slot_bytes > 0 else 0
+    actual_offload_slots = min(offload_slots, est_pack_words, max_offload_slots)
+    est_shmem = mem_shmem + actual_offload_slots * slot_bytes
+    if est_gmem_per_inst > 0:
+        n_gmem = sum(1 for p in mem_plans if p.storage == "gmem")
+        vram_64k_mib = (est_gmem_per_inst * 65536) / (1024 * 1024)
+        warnings.append(
+            f"Global memory spill active: {n_gmem} $mem_v2 cell(s) exceed 48 KiB SMEM at block_size={block_size} "
+            f"and will use coalesced global memory ({est_gmem_per_inst} B/inst; ~{vram_64k_mib:.1f} MiB VRAM at 65536 instances)"
+        )
+    if est_shmem > CUDA_STATIC_SMEM_LIMIT_BYTES:
         warnings.append(f"Estimated shared memory ({est_shmem} B) exceeds 48 KB CUDA limit at block_size={block_size}")
 
     if stats.recommended_mode == "bitsliced":
         est_regs = min(255, 48 + stats.ff_bits + min(8, max(1, (stats.input_bits + 31) // 32)) * 32)
     else:
-        est_regs = min(255, 24 + (total_state_words - min(offload_slots, est_pack_words)) + min(64, stats.comb_cells // 8))
+        est_regs = min(255, 24 + (total_state_words - actual_offload_slots) + min(64, stats.comb_cells // 8))
 
     # Optional K-way cut prediction when recommended_mode == "warp-kway" or ff_bits > 600
     kway_pred: dict[str, int] = {}
@@ -586,6 +630,7 @@ def inspect_netlist(
         unsupported_cells=tuple(sorted(unsupported)),
         estimated_pack_words=est_pack_words,
         estimated_shmem_bytes=est_shmem,
+        estimated_gmem_mem_bytes_per_inst=est_gmem_per_inst,
         estimated_regs_per_thread=est_regs,
         recommended_mode=stats.recommended_mode,
         kway_prediction=kway_pred,

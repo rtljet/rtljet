@@ -9,7 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from rtljet.runtime.cuda import CudaContext, CudaDeviceInfo, detect_gpu
+from rtljet.runtime.cuda import (
+    CudaContext,
+    CudaDeviceInfo,
+    check_vram_budget,
+    compute_gmem_wave_instances,
+    detect_gpu,
+)
 
 _RE_REGS = re.compile(r"Used\s+(\d+)\s+registers", re.IGNORECASE)
 _RE_SPILL_STORE = re.compile(r"(\d+)\s+bytes\s+spill\s+stores", re.IGNORECASE)
@@ -176,8 +182,8 @@ def _resolve_kernel_spec(
     mode: str | None = None,
     kernel_name: str | None = None,
     prefer_ptx: bool = False,
-) -> tuple[Path, str, str, str, int | None, int, int]:
-    """Return (kernel_path, mode, module_name, kernel_name, compiled_block_size, shmem_bytes, kway)."""
+) -> tuple[Path, str, str, str, int | None, int, int, int]:
+    """Return (kernel_path, mode, module_name, kernel_name, compiled_block_size, shmem_bytes, kway, gmem_mem_bytes_per_inst)."""
     p = Path(target).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Kernel or manifest not found: {p}")
@@ -201,6 +207,7 @@ def _resolve_kernel_spec(
         compiled_bs = manifest.get("block_size")
         shmem_bytes = int(manifest.get("shmem_bytes", 0))
         kway = int(manifest.get("kway", 1))
+        gmem_mem_bytes_per_inst = int(manifest.get("gmem_mem_bytes_per_inst", 0))
         manifest_mode = manifest["mode"]
         if mode is not None and mode != manifest_mode:
             raise ValueError(
@@ -215,6 +222,7 @@ def _resolve_kernel_spec(
             int(compiled_bs) if compiled_bs is not None else None,
             shmem_bytes,
             kway,
+            gmem_mem_bytes_per_inst,
         )
 
     inferred_mode = mode
@@ -230,7 +238,20 @@ def _resolve_kernel_spec(
             f"warp-kway kernel '{p.name}' must be launched via its .manifest.json "
             "(kway and exact block_size are baked into the compiled kernel)"
         )
-    return (p, inferred_mode, p.stem, kernel_name or "rtljet_sim_batch", None, 0, 1)
+    kname_resolved = kernel_name or "rtljet_sim_batch"
+    if p.suffix.lower() == ".ptx":
+        ptx_head = p.read_text(encoding="utf-8", errors="ignore")
+        m_entry = re.search(
+            rf"\.entry\s+{re.escape(kname_resolved)}\s*\(([^)]*)\)",
+            ptx_head,
+            re.DOTALL,
+        )
+        if m_entry and len(re.findall(r"\.param\b", m_entry.group(1))) > 4:
+            raise ValueError(
+                f"Kernel '{p.name}' requires extra parameters (e.g. spilled $mem_v2 global-memory scratch); "
+                "launch via its .manifest.json instead of a bare .ptx path."
+            )
+    return (p, inferred_mode, p.stem, kname_resolved, None, 0, 1, 0)
 
 
 def run_batch(
@@ -254,7 +275,16 @@ def run_batch(
     max_registers = _validate_max_registers(max_registers)
 
     prefer_ptx = max_registers is not None
-    kernel_path, resolved_mode, mod_name, kname, compiled_bs, shmem_bytes, kway = _resolve_kernel_spec(
+    (
+        kernel_path,
+        resolved_mode,
+        mod_name,
+        kname,
+        compiled_bs,
+        shmem_bytes,
+        kway,
+        gmem_mem_bytes_per_inst,
+    ) = _resolve_kernel_spec(
         target, mode=mode, kernel_name=kernel_name, prefer_ptx=prefer_ptx
     )
 
@@ -327,22 +357,71 @@ def run_batch(
 
             fn = ctx.get_function(mod, kname)
             d_out = ctx.alloc_u32(instances)
+            d_gmem = ctypes.c_uint64(0)
+            wave_gmem_bytes = 0
             try:
-                a0 = ctypes.c_uint32(instances)
-                a1 = ctypes.c_uint32(cycles)
-                a2 = ctypes.c_uint32(seed & 0xFFFFFFFF)
-                a3 = ctypes.c_uint64(d_out.value)
-                arg_ptrs = (
-                    ctypes.addressof(a0),
-                    ctypes.addressof(a1),
-                    ctypes.addressof(a2),
-                    ctypes.addressof(a3),
-                )
-                if warmup:
-                    ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
-                elapsed_ms = ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
+                if gmem_mem_bytes_per_inst > 0:
+                    wave_inst = compute_gmem_wave_instances(
+                        instances,
+                        resolved_bs,
+                        gmem_mem_bytes_per_inst,
+                        gpu_info.l2_cache_bytes,
+                    )
+                    wave_grid_x = (wave_inst + resolved_bs - 1) // resolved_bs
+                    wave_gmem_bytes = wave_grid_x * resolved_bs * gmem_mem_bytes_per_inst
+                    check_vram_budget(
+                        ctx,
+                        wave_gmem_bytes,
+                        bytes_per_inst=gmem_mem_bytes_per_inst,
+                        instances=wave_inst,
+                        block_size=resolved_bs,
+                    )
+                    d_gmem = ctx.alloc_bytes(wave_gmem_bytes)
+
+                    def _launch_gmem_wave(inst_offset: int, wave_n: int) -> float:
+                        w_grid = (wave_n + resolved_bs - 1) // resolved_bs
+                        w_gmem = w_grid * resolved_bs * gmem_mem_bytes_per_inst
+                        ctx.zero_bytes(d_gmem, w_gmem)
+                        wa0 = ctypes.c_uint32(inst_offset + wave_n)
+                        wa1 = ctypes.c_uint32(cycles)
+                        wa2 = ctypes.c_uint32(seed & 0xFFFFFFFF)
+                        wa3 = ctypes.c_uint64(d_out.value + inst_offset * 4)
+                        wa4 = ctypes.c_uint32(inst_offset)
+                        wa5 = ctypes.c_uint64(d_gmem.value)
+                        w_args = (
+                            ctypes.addressof(wa0),
+                            ctypes.addressof(wa1),
+                            ctypes.addressof(wa2),
+                            ctypes.addressof(wa3),
+                            ctypes.addressof(wa4),
+                            ctypes.addressof(wa5),
+                        )
+                        return ctx.launch_and_time(fn, w_grid, resolved_bs, w_args)
+
+                    if warmup:
+                        _launch_gmem_wave(0, min(instances, wave_inst))
+                    elapsed_ms = 0.0
+                    for inst_offset in range(0, instances, wave_inst):
+                        wave_n = min(wave_inst, instances - inst_offset)
+                        elapsed_ms += _launch_gmem_wave(inst_offset, wave_n)
+                else:
+                    a0 = ctypes.c_uint32(instances)
+                    a1 = ctypes.c_uint32(cycles)
+                    a2 = ctypes.c_uint32(seed & 0xFFFFFFFF)
+                    a3 = ctypes.c_uint64(d_out.value)
+                    arg_ptrs = (
+                        ctypes.addressof(a0),
+                        ctypes.addressof(a1),
+                        ctypes.addressof(a2),
+                        ctypes.addressof(a3),
+                    )
+                    if warmup:
+                        ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
+                    elapsed_ms = ctx.launch_and_time(fn, grid_x, resolved_bs, arg_ptrs)
                 sigs = ctx.dtoh_u32(d_out, instances)
             finally:
+                if d_gmem.value:
+                    ctx.free(d_gmem)
                 ctx.free(d_out)
         finally:
             if mod is not None:
