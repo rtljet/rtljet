@@ -23,11 +23,13 @@ from rtljet.frontend.filelist import (
     validate_cpp_identifier,
     validate_top_identifier,
 )
+from rtljet.frontend.netlist import normalize_clocks
 from rtljet.repro.verilator import (
     _build_cached_verilator_binary,
     all_clock_ports_from_manifest,
     all_reset_ports_from_manifest,
     emit_random_init_verilator_lines,
+    emit_verilator_clock_lines,
     emit_verilator_obs_sig_lines,
     emit_verilator_reset_prime_lines,
     normalize_clock_aliases,
@@ -71,6 +73,7 @@ class TapeHeader:
     effective_active_cycles: int | None = None
     clock_aliases: tuple[tuple[str, str], ...] = ()
     reset_aliases: tuple[tuple[str, str], ...] = ()
+    clocks: tuple[tuple[str, int, int], ...] = ()
 
 
 def _unreset_dffs_fingerprint(manifest: dict) -> str:
@@ -129,17 +132,25 @@ def _validate_tape_header(header: TapeHeader) -> None:
                 f"Invalid tape effective_active_cycles={header.effective_active_cycles} "
                 f"(expected 0 <= effective_active_cycles <= cycles={header.cycles})"
             )
+    clocks_map = normalize_clocks(header.clocks)
     alias_map = normalize_clock_aliases(header.clock_aliases)
     if alias_map:
         alias_keys = set(alias_map.keys())
         alias_vals = set(alias_map.values())
         if alias_keys & alias_vals:
             raise ValueError(f"Clock alias chain/cycle in tape header: {alias_map!r}")
-        if len(alias_vals) != 1 or next(iter(alias_vals)) != header.clock_port:
+        if clocks_map:
+            if alias_keys & set(clocks_map.keys()):
+                raise ValueError(f"Tape clock_aliases keys overlap with clocks: {alias_map!r}")
+            if not alias_vals.issubset(set(clocks_map.keys())):
+                raise ValueError(
+                    f"Tape clock_aliases targets {sorted(alias_vals)} not in clocks {sorted(clocks_map)}"
+                )
+        elif len(alias_vals) != 1 or next(iter(alias_vals)) != header.clock_port:
             raise ValueError(
                 f"Tape clock_aliases targets {sorted(alias_vals)} do not match clock_port '{header.clock_port}'"
             )
-    all_clks = set(all_clock_ports_from_manifest(header.clock_port, alias_map))
+    all_clks = set(all_clock_ports_from_manifest(header.clock_port, alias_map, clocks_map))
     rst_alias_map = normalize_reset_aliases(header.reset_aliases)
     rst_alias_keys: set[str] = set()
     rst_alias_primary: str | None = None
@@ -216,6 +227,8 @@ def write_tape(path: str | Path, header: TapeHeader, words: Sequence[int]) -> Pa
         )
     if header.version == 1 and header.clock_aliases:
         raise ValueError("Tape v1 does not support clock_aliases; use version=2")
+    if header.version == 1 and header.clocks:
+        raise ValueError("Tape v1 does not support multi-clock clocks; use version=2")
     if header.version == 1 and header.reset_aliases:
         raise ValueError("Tape v1 does not support reset_aliases; use version=2")
     if header.version >= 2:
@@ -224,6 +237,8 @@ def write_tape(path: str | Path, header: TapeHeader, words: Sequence[int]) -> Pa
             hdr_dict["init_plan_hash"] = header.init_plan_hash
         if header.effective_active_cycles is not None:
             hdr_dict["effective_active_cycles"] = int(header.effective_active_cycles)
+        if header.clocks:
+            hdr_dict["clocks"] = {p: [d, ph] for p, d, ph in sorted(header.clocks)}
         if header.clock_aliases:
             hdr_dict["clock_aliases"] = dict(sorted(header.clock_aliases))
         if header.reset_aliases:
@@ -263,6 +278,8 @@ def read_tape(path: str | Path) -> tuple[TapeHeader, list[int]]:
         raise ValueError(
             f"Invalid tape effective_active_cycles={raw_eff!r} in '{p}' (expected integer)"
         )
+    raw_clocks = hdr_dict.get("clocks") if ver >= 2 else None
+    parsed_clocks = tuple((k, d, ph) for k, (d, ph) in sorted(normalize_clocks(raw_clocks).items())) if raw_clocks else ()
     raw_aliases = hdr_dict.get("clock_aliases") if ver >= 2 else None
     parsed_aliases = tuple(sorted(normalize_clock_aliases(raw_aliases).items())) if raw_aliases else ()
     raw_rst_aliases = hdr_dict.get("reset_aliases") if ver >= 2 else None
@@ -286,6 +303,7 @@ def read_tape(path: str | Path) -> tuple[TapeHeader, list[int]]:
         effective_active_cycles=raw_eff,
         clock_aliases=parsed_aliases,
         reset_aliases=parsed_rst_aliases,
+        clocks=parsed_clocks,
     )
     _validate_tape_header(header)
     body_bytes = data[16 + hdr_len :]
@@ -376,7 +394,13 @@ def validate_tape_manifest_compat(
 ) -> list[dict]:
     """Validate manifest clock, input pin schema, init_policy, and init_plan_hash against a .tape header."""
     public_unreset = resolve_injectable_unreset_dffs(manifest)
-    if header.clock_port != manifest.get("clock_port"):
+    target_clocks = normalize_clocks(manifest.get("clocks"))
+    tape_clocks = normalize_clocks(header.clocks)
+    if tape_clocks != target_clocks:
+        raise ValueError(
+            f"Tape clocks {tape_clocks!r} do not match {label} manifest clocks {target_clocks!r}"
+        )
+    if not target_clocks and header.clock_port != manifest.get("clock_port"):
         raise ValueError(
             f"Tape clock_port '{header.clock_port}' does not match {label} manifest "
             f"clock_port '{manifest.get('clock_port')}'"
@@ -388,7 +412,7 @@ def validate_tape_manifest_compat(
             f"Tape clock_aliases {tape_aliases!r} does not match {label} manifest "
             f"clock_aliases {target_aliases!r}"
         )
-    target_clks = set(all_clock_ports_from_manifest(manifest.get("clock_port"), target_aliases))
+    target_clks = set(all_clock_ports_from_manifest(manifest.get("clock_port"), target_aliases, target_clocks))
     target_rst_aliases = normalize_reset_aliases(manifest.get("reset_aliases"))
     tape_rst_aliases = normalize_reset_aliases(header.reset_aliases)
     if tape_rst_aliases != target_rst_aliases:
@@ -1268,6 +1292,7 @@ def export_gpu_tape(
         effective_active_cycles=effective_active_cycles,
         clock_aliases=tuple(sorted(normalize_clock_aliases(manifest.get("clock_aliases")).items())),
         reset_aliases=tuple(sorted(normalize_reset_aliases(manifest.get("reset_aliases")).items())),
+        clocks=tuple((k, d, ph) for k, (d, ph) in sorted(normalize_clocks(manifest.get("clocks")).items())),
     )
     write_tape(tape_out, header, tape_words)
     return header
@@ -1313,8 +1338,12 @@ def _generate_dumb_tape_verilator_cpp(
     """Generate a pure dumb Verilator pin-tape replayer (ZERO stimulus/channel logic)."""
     top = validate_top_identifier(str(header.module))
     clk = header.clock_port
+    clocks = normalize_clocks(manifest.get("clocks")) or normalize_clocks(header.clocks)
     clock_aliases = normalize_clock_aliases(manifest.get("clock_aliases")) or normalize_clock_aliases(header.clock_aliases)
-    all_clks = [validate_cpp_identifier(c, kind="clock port") for c in all_clock_ports_from_manifest(clk, clock_aliases)]
+    all_clks = [
+        validate_cpp_identifier(c, kind="clock port")
+        for c in all_clock_ports_from_manifest(clk, clock_aliases, clocks)
+    ]
     reset_aliases = normalize_reset_aliases(manifest.get("reset_aliases")) or normalize_reset_aliases(header.reset_aliases)
     for alias, prim in reset_aliases.items():
         validate_cpp_identifier(alias, kind="reset alias")
@@ -1368,8 +1397,9 @@ def _generate_dumb_tape_verilator_cpp(
     trace_dump0 = "      if (tfp) tfp->dump(static_cast<uint64_t>(cyc) * UINT64_C(10));" if trace_fmt else ""
     trace_dump1 = "      if (tfp) tfp->dump(static_cast<uint64_t>(cyc) * UINT64_C(10) + UINT64_C(5));" if trace_fmt else ""
     trace_close = "  if (tfp) { tfp->close(); delete tfp; }" if trace_fmt else ""
-    clk_lo = "\n".join(f"      dut->{c} = 0;" for c in all_clks)
-    clk_hi = "\n".join(f"      dut->{c} = 1;" for c in all_clks)
+    clk_lo, clk_hi, clk_post_lo = emit_verilator_clock_lines(
+        all_clks, clocks=clocks, clock_aliases=clock_aliases, indent="      ", eval_indent="    "
+    )
 
     public_unreset = resolve_injectable_unreset_dffs(manifest)
     root_inc = f'#include "V{top}___024root.h"' if public_unreset else ""
@@ -1458,7 +1488,7 @@ int main(int argc, char** argv) {{
 {trace_dump0}
 {clk_hi}
     dut->eval();
-{trace_dump1}
+{trace_dump1}{clk_post_lo}
   }}
 {trace_close}
   delete dut;
@@ -1598,7 +1628,7 @@ int main(int argc, char** argv) {{
 {trace_dump0}
 {clk_hi}
     dut->eval();
-{trace_dump1}
+{trace_dump1}{clk_post_lo}
   }}
 {trace_close}
   delete dut;
@@ -1660,7 +1690,13 @@ def replay_tape_verilator(
         raise ValueError(
             f"Tape module '{header.module}' does not match manifest module '{manifest.get('module')}'"
         )
-    if header.clock_port != manifest.get("clock_port"):
+    manifest_clocks = normalize_clocks(manifest.get("clocks"))
+    tape_clocks = normalize_clocks(header.clocks)
+    if tape_clocks != manifest_clocks:
+        raise ValueError(
+            f"Tape clocks {tape_clocks!r} do not match manifest {manifest_clocks!r}"
+        )
+    if not manifest_clocks and header.clock_port != manifest.get("clock_port"):
         raise ValueError(
             f"Tape clock_port '{header.clock_port}' does not match manifest '{manifest.get('clock_port')}'"
         )

@@ -178,6 +178,44 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_clock_div_arg(items: Sequence[str] | None) -> dict[str, tuple[int, int]] | None:
+    if not items:
+        return None
+    out: dict[str, tuple[int, int]] = {}
+    for raw in items:
+        parts = raw.split("=")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise ValueError(f"RTLJ_CLOCK_INVALID: invalid --clock-div value {raw!r}: expected PORT=DIV[:PHASE]")
+        port = parts[0].strip()
+        if port in out:
+            raise ValueError(f"RTLJ_CLOCK_INVALID: duplicate --clock-div for '{port}'")
+        rhs_parts = parts[1].strip().split(":")
+        if len(rhs_parts) == 1:
+            try:
+                div = int(rhs_parts[0])
+                phase = 0
+            except ValueError as exc:
+                raise ValueError(
+                    f"RTLJ_CLOCK_INVALID: invalid --clock-div divider in {raw!r}: expected integer"
+                ) from exc
+        elif len(rhs_parts) == 2:
+            try:
+                div = int(rhs_parts[0])
+                phase = int(rhs_parts[1])
+            except ValueError as exc:
+                raise ValueError(
+                    f"RTLJ_CLOCK_INVALID: invalid --clock-div divider/phase in {raw!r}: expected integers"
+                ) from exc
+        else:
+            raise ValueError(f"RTLJ_CLOCK_INVALID: invalid --clock-div value {raw!r}: expected PORT=DIV[:PHASE]")
+        if not (1 <= div <= 0xFFFFFFFF) or not (0 <= phase < div):
+            raise ValueError(
+                f"RTLJ_CLOCK_INVALID: --clock-div '{raw}' requires 1 <= DIV <= 4294967295 and 0 <= PHASE < DIV"
+            )
+        out[port] = (div, phase)
+    return out
+
+
 def _parse_aliases_arg(items: Sequence[str] | None, flag_name: str) -> dict[str, str] | None:
     if not items:
         return None
@@ -225,6 +263,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         rst_low = True
     elif args.reset_active_high:
         rst_low = False
+    clocks = _parse_clock_div_arg(args.clock_div)
     clock_aliases = _parse_aliases_arg(args.clock_alias, "--clock-alias")
     reset_aliases = _parse_aliases_arg(args.reset_alias, "--reset-alias")
     lib_exts = _parse_libext_args(args.libext)
@@ -243,6 +282,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             synthesis_define=not args.no_synthesis_define,
             ignore_assertions=args.ignore_assertions,
             clock_port=args.clock,
+            clocks=clocks,
             clock_aliases=clock_aliases,
             reset_port=args.reset,
             reset_aliases=reset_aliases,
@@ -355,6 +395,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         rst_low = False
 
     input_constraints = _load_input_constraints_arg(args.input_constraints)
+    clocks = _parse_clock_div_arg(args.clock_div)
     clock_aliases = _parse_aliases_arg(args.clock_alias, "--clock-alias")
     reset_aliases = _parse_aliases_arg(args.reset_alias, "--reset-alias")
     lib_exts = _parse_libext_args(args.libext)
@@ -375,6 +416,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         synthesis_define=not args.no_synthesis_define,
         ignore_assertions=args.ignore_assertions,
         clock_port=args.clock,
+        clocks=clocks,
         clock_aliases=clock_aliases,
         reset_port=args.reset,
         reset_aliases=reset_aliases,
@@ -1367,6 +1409,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("-G", "--param", action="append", default=[], metavar="KEY=VAL", help="Override top-level scalar RTL parameter (repeatable)")
     p_inspect.add_argument("--clock", default=None, help="Explicit clock port name")
     p_inspect.add_argument(
+        "--clock-div",
+        action="append",
+        default=[],
+        metavar="PORT=DIV[:PHASE]",
+        help="Declare a multi-clock domain divider/phase (e.g. i_wclk=2, i_rclk=3, clk_slow=4:1; repeatable)",
+    )
+    p_inspect.add_argument(
         "--clock-alias",
         action="append",
         default=[],
@@ -1440,6 +1489,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("--libext", action="append", default=[], help="Library file extension(s), e.g. .v, .sv, or +libext+.v+.sv (repeatable)")
     p_compile.add_argument("-G", "--param", action="append", default=[], metavar="KEY=VAL", help="Override top-level scalar RTL parameter (repeatable)")
     p_compile.add_argument("--clock", default=None, help="Explicit clock port name")
+    p_compile.add_argument(
+        "--clock-div",
+        action="append",
+        default=[],
+        metavar="PORT=DIV[:PHASE]",
+        help="Declare a multi-clock domain divider/phase (e.g. i_wclk=2, i_rclk=3, clk_slow=4:1; repeatable)",
+    )
     p_compile.add_argument(
         "--clock-alias",
         action="append",

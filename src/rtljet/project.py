@@ -78,6 +78,7 @@ PROJECT_TOML_PROJECT_KEYS: frozenset[str] = frozenset({
     "frontend",
     "mode",
     "reset_cycles",
+    "clocks",
     "plugins",
 })
 PROJECT_TOML_PROFILE_KEYS: frozenset[str] = frozenset({
@@ -2683,6 +2684,7 @@ class ProjectConfig:
     lib_dirs: tuple[str, ...] = ()
     lib_exts: tuple[str, ...] = ()
     params: Mapping[str, int | str] = field(default_factory=dict)
+    clocks: Mapping[str, tuple[int, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -3307,6 +3309,20 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
                 )
             proj_params[str(pk)] = pv
 
+    raw_proj_clocks = proj_tbl.get("clocks")
+    if raw_proj_clocks is not None and not isinstance(raw_proj_clocks, dict):
+        raise ProjectError(
+            f"RTLJ_PROJECT_CONFIG_INVALID: project.clocks in {cfg_path} must be a table of PORT = DIV or PORT = [DIV, PHASE]"
+        )
+    proj_clocks: dict[str, tuple[int, int]] = {}
+    if isinstance(raw_proj_clocks, dict):
+        from rtljet.frontend.netlist import normalize_clocks
+
+        try:
+            proj_clocks = normalize_clocks(raw_proj_clocks)
+        except ValueError as exc:
+            raise ProjectError(f"RTLJ_PROJECT_CONFIG_INVALID: {exc}") from exc
+
     return ProjectConfig(
         config_path=cfg_path,
         project_dir=proj_dir,
@@ -3322,6 +3338,7 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
         lib_exts=_as_str_tuple(proj_tbl.get("lib_exts"), field_name="project.lib_exts"),
         defines=_as_str_tuple(proj_tbl.get("defines"), field_name="project.defines"),
         params=proj_params,
+        clocks=proj_clocks,
         frontend=proj_frontend,
         mode=proj_mode,
         reset_cycles=_as_int_default(
@@ -3477,6 +3494,8 @@ def run_project(
             tb._plugins = (*toml_plugins, *tb._plugins)
         if extra_plugins:
             tb._plugins = (*tb._plugins, *extra_plugins)
+        if cfg.clocks and not tb.clocks:
+            tb.clocks = dict(cfg.clocks)
         eff_mode = mode if mode is not None else prof.mode
         if eff_mode is not None:
             tb.mode = eff_mode
@@ -3580,6 +3599,7 @@ def run_project(
         filelists=fl_paths,
         filelists_rel=fl_rel_paths,
         frontend=cfg.frontend,
+        clocks=cfg.clocks or None,
         reset_cycles=cfg.reset_cycles,
         kway=prof.kway if eff_mode == "warp-kway" else None,
         block_size=eff_bs,
@@ -3800,6 +3820,8 @@ def benchmark_project(
         if cfg.plugins:
             toml_plugins = load_plugins_from_names(cfg.plugins, cfg.plugin_configs)
             tb._plugins = (*toml_plugins, *tb._plugins)
+        if cfg.clocks and not tb.clocks:
+            tb.clocks = dict(cfg.clocks)
         eff_mode_b = mode if mode is not None else prof.mode
         if eff_mode_b is not None:
             tb.mode = eff_mode_b
@@ -3991,6 +4013,7 @@ def benchmark_project(
         filelists=fl_paths,
         filelists_rel=fl_rel_paths,
         frontend=cfg.frontend,
+        clocks=cfg.clocks or None,
         reset_cycles=cfg.reset_cycles,
         kway=prof.kway if eff_mode == "warp-kway" else None,
         block_size=eff_bs,

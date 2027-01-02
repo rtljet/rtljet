@@ -58,6 +58,7 @@ class StimulusPlan:
     reset_active_low: bool
     clock_aliases: tuple[tuple[str, str], ...] = ()
     reset_aliases: tuple[tuple[str, str], ...] = ()
+    clocks: tuple[tuple[str, int, int], ...] = ()
     default_undriven: str = "random"
 
 
@@ -131,6 +132,7 @@ def build_stimulus_plan(
         reset_active_low=rst_low,
         clock_aliases=tuple(sorted(netlist.clock_aliases.items())),
         reset_aliases=tuple(sorted(netlist.reset_aliases.items())),
+        clocks=tuple((k, d, ph) for k, (d, ph) in sorted(netlist.clocks.items())),
         default_undriven=vir.default_undriven,
     )
 
@@ -1269,6 +1271,7 @@ class WordVerifyAdapter:
         start_label: str = "loop",
         eff_reset_val: str | None = None,
         active_unfrozen_val: str = "%is_active",
+        clk_bit_to_en: dict[int, str | None] | None = None,
     ) -> tuple[list[str], str]:
         """Emit post-combinational driver updates, RefModel steps, compares, assertions, coverage."""
         lines: list[str] = []
@@ -1284,6 +1287,15 @@ class WordVerifyAdapter:
         def get_prev(pname: str) -> tuple[str, int]:
             return (f"%prev_{pname}", self.prev_port_widths[pname])
 
+        def _formal_clk_en(fcell: Any) -> str | None:
+            if not clk_bit_to_en:
+                return None
+            if fcell.cell_type in ("$check", "$print") and parse_param_int(fcell.parameters.get("TRG_ENABLE", 0)):
+                trg_bits = fcell.connections.get("TRG", [])
+                if len(trg_bits) == 1 and isinstance(trg_bits[0], int):
+                    return clk_bit_to_en.get(trg_bits[0])
+            return None
+
         # 0. Evaluate RTL $assume cells FIRST — violating an assume marks this instance invalid
         #    and stops all subsequent failure, measure, compare, driver-eff, and coverage counting!
         self._rtl_assume_bad_next = None
@@ -1293,6 +1305,11 @@ class WordVerifyAdapter:
             for _, acell in self._rtl_assumes:
                 a_v = assemble_bits(acell.connections.get("A", ["1"]))[0]
                 en_v = assemble_bits(acell.connections.get("EN", ["1"]))[0]
+                f_ck = _formal_clk_en(acell)
+                if f_ck is not None:
+                    en_ck = next_ssa("rasck")
+                    lines.append(f"  {en_ck} = and i1 {en_v}, {f_ck}")
+                    en_v = en_ck
                 na = next_ssa("rasna")
                 g1 = next_ssa("rasg1")
                 v1 = next_ssa("rasv")
@@ -2008,6 +2025,11 @@ class WordVerifyAdapter:
             checker_id = len(self.vir.compares) + len(self.vir.assertions) + ri + 1
             a_v = assemble_bits(rcell.connections.get("A", ["1"]))[0]
             en_v = assemble_bits(rcell.connections.get("EN", ["1"]))[0]
+            f_ck = _formal_clk_en(rcell)
+            if f_ck is not None:
+                en_ck = next_ssa("rack")
+                lines.append(f"  {en_ck} = and i1 {en_v}, {f_ck}")
+                en_v = en_ck
             rbad = next_ssa("rabad")
             rg1 = next_ssa("raga")
             rg_act = next_ssa("ragb")
@@ -2136,6 +2158,11 @@ class WordVerifyAdapter:
         for _, ccell in self._rtl_covers:
             a_v = assemble_bits(ccell.connections.get("A", ["1"]))[0]
             en_v = assemble_bits(ccell.connections.get("EN", ["1"]))[0]
+            f_ck = _formal_clk_en(ccell)
+            if f_ck is not None:
+                en_ck = next_ssa("rcvck")
+                lines.append(f"  {en_ck} = and i1 {en_v}, {f_ck}")
+                en_v = en_ck
             g1 = next_ssa("rcvg1")
             g2 = next_ssa("rcvg2")
             hit = next_ssa("rcvh")
@@ -2155,6 +2182,11 @@ class WordVerifyAdapter:
 
         for _, pcell in self._rtl_prints:
             en_v = assemble_bits(pcell.connections.get("EN", ["1"]))[0]
+            f_ck = _formal_clk_en(pcell)
+            if f_ck is not None:
+                en_ck = next_ssa("rprck")
+                lines.append(f"  {en_ck} = and i1 {en_v}, {f_ck}")
+                en_v = en_ck
             trg_en = parse_param_int(pcell.parameters.get("TRG_ENABLE", 0))
             is_init_only_print = bool(trg_en and len(pcell.connections.get("TRG", [])) == 0)
             g1 = next_ssa("rprg1")

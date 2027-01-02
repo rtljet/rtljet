@@ -166,6 +166,7 @@ For each cycle `cyc ∈ [0, reset_cycles + cycles - 1]` (`is_active = cyc >= res
 3. **DUT combinational evaluation**: Compute combinational outputs (and asynchronous `$mem_v2` reads where `RD_CLK_ENABLE[p] == 0`, reading pre-posedge memory state in topological order) from current DFF `Q` and effective inputs.
 4. **Phase B (sampling, checks & step)**: Filter RTL `$assume` violations → repack inputs/outputs & invoke `actor_step` (re-initializing on reset while preserving `rng_ctr` on mid-reset) → check `stop_on_all_done` (freezes lane starting next cycle) → `compare()` → assertions & RTL `$assert` → coverpoints/crosses/witnesses → update `prev(port)`.
 5. **DUT clock edge**: Latch next-cycle DFF `Q`, synchronous `$mem_v2` reads (read-first before write, write-first after write), and `$mem_v2` writes (SMEM or coalesced GMEM; writable non-zero `INIT` templates are broadcast per instance prior to cycle 0, and `$readmemh`/`$readmemb` data files are tracked in M2 `resolved_deps`).
+   * **Multi-clock domains (`clocks` / `--clock-div PORT=DIV[:PHASE]`)**: When `clocks` is declared (`word` GPU and `cpu` Verilator only; rejected on `bitsliced`/`warp-kway` with `RTLJ_MULTI_CLOCK_UNSUPPORTED`), each clock domain `d` with `(div, phase)` (`div >= 1`, `0 <= phase < div`) has a posedge on base tick `cyc` iff `(cyc % div) == phase`. Every DFF's synchronous update and every synchronous `$mem_v2` write/read port is gated by its domain's clock enable, while asynchronous reset (`ARST`) still overrides immediately even on non-edge ticks. This supports rational and integer multi-clock functional simulation (including divided-clock peripherals and dual-clock async FIFOs), and does **not** replace static/formal physical CDC metastability sign-off. When `clocks` is `None`/omitted, single-clock IR and timing remain 100% unchanged.
 
 ### 5.2 Bare-Metal Actor C-ABI (`from_c` / `from_llvm` / `from_sidecar`)
 
@@ -192,6 +193,7 @@ int32_t <name>_step (void *ctx, const void *dut_in, const void *dut_out);
 | `StreamDriver` / `ReadyDriver` | **Yes** | Rejected | Yes | **Yes** |
 | `InputConstraint` / `mid_reset_prob > 0` | **Yes** | Rejected | Rejected | **Yes** |
 | `random_init=True` | **Yes** | **Yes** | Rejected | **Yes** |
+| Multi-clock (`clocks` / `--clock-div`) | **Yes** | Rejected (`RTLJ_MULTI_CLOCK_UNSUPPORTED`) | Rejected (`RTLJ_MULTI_CLOCK_UNSUPPORTED`) | **Yes** |
 | Assertions/Coverage `prev()` & `>1b` | **Yes** | 1-bit no `prev()` | **Yes** | **Yes** (`<=64b`) |
 | `Cross` coverage | **Yes** | Rejected | **Yes** | Rejected (`RTLJ_CPU_UNSUPPORTED_FEATURE`) |
 | RTL `$assert/$assume/$cover/$print` | **Yes** | **Yes** | **Yes** | Rejected (`RTLJ_CPU_UNSUPPORTED_FEATURE`) |

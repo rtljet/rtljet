@@ -113,7 +113,7 @@ def emit_word_ir(
         for idx, d in enumerate(dff_cells):
             w = len(d.connections["Q"])
             if w < 32:
-                narrow.append((idx, w, _dff_ctrl_key(d)))
+                narrow.append((idx, w, _dff_ctrl_key(d, include_clock=bool(netlist.clocks))))
         group_bits: dict[str, int] = {}
         for _, w, ck in narrow:
             group_bits[ck] = group_bits.get(ck, 0) + w
@@ -169,6 +169,33 @@ def emit_word_ir(
     # Validate verification_ir up front
     clk_ports = netlist.all_clock_port_names(clk_name)
     rst_ports = netlist.all_reset_port_names(rst_name)
+
+    # Multi-clock per-domain clock-enable predicates (%clk_en_{d} = (cyc % div) == phase; None when div == 1)
+    clk_en_lines: list[str] = []
+    clk_bit_to_en: dict[int, str | None] = {}
+    if netlist.clocks:
+        for d_idx, (cname, (cdiv, cphase)) in enumerate(sorted(netlist.clocks.items())):
+            cbit = netlist.ports[cname].bits[0]
+            assert isinstance(cbit, int)
+            if cdiv == 1:
+                clk_bit_to_en[cbit] = None
+            else:
+                clk_en_lines.append(f"  %clk_rem_{d_idx} = urem i32 %cyc, {cdiv}")
+                clk_en_lines.append(f"  %clk_en_{d_idx} = icmp eq i32 %clk_rem_{d_idx}, {cphase}")
+                clk_bit_to_en[cbit] = f"%clk_en_{d_idx}"
+
+    def _dff_clk_en(dff: CellInfo) -> str | None:
+        if not clk_bit_to_en:
+            return None
+        ck_bits = dff.connections.get("CLK") or dff.connections.get("C") or []
+        if ck_bits and isinstance(ck_bits[0], int):
+            return clk_bit_to_en.get(ck_bits[0])
+        return None
+
+    def _mem_clk_en(bit: int | str) -> str | None:
+        if not clk_bit_to_en or not isinstance(bit, int):
+            return None
+        return clk_bit_to_en.get(bit)
     vir_adapter = None
     if verification_ir is not None:
         from rtljet.verify.word_adapter import WordVerifyAdapter
@@ -566,6 +593,7 @@ def emit_word_ir(
         w = len(dff.connections["Q"])
         nxt = resize_val(assemble_bits(dff.connections["D"]), w, False)
         t = dff.cell_type
+        clk_en = _dff_clk_en(dff)
         if t in ("$dffe", "$sdffe", "$adffe"):
             cur_q = get_dff_cur_q(idx)
             en_c = mk_pol(assemble_bits(dff.connections["EN"])[0], parse_param_int(dff.parameters.get("EN_POLARITY", 1)))
@@ -579,6 +607,11 @@ def emit_word_ir(
             body_lines.append(f"  {m} = select i1 {sr_c}, i{w} {sr_v}, i{w} {nxt}")
             nxt = m
         elif t in ("$adff", "$adffe"):
+            if clk_en is not None:
+                cur_q = get_dff_cur_q(idx)
+                mc = next_ssa("clkm")
+                body_lines.append(f"  {mc} = select i1 {clk_en}, i{w} {nxt}, i{w} {cur_q}")
+                nxt = mc
             ar_c = mk_pol(assemble_bits(dff.connections["ARST"])[0], parse_param_int(dff.parameters.get("ARST_POLARITY", 1)))
             ar_v = parse_param_int(dff.parameters.get("ARST_VALUE", 0))
             m = next_ssa("arm")
@@ -594,6 +627,11 @@ def emit_word_ir(
             m2 = next_ssa("srce2")
             body_lines.append(f"  {m2} = select i1 {en_c}, i{w} {m1}, i{w} {cur_q}")
             nxt = m2
+        if clk_en is not None and t not in ("$adff", "$adffe"):
+            cur_q = get_dff_cur_q(idx)
+            mc = next_ssa("clkm")
+            body_lines.append(f"  {mc} = select i1 {clk_en}, i{w} {nxt}, i{w} {cur_q}")
+            nxt = mc
         dff_next_vars[idx] = (nxt, w)
 
     # 6. Compute packed 32-bit word next states
@@ -627,6 +665,7 @@ def emit_word_ir(
             rep = dff_cells[pw.items[0].dff_idx]
             nxt_w = d_word
             rt = rep.cell_type
+            w_clk_en = _dff_clk_en(rep)
             if rt in ("$dffe", "$sdffe", "$adffe"):
                 en_c = mk_pol(assemble_bits(rep.connections["EN"])[0], parse_param_int(rep.parameters.get("EN_POLARITY", 1)))
                 m = next_ssa("wen")
@@ -638,6 +677,10 @@ def emit_word_ir(
                 body_lines.append(f"  {m} = select i1 {sr_c}, i32 {rst_word_val}, i32 {nxt_w}")
                 nxt_w = m
             elif rt in ("$adff", "$adffe"):
+                if w_clk_en is not None:
+                    mc = next_ssa("wclk")
+                    body_lines.append(f"  {mc} = select i1 {w_clk_en}, i32 {nxt_w}, i32 %pack_q_{wi}")
+                    nxt_w = mc
                 ar_c = mk_pol(assemble_bits(rep.connections["ARST"])[0], parse_param_int(rep.parameters.get("ARST_POLARITY", 1)))
                 m = next_ssa("war")
                 body_lines.append(f"  {m} = select i1 {ar_c}, i32 {rst_word_val}, i32 {nxt_w}")
@@ -650,6 +693,10 @@ def emit_word_ir(
                 m2 = next_ssa("wsrce2")
                 body_lines.append(f"  {m2} = select i1 {en_c}, i32 {m1}, i32 %pack_q_{wi}")
                 nxt_w = m2
+            if w_clk_en is not None and rt not in ("$adff", "$adffe"):
+                mc = next_ssa("wclk")
+                body_lines.append(f"  {mc} = select i1 {w_clk_en}, i32 {nxt_w}, i32 %pack_q_{wi}")
+                nxt_w = mc
             pack_next_vars.append(nxt_w)
         else:
             acc = "0"
@@ -726,6 +773,7 @@ def emit_word_ir(
             start_label=cur_comb_label,
             eff_reset_val="%eff_reset",
             active_unfrozen_val=cyc_active_var,
+            clk_bit_to_en=clk_bit_to_en or None,
         )
         body_lines.extend(post_lines)
         tape_lines, loop_back_label = vir_adapter.emit_tape_record(next_ssa, start_label=loop_back_label)
@@ -994,7 +1042,9 @@ def emit_word_ir(
         r_in = next_ssa("mrin")
         mem_tail_lines.append(f"  {r_in} = icmp ult i32 {raddr}, {sz}")
 
-        # Decode RD_EN and RD_SRST upfront so GMEM reads can short-circuit dead loads
+        # Decode RD_EN, RD_SRST, and per-domain RD_CLK enable upfront so GMEM reads can short-circuit dead loads
+        rd_clk_bits = c.connections.get("RD_CLK", [])
+        rd_clk_en = _mem_clk_en(rd_clk_bits[p]) if p < len(rd_clk_bits) else None
         rd_en_bits = c.connections.get("RD_EN", [])
         has_rd_en = p < len(rd_en_bits) and rd_en_bits[p] != "1"
         rd_srst_bits = c.connections.get("RD_SRST", [])
@@ -1006,10 +1056,14 @@ def emit_word_ir(
 
         ld_ok = next_ssa("mrok")
         if m["storage"] == "gmem":
-            # Enable-gated GMEM read short-circuit: skip global load when RD_EN==0, RD_SRST==1, or OOB.
+            # Enable-gated GMEM read short-circuit: skip global load when RD_CLK_EN==0, RD_EN==0, RD_SRST==1, or OOB.
             # Note: under both CE_OVER_SRST=1 and CE_OVER_SRST=0, the memory word is only observable
-            # when (RD_EN == 1) && (RD_SRST == 0) && (raddr < size).
+            # when (RD_CLK_EN == 1) && (RD_EN == 1) && (RD_SRST == 0) && (raddr < size).
             rd_need = r_in
+            if rd_clk_en is not None:
+                t_ck = next_ssa("mrck_g")
+                mem_tail_lines.append(f"  {t_ck} = and i1 {rd_need}, {rd_clk_en}")
+                rd_need = t_ck
             if en_v is not None:
                 t_en = next_ssa("mren_g")
                 mem_tail_lines.append(f"  {t_en} = and i1 {rd_need}, {en_v}")
@@ -1046,22 +1100,27 @@ def emit_word_ir(
         else:
             cur_val = ld_ok
 
-        # Apply RD_EN and RD_SRST respecting RD_CE_OVER_SRST
+        # Apply RD_EN and RD_SRST respecting RD_CE_OVER_SRST, then gate on per-domain RD_CLK enable
+        rd_dst = next_ssa("mrcnd") if rd_clk_en is not None else f"%mem_rd_next_{mi}_{p}"
         if en_v is not None and sr_v is not None:
             if ce_over_srst:
                 m1 = next_ssa("mrsr")
                 mem_tail_lines.append(f"  {m1} = select i1 {sr_v}, i{mw} {srst_val}, i{mw} {cur_val}")
-                mem_tail_lines.append(f"  %mem_rd_next_{mi}_{p} = select i1 {en_v}, i{mw} {m1}, i{mw} %mem_rd_{mi}_{p}")
+                mem_tail_lines.append(f"  {rd_dst} = select i1 {en_v}, i{mw} {m1}, i{mw} %mem_rd_{mi}_{p}")
             else:
                 m1 = next_ssa("mren")
                 mem_tail_lines.append(f"  {m1} = select i1 {en_v}, i{mw} {cur_val}, i{mw} %mem_rd_{mi}_{p}")
-                mem_tail_lines.append(f"  %mem_rd_next_{mi}_{p} = select i1 {sr_v}, i{mw} {srst_val}, i{mw} {m1}")
+                mem_tail_lines.append(f"  {rd_dst} = select i1 {sr_v}, i{mw} {srst_val}, i{mw} {m1}")
         elif en_v is not None:
-            mem_tail_lines.append(f"  %mem_rd_next_{mi}_{p} = select i1 {en_v}, i{mw} {cur_val}, i{mw} %mem_rd_{mi}_{p}")
+            mem_tail_lines.append(f"  {rd_dst} = select i1 {en_v}, i{mw} {cur_val}, i{mw} %mem_rd_{mi}_{p}")
         elif sr_v is not None:
-            mem_tail_lines.append(f"  %mem_rd_next_{mi}_{p} = select i1 {sr_v}, i{mw} {srst_val}, i{mw} {cur_val}")
+            mem_tail_lines.append(f"  {rd_dst} = select i1 {sr_v}, i{mw} {srst_val}, i{mw} {cur_val}")
         else:
-            mem_tail_lines.append(f"  %mem_rd_next_{mi}_{p} = or i{mw} {cur_val}, 0")
+            mem_tail_lines.append(f"  {rd_dst} = or i{mw} {cur_val}, 0")
+        if rd_clk_en is not None:
+            mem_tail_lines.append(
+                f"  %mem_rd_next_{mi}_{p} = select i1 {rd_clk_en}, i{mw} {rd_dst}, i{mw} %mem_rd_{mi}_{p}"
+            )
 
     for m in mem_meta:
         mi, sz, off, mw, abits = m["m_idx"], m["size"], m["offset"], m["width"], m["abits"]
@@ -1077,9 +1136,11 @@ def emit_word_ir(
         for p in pre_wr_ports:
             _emit_mem_read_port(m, p)
 
-        # 2) Write port with address bounds check (accounting for non-zero OFFSET)
+        # 2) Write port with address bounds check (accounting for non-zero OFFSET) and per-domain WR_CLK enable
         if m["wr_ports"] == 1:
             ety, ebits, eal = m["elem_ty"], m["elem_bits"], m["elem_align"]
+            wr_clk_bits = c.connections.get("WR_CLK", [])
+            wr_clk_en = _mem_clk_en(wr_clk_bits[0]) if wr_clk_bits else None
             wr_en_bits = c.connections["WR_EN"]
             all_same = all(b == wr_en_bits[0] for b in wr_en_bits)
             wr_addr = resize_val(assemble_bits(c.connections["WR_ADDR"]), 32, False)
@@ -1094,6 +1155,10 @@ def emit_word_ir(
                 wr_en1 = assemble_bits([wr_en_bits[0]])[0]
                 wr_do = next_ssa("mwdo")
                 mem_tail_lines.append(f"  {wr_do} = and i1 {wr_en1}, {wr_in}")
+                if wr_clk_en is not None:
+                    wr_do_ck = next_ssa("mwck")
+                    mem_tail_lines.append(f"  {wr_do_ck} = and i1 {wr_do}, {wr_clk_en}")
+                    wr_do = wr_do_ck
                 mem_tail_lines.append(f"  br i1 {wr_do}, label %{wr_label}, label %{rd_label}")
                 mem_tail_lines.append(f"{wr_label}:")
                 as_num = _emit_mem_elem_ptr(m, wr_addr, f"%mwr_p_{mi}")
@@ -1106,6 +1171,10 @@ def emit_word_ir(
                 wr_do = next_ssa("mwdo")
                 mem_tail_lines.append(f"  {wr_any} = icmp ne {ety} {wr_en_full}, 0")
                 mem_tail_lines.append(f"  {wr_do} = and i1 {wr_any}, {wr_in}")
+                if wr_clk_en is not None:
+                    wr_do_ck = next_ssa("mwck")
+                    mem_tail_lines.append(f"  {wr_do_ck} = and i1 {wr_do}, {wr_clk_en}")
+                    wr_do = wr_do_ck
                 mem_tail_lines.append(f"  br i1 {wr_do}, label %{wr_label}, label %{rd_label}")
                 mem_tail_lines.append(f"{wr_label}:")
                 as_num = _emit_mem_elem_ptr(m, wr_addr, f"%mwr_p_{mi}")
@@ -1242,6 +1311,7 @@ def emit_word_ir(
         warp_init_lines = ""
         loop_branch_lines = "  br i1 %cont, label %loop, label %done"
 
+    clk_en_block = ("\n".join(clk_en_lines) + "\n") if clk_en_lines else ""
     vir_tag = f" default_undriven={verification_ir.default_undriven}" if verification_ir is not None else ""
     ll = f"""; RTLJet Word-Level NVPTX64 Kernel (pack={enable_pack}, shmem={enable_shmem})
 ; Module: {netlist.module_name} | comb={len(topo_comb)} dffs={len(dff_cells)} pack_words={len(pack_words)} mems={len(mem_meta)}{vir_tag}
@@ -1292,7 +1362,7 @@ loop:
 
   %is_active = icmp uge i32 %cyc, {reset_cycles}
 {reset_bit_line}
-{chr(10).join(dff_smem_load_lines)}
+{clk_en_block}{chr(10).join(dff_smem_load_lines)}
 {chr(10).join(input_gen_lines)}
 
 {chr(10).join(body_lines)}
@@ -1340,6 +1410,7 @@ exit:
         reset_active_low=rst_low,
         clock_aliases=dict(netlist.clock_aliases),
         reset_aliases=dict(netlist.reset_aliases),
+        clocks=dict(netlist.clocks),
         gmem_mem_bytes_per_inst=gmem_mem_bytes_per_inst,
         mem_placements=tuple(mem_placements_list),
         mem_init_blob=mem_init_blob,

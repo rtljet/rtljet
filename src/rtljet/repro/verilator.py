@@ -37,6 +37,7 @@ from rtljet.frontend.filelist import (
     validate_libext_entry,
     validate_top_identifier,
 )
+from rtljet.frontend.netlist import normalize_clocks
 from rtljet.frontend.yosys import EffectiveCompileRecipe
 from rtljet.runtime.runner import run_batch
 from rtljet.toolchain import find_tool
@@ -592,16 +593,51 @@ def normalize_reset_aliases(raw: Any) -> dict[str, str]:
 def all_clock_ports_from_manifest(
     clock_port: str | None,
     clock_aliases: Mapping[str, str] | None,
+    clocks: Mapping[str, Any] | Sequence[tuple[str, int, int]] | None = None,
 ) -> list[str]:
-    """Return ordered clock port names to toggle together: primary clock_port followed by sorted aliases."""
+    """Return ordered clock port names: declared multi-clocks, primary clock_port, and sorted aliases."""
     clks: list[str] = []
-    if clock_port:
+    norm_clocks = normalize_clocks(clocks)
+    for cname in norm_clocks:
+        if cname not in clks:
+            clks.append(cname)
+    if clock_port and clock_port not in clks:
         clks.append(clock_port)
     if clock_aliases:
         for alias in sorted(clock_aliases.keys()):
             if alias not in clks:
                 clks.append(alias)
     return clks
+
+
+def emit_verilator_clock_lines(
+    all_clks: Sequence[str],
+    *,
+    clocks: Mapping[str, tuple[int, int]] | None = None,
+    clock_aliases: Mapping[str, str] | None = None,
+    indent: str = "      ",
+    eval_indent: str = "    ",
+) -> tuple[str, str, str]:
+    """Return ``(clk_lo, clk_hi, clk_post_lo)`` C++ statements for single- or multi-clock toggling."""
+    clk_lo = "\n".join(f"{indent}dut->{c} = 0;" for c in all_clks)
+    norm_clocks = normalize_clocks(clocks)
+    if not norm_clocks:
+        clk_hi = "\n".join(f"{indent}dut->{c} = 1;" for c in all_clks)
+        return clk_lo, clk_hi, ""
+    aliases = clock_aliases or {}
+    hi_lines: list[str] = []
+    for c in all_clks:
+        spec = norm_clocks.get(c)
+        if spec is None and c in aliases:
+            spec = norm_clocks.get(aliases[c])
+        if spec is None or spec[0] == 1:
+            hi_lines.append(f"{indent}dut->{c} = 1;")
+        else:
+            div, phase = spec
+            hi_lines.append(f"{indent}dut->{c} = ((cyc % {div}u) == {phase}u) ? 1u : 0u;")
+    clk_hi = "\n".join(hi_lines)
+    clk_post_lo = f"\n{clk_lo}\n{eval_indent}dut->eval();" if all_clks else ""
+    return clk_lo, clk_hi, clk_post_lo
 
 
 def all_reset_ports_from_manifest(
@@ -641,8 +677,12 @@ def _generate_verilator_cpp(manifest: dict, *, trace_fmt: str | None) -> str:
     top = validate_top_identifier(str(manifest["module"]))
     mode = manifest["mode"]
     clk = manifest.get("clock_port")
+    clocks = normalize_clocks(manifest.get("clocks"))
     clock_aliases = normalize_clock_aliases(manifest.get("clock_aliases"))
-    all_clks = [validate_cpp_identifier(c, kind="clock port") for c in all_clock_ports_from_manifest(clk, clock_aliases)]
+    all_clks = [
+        validate_cpp_identifier(c, kind="clock port")
+        for c in all_clock_ports_from_manifest(clk, clock_aliases, clocks)
+    ]
     clk_set = set(all_clks)
     rst = manifest.get("reset_port")
     reset_aliases = normalize_reset_aliases(manifest.get("reset_aliases"))
@@ -758,8 +798,9 @@ def _generate_verilator_cpp(manifest: dict, *, trace_fmt: str | None) -> str:
     trace_dump1 = "      if (tfp) tfp->dump(static_cast<uint64_t>(cyc) * UINT64_C(10) + UINT64_C(5));" if trace_fmt else ""
     trace_close = "  if (tfp) { tfp->close(); delete tfp; }" if trace_fmt else ""
 
-    clk_lo = "\n".join(f"      dut->{c} = 0;" for c in all_clks)
-    clk_hi = "\n".join(f"      dut->{c} = 1;" for c in all_clks)
+    clk_lo, clk_hi, clk_post_lo = emit_verilator_clock_lines(
+        all_clks, clocks=clocks, clock_aliases=clock_aliases, indent="      ", eval_indent="    "
+    )
 
     if mode == "bitsliced":
         init_rng = f"""  uint32_t lfsr[{num_bs_banks}];
@@ -841,7 +882,7 @@ static uint32_t run_one(
 {trace_dump0}
 {clk_hi}
     dut->eval();
-{trace_dump1}
+{trace_dump1}{clk_post_lo}
 {step_rng_post}
   }}
 {trace_close}

@@ -31,6 +31,7 @@ class EmitResult:
     reset_active_low: bool
     clock_aliases: dict[str, str] = field(default_factory=dict)
     reset_aliases: dict[str, str] = field(default_factory=dict)
+    clocks: dict[str, tuple[int, int]] = field(default_factory=dict)
     gmem_mem_bytes_per_inst: int = 0
     mem_placements: tuple[dict[str, Any], ...] = ()
     mem_init_blob: bytes = b""

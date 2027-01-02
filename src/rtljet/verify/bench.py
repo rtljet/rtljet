@@ -26,7 +26,7 @@ from rtljet.frontend.filelist import (
     validate_top_identifier,
 )
 from rtljet.frontend.inspect import inspect_netlist
-from rtljet.frontend.netlist import Netlist, load_yosys_json
+from rtljet.frontend.netlist import Netlist, load_yosys_json, normalize_clocks
 from rtljet.frontend.yosys import SynthesisResult, synthesize_design, validate_frontend_name
 from rtljet.plugins import PluginContext, implements_transform_netlist, resolve_plugins
 from rtljet.repro.tape import (
@@ -599,6 +599,7 @@ class CompiledBench:
     gmem_mem_bytes_per_inst: int = 0
     mem_init_bytes: int = 0
     mem_init_blob: bytes = b""
+    clocks: tuple[tuple[str, int, int], ...] = ()
     # CPU-specific fields (None when backend == "gpu")
     cpu_exe_path: Path | None = None
     cpu_artifact: Any = None
@@ -750,6 +751,7 @@ class Bench:
         top: str,
         mode: str = "auto",
         clock_port: str | None = None,
+        clocks: Mapping[str, int | tuple[int, int]] | None = None,
         clock_aliases: Mapping[str, str] | None = None,
         reset_port: str | None = None,
         reset_aliases: Mapping[str, str] | None = None,
@@ -811,6 +813,7 @@ class Bench:
         self.top = top
         self.mode = mode
         self.clock_port = clock_port
+        self.clocks: dict[str, tuple[int, int]] = normalize_clocks(clocks)
         if clock_aliases is not None and not isinstance(clock_aliases, Mapping):
             raise ValueError(
                 f"clock_aliases must be a mapping of alias -> primary clock port names, got {type(clock_aliases).__name__}"
@@ -871,6 +874,7 @@ class Bench:
         cloned.top = self.top
         cloned.mode = self.mode
         cloned.clock_port = self.clock_port
+        cloned.clocks = dict(self.clocks)
         cloned.clock_aliases = dict(self.clock_aliases)
         cloned.reset_port = self.reset_port
         cloned.reset_aliases = dict(self.reset_aliases)
@@ -1119,6 +1123,7 @@ class Bench:
             random_init=self.random_init,
             default_undriven=self.default_undriven,
             enable_line_coverage=self.enable_line_coverage,
+            clocks=tuple((k, d, ph) for k, (d, ph) in sorted(self.clocks.items())),
         )
 
     def _resolve_backend(
@@ -1134,6 +1139,7 @@ class Bench:
             mid_reset_prob=vir.mid_reset_prob,
             actors=bool(vir.actors),
             line_coverage=vir.enable_line_coverage,
+            multi_clock=bool(vir.clocks),
         )
         if self.mode == "auto":
             if vir.has_ref_model or not vir.is_bitsliced_compatible(netlist):
@@ -1215,6 +1221,7 @@ class Bench:
         out_root = Path(out_dir).resolve()
         out_root.mkdir(parents=True, exist_ok=True)
 
+        clocks_arg = self.clocks or None
         aliases_arg = self.clock_aliases or None
         rst_aliases_arg = self.reset_aliases or None
         is_json_input = len(self.sources) == 1 and self.sources[0].suffix.lower() == ".json"
@@ -1233,6 +1240,7 @@ class Bench:
             rep = inspect_netlist(
                 nl,
                 clock_port=self.clock_port,
+                clocks=clocks_arg,
                 reset_port=self.reset_port,
                 reset_active_low=self.reset_active_low,
                 clock_aliases=aliases_arg,
@@ -1248,7 +1256,11 @@ class Bench:
         if is_json_input:
             netlist_json = self.sources[0]
             netlist = load_yosys_json(
-                netlist_json, top=self.top, clock_aliases=aliases_arg, reset_aliases=rst_aliases_arg
+                netlist_json,
+                top=self.top,
+                clocks=clocks_arg,
+                clock_aliases=aliases_arg,
+                reset_aliases=rst_aliases_arg,
             )
             _maybe_inspect(netlist, fe_used="prebuilt_json", slang_ver=None)
             json_rec = "bitsliced" if netlist.stats().is_bitsliced_netlist else "word"
@@ -1300,7 +1312,11 @@ class Bench:
                     **_dl_kw,
                 )
                 word_nl = load_yosys_json(
-                    word_res.netlist_path, top=self.top, clock_aliases=aliases_arg, reset_aliases=rst_aliases_arg
+                    word_res.netlist_path,
+                    top=self.top,
+                    clocks=clocks_arg,
+                    clock_aliases=aliases_arg,
+                    reset_aliases=rst_aliases_arg,
                 )
                 _maybe_inspect(
                     word_nl,
@@ -1597,6 +1613,7 @@ class Bench:
             "mem_init_file": str(mem_init_path) if mem_init_path is not None else None,
             "mem_init_sha256": mem_init_sha256,
             "clock_port": emit.clock_port,
+            "clocks": {k: [d, ph] for k, (d, ph) in sorted(emit.clocks.items())},
             "clock_aliases": dict(emit.clock_aliases),
             "reset_port": emit.reset_port,
             "reset_aliases": dict(emit.reset_aliases),
@@ -1704,6 +1721,7 @@ class Bench:
             gmem_mem_bytes_per_inst=emit.gmem_mem_bytes_per_inst,
             mem_init_bytes=emit.mem_init_bytes,
             mem_init_blob=emit.mem_init_blob,
+            clocks=tuple((k, d, ph) for k, (d, ph) in sorted(emit.clocks.items())),
         )
 
     @staticmethod
@@ -1900,6 +1918,7 @@ class Bench:
                 comb_cells=cpu_art.comb_cells,
                 cpu_exe_path=cpu_art.exe_path,
                 cpu_artifact=cpu_art,
+                clocks=getattr(cpu_art, "clocks", ()),
             )
 
         cb = build_tb._compile_bench(

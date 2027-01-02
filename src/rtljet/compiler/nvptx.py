@@ -30,7 +30,7 @@ from rtljet.frontend.filelist import (
     resolve_design_inputs,
     validate_top_identifier,
 )
-from rtljet.frontend.netlist import Netlist, load_yosys_json
+from rtljet.frontend.netlist import Netlist, load_yosys_json, normalize_clocks
 from rtljet.frontend.yosys import SynthesisResult, synthesize_design, validate_frontend_name
 from rtljet.runtime.cuda import detect_gpu
 from rtljet.toolchain import find_tool
@@ -667,6 +667,7 @@ def compile_design(
     synthesis_define: bool = True,
     ignore_assertions: bool = False,
     clock_port: str | None = None,
+    clocks: Mapping[str, int | tuple[int, int]] | None = None,
     clock_aliases: Mapping[str, str] | None = None,
     reset_port: str | None = None,
     reset_aliases: Mapping[str, str] | None = None,
@@ -721,11 +722,13 @@ def compile_design(
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
+    norm_clocks = normalize_clocks(clocks)
     is_json_input = len(src_paths) == 1 and src_paths[0].suffix.lower() == ".json"
     reqs = requested_features(
         random_init=bool(random_init),
         input_constraints=bool(input_constraints),
         mid_reset_prob=mid_reset_prob,
+        multi_clock=bool(norm_clocks),
     )
 
     stage_dir = out_root / f".staging_{os.getpid()}_{secrets.token_hex(6)}"
@@ -736,7 +739,11 @@ def compile_design(
             netlist_json_final = src_paths[0].resolve()
             stage_netlist_json: Path | None = None
             netlist: Netlist = load_yosys_json(
-                netlist_json_final, top=top, clock_aliases=clock_aliases, reset_aliases=reset_aliases
+                netlist_json_final,
+                top=top,
+                clocks=norm_clocks or None,
+                clock_aliases=clock_aliases,
+                reset_aliases=reset_aliases,
             )
             resolved_top = validate_top_identifier(netlist.module_name)
             nl_stats = netlist.stats()
@@ -772,7 +779,11 @@ def compile_design(
                     delete_print=True,
                 )
                 probe_nl = load_yosys_json(
-                    probe_res.netlist_path, top=resolved_top, clock_aliases=clock_aliases, reset_aliases=reset_aliases
+                    probe_res.netlist_path,
+                    top=resolved_top,
+                    clocks=norm_clocks or None,
+                    clock_aliases=clock_aliases,
+                    reset_aliases=reset_aliases,
                 )
                 chosen_mode = probe_nl.stats().recommended_mode
                 if not supports_features(chosen_mode, reqs):
@@ -819,7 +830,11 @@ def compile_design(
                     delete_print=True,
                 )
                 netlist = load_yosys_json(
-                    synth_res.netlist_path, top=resolved_top, clock_aliases=clock_aliases, reset_aliases=reset_aliases
+                    synth_res.netlist_path,
+                    top=resolved_top,
+                    clocks=norm_clocks or None,
+                    clock_aliases=clock_aliases,
+                    reset_aliases=reset_aliases,
                 )
             stage_netlist_json = synth_res.netlist_path
             netlist_json_final = out_root / f"{resolved_top}.{chosen_mode}.json"
@@ -1008,6 +1023,7 @@ def compile_design(
             "kway": kway_meta.get("kway", 1),
             "cut_words": kway_meta.get("cut_words", 0),
             "clock_port": emit.clock_port,
+            "clocks": {k: [d, ph] for k, (d, ph) in sorted(emit.clocks.items())},
             "clock_aliases": dict(emit.clock_aliases),
             "reset_port": emit.reset_port,
             "reset_aliases": dict(emit.reset_aliases),

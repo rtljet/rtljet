@@ -12,6 +12,7 @@ from typing import Sequence
 
 from rtljet.compiler.prng import PHILOX_CPP_HELPER, SIG_INIT, SIG_MIX_CPP_HELPER
 from rtljet.frontend.filelist import validate_cpp_identifier, validate_top_identifier
+from rtljet.frontend.netlist import normalize_clocks
 from rtljet.repro.tape import (
     TapeHeader,
     TapePortSchema,
@@ -25,6 +26,7 @@ from rtljet.repro.verilator import (
     all_clock_ports_from_manifest,
     all_reset_ports_from_manifest,
     emit_random_init_verilator_lines,
+    emit_verilator_clock_lines,
     emit_verilator_reset_prime_lines,
     normalize_clock_aliases,
     normalize_reset_aliases,
@@ -76,8 +78,12 @@ def _generate_diff_verilator_cpp(
     """Generate a tape-invariant Verilator C++ harness capturing per-cycle canonical output limbs."""
     top = validate_top_identifier(str(manifest["module"]))
     clk = manifest.get("clock_port")
+    clocks = normalize_clocks(manifest.get("clocks"))
     clock_aliases = normalize_clock_aliases(manifest.get("clock_aliases"))
-    all_clks = [validate_cpp_identifier(c, kind="clock port") for c in all_clock_ports_from_manifest(clk, clock_aliases)]
+    all_clks = [
+        validate_cpp_identifier(c, kind="clock port")
+        for c in all_clock_ports_from_manifest(clk, clock_aliases, clocks)
+    ]
     reset_aliases = normalize_reset_aliases(manifest.get("reset_aliases"))
     for alias, prim in reset_aliases.items():
         validate_cpp_identifier(alias, kind="reset alias")
@@ -123,8 +129,9 @@ def _generate_diff_verilator_cpp(
                 )
             out_wpc += limbs
 
-    clk_lo = "\n".join(f"      dut->{c} = 0;" for c in all_clks)
-    clk_hi = "\n".join(f"      dut->{c} = 1;" for c in all_clks)
+    clk_lo, clk_hi, clk_post_lo = emit_verilator_clock_lines(
+        all_clks, clocks=clocks, clock_aliases=clock_aliases, indent="      ", eval_indent="    "
+    )
 
     rst_port = manifest.get("reset_port")
     rst_low = bool(manifest.get("reset_active_low", False))
@@ -224,7 +231,7 @@ int main(int argc, char** argv) {{
     dut->eval();
 {chr(10).join(capture_lines)}
 {clk_hi}
-    dut->eval();
+    dut->eval();{clk_post_lo}
   }}
   delete dut;
 

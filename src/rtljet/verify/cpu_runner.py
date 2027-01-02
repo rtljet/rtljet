@@ -56,6 +56,7 @@ from rtljet.repro.verilator import (
     derive_verilator_flags,
     effective_verilator_include_dirs,
     emit_random_init_verilator_lines,
+    emit_verilator_clock_lines,
     emit_verilator_obs_sig_lines,
     resolve_injectable_unreset_dffs,
     resolve_repro_overrides,
@@ -620,6 +621,10 @@ def validate_cpu_support_matrix(
             "RTLJ_CPU_UNSUPPORTED_FEATURE: backend='cpu' requires original Verilog/SV source files "
             "(JSON netlists cannot be compiled by Verilator)."
         )
+    if vir.clocks and getattr(bench, "mode", "auto") in ("bitsliced", "warp-kway"):
+        from rtljet.compiler.capabilities import validate_backend_features
+
+        validate_backend_features(bench.mode, ("multi_clock",))
     if getattr(bench, "mode", "auto") not in ("auto", "word"):
         raise ValueError(
             f"RTLJ_CPU_UNSUPPORTED_FEATURE: backend='cpu' does not support mode={bench.mode!r}; "
@@ -1460,9 +1465,14 @@ def _generate_cpu_bench_cpp(
                 tape_rec_lines.append(f"        tape_buf[size_t(cyc) * {adapter_meta.tape_words_per_cycle} + {t_off + li}] = uint32_t(dut->{pname}[{li}]) & 0x{m:x}u;")
         t_off += limbs
 
-    all_clks = all_clock_ports_from_manifest(plan.clock_port, dict(plan.clock_aliases))
-    clk_lo = "\n".join(f"      dut->{c} = 0;" for c in all_clks)
-    clk_hi = "\n".join(f"      dut->{c} = 1;" for c in all_clks)
+    all_clks = all_clock_ports_from_manifest(plan.clock_port, dict(plan.clock_aliases), plan.clocks)
+    clk_lo, clk_hi, clk_post_lo = emit_verilator_clock_lines(
+        all_clks,
+        clocks={k: (d, ph) for k, d, ph in plan.clocks} if plan.clocks else None,
+        clock_aliases=dict(plan.clock_aliases),
+        indent="      ",
+        eval_indent="        ",
+    )
     mr_thresh = min(0xFFFFFFFF, max(1, int(round(vir.mid_reset_prob * 4294967296.0)))) if vir.mid_reset_prob > 0.0 else 0
 
     trace_hdr = ""
@@ -1776,7 +1786,7 @@ int main(int argc, char** argv) {{
 {trace_dump0}
 {clk_hi}
         dut->eval();
-{trace_dump1}
+{trace_dump1}{clk_post_lo}
         if (lane_frozen) break;
       }}
 {trace_close}
@@ -1921,6 +1931,7 @@ class CpuCompiledArtifact:
     allowed_cov_files: tuple[str, ...] = ()
     compile_cwd: str = ""
     readmem_files: tuple[tuple[str, str], ...] = ()
+    clocks: tuple[tuple[str, int, int], ...] = ()
 
 
 def compile_bench_cpu(
@@ -1981,6 +1992,7 @@ def compile_bench_cpu(
     netlist = load_yosys_json(
         word_json,
         top=bench.top,
+        clocks=getattr(bench, "clocks", None) or None,
         clock_aliases=bench.clock_aliases or None,
         reset_aliases=bench.reset_aliases or None,
     )
@@ -1988,6 +2000,7 @@ def compile_bench_cpu(
         rep = inspect_netlist(
             netlist,
             clock_port=bench.clock_port,
+            clocks=getattr(bench, "clocks", None) or None,
             reset_port=bench.reset_port,
             reset_active_low=bench.reset_active_low,
             clock_aliases=bench.clock_aliases or None,
@@ -2184,6 +2197,7 @@ def compile_bench_cpu(
         "stimulus_plan": repr(plan),
         "vir_repr": repr(vir),
         "clock_port": clk_name,
+        "clocks": {k: [d, ph] for k, (d, ph) in sorted(netlist.clocks.items())},
         "clock_aliases": dict(netlist.clock_aliases),
         "reset_port": rst_name,
         "reset_aliases": dict(netlist.reset_aliases),
@@ -2288,6 +2302,7 @@ def compile_bench_cpu(
         unreset_dffs_fp=unreset_fp,
         clock_aliases=tuple(sorted(netlist.clock_aliases.items())),
         reset_aliases=tuple(sorted(netlist.reset_aliases.items())),
+        clocks=tuple((k, d, ph) for k, (d, ph) in sorted(netlist.clocks.items())),
         tape_schema=tuple(adapter_meta.tape_schema),
         tape_words_per_cycle=adapter_meta.tape_words_per_cycle,
         checkers_meta=tuple(adapter_meta.checkers),
@@ -2454,6 +2469,7 @@ def execute_compiled_cpu(
                 effective_active_cycles=int(data["effective_active_cycles"]),
                 clock_aliases=cpu_art.clock_aliases,
                 reset_aliases=cpu_art.reset_aliases,
+                clocks=cpu_art.clocks,
             )
             write_tape(tape_out, hdr, words)
 

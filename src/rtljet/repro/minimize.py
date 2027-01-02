@@ -323,6 +323,7 @@ def _candidate_header(header: TapeHeader, cycles: int) -> TapeHeader:
         effective_active_cycles=eff,
         clock_aliases=header.clock_aliases,
         reset_aliases=header.reset_aliases,
+        clocks=header.clocks,
     )
 
 
